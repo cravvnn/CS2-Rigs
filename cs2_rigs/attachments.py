@@ -941,15 +941,15 @@ def fix_dual_wield(
     if hand_point is None:
         return False
     attach_rest = attachment_matrix(agent_glb, hand_point)
-    try:
-        agent_wpn = importer._game_rest_matrix(agent_glb, "wpn")
-        weapon_root_rest = importer._game_rest_matrix(weapon_glb, importer.WEAPON_ROOT_BONE)
-        weapon_grip_rest = importer._game_rest_matrix(weapon_glb, "weapon_hand_l")
-    except KeyError:
-        return False
-    grip_in_agent = agent_wpn @ weapon_root_rest.inverted() @ weapon_grip_rest
-    rest_rotation = grip_in_agent.to_quaternion() @ attach_rest.to_quaternion().inverted()
-    target_rest = Matrix.Translation(attach_rest.translation) @ (rest_rotation @ attach_rest.to_quaternion()).to_matrix().to_4x4()
+    # `attach_rest` is in Blender Z-up on the mirrored left hand; rotating -90 deg Z
+    # aims the barrel forward, 180 deg X flips the slide upright, and translating -6.6 cm
+    # along bone-local X seats the grip back inside the palm (matching weapon_hand_r).
+    target_rest = (
+        attach_rest
+        @ Matrix.Rotation(-math.pi / 2, 4, "Z")
+        @ Matrix.Rotation(math.pi, 4, "X")
+        @ Matrix.Translation((-0.066, 0.0, 0.0))
+    )
 
     empty = bpy.data.objects.new(_unique_object_name(f"CS2 {key} left hand"), None)
     agent.users_collection[0].objects.link(empty)
