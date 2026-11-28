@@ -21,7 +21,7 @@ Import any agent with a posable rig, put a weapon in their hands with the finish
 you want, play the game's own animation clips and stand them in a real map. Everything
 is converted from the game files on your disk, offline.
 
-**Current release: 0.4.0-alpha · Windows x64 · Blender 5.3.**
+**Current release: 0.5.0-alpha · Windows x64 · Blender 5.3.**
 
 > **Alpha.** Expect rough edges and report what breaks. CS2 Rigs only reads the
 > game files on disk. It never opens, injects into or talks to the running game.
@@ -40,7 +40,7 @@ is converted from the game files on your disk, offline.
    After that, opening a saved file fills the lists and matches them to the agent in it.
 5. Choose an agent and press **Import Agent**, then **Hold Weapon**, **Apply Finish**, **Load Clip** and **Add Pose Controls**.
 
-The tab is split into **Agent**, **Weapon**, **Stickers**, **Gloves**, **Animation**, **Pose Controls** (or **POV Camera** for first-person rigs), **Map**, **Studio** and **Tools**.
+The tab is split into **Agent**, **Weapon**, **Loadouts**, **Stickers**, **Attachments**, **Gloves**, **Animation**, **Pose Controls** (or **POV Camera** for first-person rigs), **Map**, **Studio** and **Tools**.
 Collapsed section headers show what is in them, such as the held weapon and its finish, and the top of the tab says
 what to do next. A failed step stays at the top with **Open Log Folder** until the next step works.
 
@@ -57,11 +57,11 @@ The game is found through Steam. If it is somewhere unusual, set **Game Folder**
 ## Features
 
 - **Agents & first-person arms.** All third-person agents with their materials and skeleton, plus first-person viewmodel arms with agent sleeves, custom gloves and a calibrated Source 2 POV camera.
-- **Weapons.** Every weapon and knife, either held by an agent/first-person rig (automatically posed with its idle clip) or imported standalone without an agent.
-- **Finishes & stickers.** Weapon, knife and glove finishes built the way the game builds them, plus live UV-layered stickers across 11,918 kits with scrape wear, foil/holo shaders and custom offset/scale/rotation.
-- **Animation clips.** Every third-person and viewmodel game clip, filtered to the held weapon, with a visual Clip Browser.
-- **Pose controls.** IK/FK arms and legs, foot roll, toe, twist bones, and weapon and hand follow switches.
-- **Maps & lighting.** Game maps with their real HDR `.exr` skybox, calibrated sun and interior lights, and baked indoor cubemap probes — plus a one-click **Studio** kit with 3-point lighting, turntable and a standalone 21-sky CS2 HDRI picker.
+- **Weapons & attachments.** Every weapon and knife (held or standalone), all 143 CS2 charms with live offset/scale, the real StatTrak module with a live 0–999,999 LED counter, custom Name Tag plaques, holstered back/hip/belt weapons, and Dual Berettas with left-hand tracking.
+- **Finishes, stickers & `!gen` loadouts.** Weapon, knife and glove finishes built the way the game builds them, live UV-layered stickers across 11,918 kits, `!gen` / `!gengl` code paste & copy, and saved Loadout Presets.
+- **Animation clips & NLA chaining.** Every third-person and viewmodel game clip with a visual Clip Browser, **Append to NLA** clip chaining with smooth crossfades, and an **In-Place** horizontal root-motion lock.
+- **Full-body pose controls.** 71 controls across all CT and T agents — root, pelvis, spine, neck, head, IK/FK arms and legs with calibrated poles, 38 per-finger curl controls, eye-target tracking with blink, weapon/hand follow switches, and **Rig Mode / Clip Mode** with pose capture.
+- **Maps, teleport, campaths & lighting.** Game maps with real HDR `.exr` skyboxes, calibrated lights, indoor cubemap probes, spawn/bombsite/callout **Teleport**, **HLAE & SourceMVM camera path import**, plus a one-click **Studio** kit and standalone 21-sky CS2 HDRI picker.
 
 ### Agents and clips
 
@@ -91,6 +91,8 @@ greyed out, since they do not fit an agent. Press Esc or right-click to close it
 
 Importing an agent sets a scene still on Blender's default 24 fps to 30 fps, the
 rate the game clips are authored at.
+
+**Append to NLA** chains multiple clips end-to-end on Blender's NLA stack with configurable **Blend Frames** crossfades (syncing weapon-part clips too), and **Clear NLA** returns to playing the first clip on its own. For third-person agents, **In-Place** locks horizontal pelvis movement so run/walk loops stay in place on a turntable while keeping vertical bob and stride intact.
 
 ![SAS agent running with an AK-47](docs/agent-with-weapon.png)
 
@@ -133,23 +135,14 @@ left/right pattern flipping. All 94 glove finishes can be applied.
 
 ### Pose controls
 
-**Add Pose Controls** adds, in Pose Mode:
+**Add Pose Controls** builds a 71-control full-body rig on any CT or T agent:
 
-- hand and foot IK controls with elbow and knee poles. Each limb has a 0 to 1
-  switch: at 0 the game clip drives it, at 1 the control does. The **IK** and
-  **FK** buttons switch a limb without moving it.
-- a foot roll wheel behind each heel (turn it one way to rock back on the heel,
-  the other to lift the heel off the ball of the foot) and a toe control.
-- **Weapon Follows Right Hand** and **Left Hand Follows Weapon**, for posing the
-  weapon by hand instead of from a clip.
-- twist bones that follow the wrist and shoulder. The game turns these itself and
-  its clips do not animate them, so without the controls forearms pinch when the
-  hand turns.
+- **Body & limbs:** root, pelvis, spine, neck, head, arm and leg FK/IK controls with calibrated elbow and knee poles, and toe controls. Each limb has a 0 to 1 switch with seamless **IK** and **FK** snapping.
+- **Fingers & eyes:** 38 per-finger curl controls, an eye-aim target (`CTL_eye_target`) with anatomically clamped eyeball tracking, and an **Eye Blink** slider on agents with eye geometry.
+- **Rig Mode / Clip Mode:** loading a clip or appending to NLA enters **Clip Mode** so game clips play untouched on the raw skeleton; switching to **Rig Mode** captures the current clip or NLA frame onto the controls so you can pose on top of it.
+- **Follow switches & twists:** **Weapon Follows Right Hand** and **Left Hand Follows Weapon**, plus always-on forearm/wrist twist distribution that also runs in Clip Mode.
 
-Only the controls that currently drive a limb are shown, and the **IK** or **FK**
-button for the current state is drawn pressed. Outside Pose Mode a **Switch to
-Pose Mode** button appears. **Remove Pose Controls** takes
-them off again and leaves the agent as imported.
+**Select Controls** selects all `CTL_` bones in Pose Mode, and **Remove Pose Controls** restores the agent's original skeleton and eyeball weights cleanly.
 
 ![IK controls on an agent](docs/ik-controls.png)
 
@@ -167,6 +160,8 @@ map whose file is gone shows as a missing row; **X** takes it out.
 Maps come with the game's real HDR `.exr` skybox, calibrated sun and interior lights, and baked indoor cubemap HDR probes (switchable per map via the sky/cubemap buttons and **Cubemap Probe** list). Names ending in `_vanity` are the small scenes
 the game shows behind its menus.
 
+Once a map is in the scene, **Map Location** lists its CT/T/deathmatch spawns, bombsites, map cameras and callouts — press **Teleport** to place your active agent, first-person rig, studio or camera grounded at that spot with the map's yaw, or **Camera View** on map cameras. **Import Camera Path** imports HLAE `.xml`/`.bvh` and SourceMVM `.campath.json` camera paths keyframed at the scene's FPS with matching Source Hor+ FOV.
+
 ![Dust II from above](docs/map-dust2.png)
 
 ### Studio and CS2 HDRIs
@@ -180,9 +175,11 @@ Open **Studio** to light any scene in one click:
 
 In **Agent**, press **Import First-Person** to bring in the game's viewmodel arms with the chosen agent's sleeves and gloves plus a calibrated Source 2 POV camera. **Hold Weapon**, **Apply Finish**, **Apply Gloves**, **Stickers** and **Animation** (all 678 `viewmodel/` clips) work the same way as on third-person agents. Use the **POV Camera** section to switch between `Classic (68°)`, `Desktop (60°)` and custom FOV/offset settings, or press **Look Through POV Camera**.
 
-### Stickers
+### Stickers, attachments and loadouts
 
-With any weapon selected (held, first-person or standalone), open **Stickers**, pick a slot (1–5), search across all 11,918 weapon stickers and press **Apply Sticker**. Stickers are layered live in the shader on native weapon UVs so **Scrape**, **Offset X/Y**, **Scale** and **Rotation** update immediately and survive weapon finish swaps and save/reopen.
+- **Stickers:** With any weapon selected (held, first-person or standalone), open **Stickers**, pick a slot (1–5), search across all 11,918 weapon stickers and press **Apply Sticker**. Stickers are layered live in the shader on native weapon UVs so **Scrape**, **Offset X/Y**, **Scale** and **Rotation** update immediately and survive weapon finish swaps and save/reopen.
+- **Attachments:** Open **Attachments** to hang any of the 143 CS2 **Charms** on the weapon's real keychain point (with live offset and scale), mount the game's **StatTrak** module with a live 0–999,999 glowing LED readout, engrave a custom **Name Tag** plaque, or **Holster Weapon** onto a third-person agent's back, hip or belt holster points.
+- **Loadouts (`!gen` & presets):** Open **Loadouts** to paste a community server or marketplace `!gen` / `!g` / `!s` / `!gengl` code and press **Apply !gen** (auto-importing the weapon and applying its finish, wear, seed, stickers or gloves), **Copy !gen** from the active weapon, or **Save / Load** named loadout presets.
 
 ### Cache
 
@@ -230,12 +227,11 @@ This is an alpha. Not done yet:
 - **Glove finishes:** the anisotropic gloss of a few newer silk finishes is not reproduced,
   and Blender's cloth sheen is a little softer than the game's.
 - **Render-time effects** such as pearlescence, glitter and iridescence (and glitter/lenticular sticker effects).
-- **Dual Berettas:** the left pistol does not follow the clip.
 - **Weapon parts in clips** move only in clips made for the held weapon: a butterfly
   knife spins open in its own draw and an AK-47's magazine drops in its own reload, but
   a clip made for another weapon leaves the parts still. The parts have no controls.
 - **Maps** have no baked lightmaps and cannot be cropped to an area yet.
-- **Pose controls:** no torso or hip controls; twist bone weights are estimates; first-person rigs use game clips and FK rather than custom IK.
+- **Pose controls:** first-person rigs still use game clips and FK rather than a custom control rig.
 - **Long paths:** Blender cannot open files whose path is over 259 characters. With a
   long Windows user name or a deep **Cache Folder** a conversion fails before it starts,
   with an error saying how long the file's path would be; choose a short Cache Folder
@@ -279,6 +275,7 @@ Build the add-on zip with Blender:
 ## Credits
 
 - Inspired by [deadlockrigs](https://github.com/Sirsyorrz/deadlockrigs).
+- Full-body control rig built on Spooky's CS2 control rig.
 - [Source 2 Viewer](https://github.com/ValveResourceFormat/ValveResourceFormat) (MIT), whose command-line converter reads the game files.
 - [Valve](https://www.valvesoftware.com/), for Counter-Strike 2 and Source 2. Game assets are not included and remain Valve's.
 
