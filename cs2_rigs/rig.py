@@ -1,190 +1,725 @@
-"""Animation controls added on top of the game skeleton.
+"""Full-body animation controls added on top of the game skeleton.
 
-The game bones stay untouched so game clips keep playing on them (FK). Each limb
-gets an IK chain built from separate mechanism bones, because the imported bones'
-tails and axes are importer guesses and cannot be used for IK directly:
+The 94 game bones are never renamed, re-parented or re-oriented: their names,
+parents, rest matrices and skin weights are what the clip pipeline and the game
+export depend on. The rig adds controls and mechanism bones *on top* and drives
+the game bones with constraints.
 
-    MCH-<upper> -> MCH-<lower>   clean two-bone chain, solved by IK
-    TGT-<bone>                   exact rest copy of a game bone, child of the mechanism
-    IK-<end>, IK-<joint>         the hand/foot control and the elbow/knee pole
-    IK-roll, IK-toe (legs)       foot roll about the heel and the ball, and the toes
+How a game bone is driven
+-------------------------
+Source bones have fake lengths (``root_motion`` is 1.09 m, ``ankle_L`` 0.16 m)
+and arbitrary rolls - the upper-arm bone points forward, the finger bones point
+sideways. A control with those axes is horrible to animate, and
+``Copy Transforms`` only reproduces a pose exactly when owner and target share a
+rest matrix. So every driven game bone gets two layers::
 
-A game bone follows its target through Copy Transforms, with the influence driven
-by a 0..1 property on the armature object (0 = FK, 1 = IK).
+    CTL_<bone>   anatomical control (Y down the limb, Z forward) - what you grab
+      MCH_<bone> rest matrix of the game bone, parented to the control
+        <bone>   Copy Transforms from MCH_<bone>  -> the pose is exact
 
-Twist bones are separate: the game turns them itself and clips carry nothing for
-them, so they get constraints that are always on.
+IK needs bones whose head/tail sit on real joints, so the IK chain is a third
+set of ``IK_*`` bones, and it drives a second ``MCH_<bone>_IK`` which the game
+bone blends to with ``Copy Transforms`` influence. Switching FK/IK therefore
+never touches the game hierarchy.
+
+Twist bones are separate: the game turns them itself and clips carry nothing
+for them, so they get constraints that are always on (also in Clip Mode) and
+follow the real wrist/forearm twist.
+
+Clip Mode
+---------
+The rig overrides every bone it touches, so a game clip loaded on top looks
+frozen unless every ``RIG_`` constraint is muted *and* the game's eye-look
+morphs are handed back. ``set_clip_mode(ob, True)`` does both; ``False``
+restores the controls. Switching back captures the clip pose onto the controls
+first, so the character does not jump.
 """
 
 from __future__ import annotations
 
+import json
 import math
 
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Vector
 
 from . import rig_layout
+from .core import rigdata
 
-RIG_VERSION = 3
-RIG_VERSION_PROP = "cs2rig_rig_version"
-CONSTRAINT_PREFIX = "CS2 Rigs"
-FOLLOW_CONSTRAINT = f"{CONSTRAINT_PREFIX} IK"
-TWIST_CONSTRAINT = f"{CONSTRAINT_PREFIX} Twist"
-ROLL_CONSTRAINT = f"{CONSTRAINT_PREFIX} Roll"
-RIG_BONE_PREFIXES = ("MCH-", "TGT-", "IK-")
-PARENT_CONSTRAINT = f"{CONSTRAINT_PREFIX} Follow"
-ROOT_BONE = "root_motion"
-# switch -> (bone that follows, bone it follows, label). The right hand carries the
-# weapon, so only the left hand can be pinned to it; both ways round would be a loop.
-FOLLOWS = {
-    "weapon_in_hand": ("wpn", "hand_R", "Weapon Follows Right Hand"),
-    "hand_L_on_weapon": ("IK-hand_L", "wpn", "Left Hand Follows Weapon"),
-}
-SIDES = ("L", "R")
+CTL = rigdata.CTL
+MCH = rigdata.MCH
+IKB = rigdata.IKB
+RIG_CON = rigdata.RIG_CON
+RIG_VERSION = rigdata.RIG_VERSION
+RIG_VERSION_PROP = rigdata.RIG_VERSION_PROP
+CONSTRAINT_PREFIX = rigdata.CONSTRAINT_PREFIX
+PARENT_CONSTRAINT = rigdata.PARENT_CONSTRAINT
+TWIST_CONSTRAINT = rigdata.TWIST_CONSTRAINT
+PROP_IK = rigdata.PROP_IK
+PROP_CLIP = rigdata.PROP_CLIP
+SIDES = rigdata.SIDES
+SPINE = rigdata.SPINE
+FINGERS = rigdata.FINGERS
+FOLLOWS = rigdata.FOLLOWS
+TWISTS = rigdata.TWISTS
+LIMBS = rigdata.LIMBS
+EYE_TARGET = rigdata.EYE_TARGET
+BLINK_KEY = rigdata.BLINK_KEY
+switch_prop = rigdata.switch_prop
+limb_bones = rigdata.limb_bones
+is_rig_bone = rigdata.is_rig_bone
+
+FORWARD = Vector((0.0, -1.0, 0.0))
 UP = Vector((0.0, 0.0, 1.0))
-# limb -> (upper, lower, end, pole label, fallback pole direction when the limb is straight)
-LIMBS = {
-    "arm": ("arm_upper", "arm_lower", "hand", "elbow", Vector((0.0, 1.0, 0.0))),
-    "leg": ("leg_upper", "leg_lower", "ankle", "knee", Vector((0.0, -1.0, 0.0))),
-}
-TOE_BONE = "ball"
-POLE_DISTANCE = 0.45
-HEEL_BEHIND_ANKLE = 0.06
-ROLL_LIMIT = math.radians(90)
-# (twist bone, bone whose twist it shares, share of that twist). A negative share
-# undoes part of the parent's own twist. The game's weights are not in its files;
-# these follow where each bone's skin weights sit along the limb.
-TWISTS = (
-    ("arm_lower_{side}_TWIST", "hand_{side}", 0.4),
-    ("arm_lower_{side}_TWIST1", "hand_{side}", 0.8),
-    ("arm_upper_{side}_TWIST", "arm_upper_{side}", -2 / 3),
-    ("arm_upper_{side}_TWIST1", "arm_upper_{side}", -1 / 3),
-    ("leg_upper_{side}_TWIST", "leg_upper_{side}", -2 / 3),
-    ("leg_upper_{side}_TWIST1", "leg_upper_{side}", -1 / 3),
-)
+EYE_LOOK_PREFIX = "look"
+IK_CHAIN_NEXT = rigdata.CHAIN_NEXT
 
 
-def switch_prop(limb: str, side: str) -> str:
-    return f"ik_{limb}_{side}"
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+def has_rig(ob) -> bool:
+    return bool(
+        ob
+        and ob.type == "ARMATURE"
+        and ob.get(RIG_VERSION_PROP) == RIG_VERSION
+        and any(b.name.startswith(CTL) for b in ob.data.bones)
+    )
 
 
-def limb_bones(limb: str, side: str) -> dict[str, str]:
-    upper, lower, end, joint, _ = LIMBS[limb]
-    names = {
-        "upper": f"{upper}_{side}",
-        "lower": f"{lower}_{side}",
-        "end": f"{end}_{side}",
-        "mch_upper": f"MCH-{upper}_{side}",
-        "mch_lower": f"MCH-{lower}_{side}",
-        "tgt_upper": f"TGT-{upper}_{side}",
-        "tgt_lower": f"TGT-{lower}_{side}",
-        "ik": f"IK-{end}_{side}",
-        "pole": f"IK-{joint}_{side}",
-        # What the chain reaches for and the end bone follows. The hand control is
-        # itself a rest copy of the hand; the foot's sits under the roll pivots.
-        "target": f"IK-{end}_{side}",
-    }
-    if limb == "leg":
-        names.update(
-            target=f"TGT-{end}_{side}",
-            toe=f"{TOE_BONE}_{side}",
-            ik_toe=f"IK-toe_{side}",
-            roll=f"IK-roll_{side}",
-            mch_heel=f"MCH-heel_{side}",
-            mch_ball=f"MCH-ball_{side}",
-        )
-    return names
-
-
-def follow_pairs(names: dict[str, str]) -> list[tuple[str, str]]:
-    """(game bone, the bone it follows under IK), parents first."""
-    pairs = [(names["upper"], names["tgt_upper"]), (names["lower"], names["tgt_lower"]), (names["end"], names["target"])]
-    if "toe" in names:
-        pairs.append((names["toe"], names["ik_toe"]))
-    return pairs
-
-
-def ik_controls(names: dict[str, str]) -> list[str]:
-    return [names[key] for key in ("ik", "pole", "roll", "ik_toe") if key in names]
-
-
-def has_rig(armature: bpy.types.Object) -> bool:
-    return armature.get(RIG_VERSION_PROP) == RIG_VERSION
-
-
-def rigged_limbs(armature: bpy.types.Object) -> list[tuple[str, str]]:
+def rigged_limbs(armature) -> list[tuple[str, str]]:
+    """The limbs this rig has IK controls for, in panel order."""
     return [
         (limb, side)
         for limb in LIMBS
         for side in SIDES
-        if limb_bones(limb, side)["ik"] in armature.pose.bones
+        if f"{CTL}{'hand' if limb == 'arm' else 'foot'}_ik_{side}" in armature.pose.bones
     ]
 
 
-def pole_position(a: Vector, b: Vector, c: Vector, fallback: Vector) -> Vector:
-    """A point out from joint b, in the plane of the limb a-b-c, on the outside of the bend."""
-    axis = c - a
-    direction = fallback
-    if axis.length > 1e-6:
-        on_axis = a + axis * ((b - a).dot(axis) / axis.length_squared)
-        bend = b - on_axis
-        if bend.length > 1e-4:
-            direction = bend.normalized()
-    return b + direction * POLE_DISTANCE
+def _points(arm):
+    heads = {b.name: b.head_local.copy() for b in arm.bones}
+    tails = {b.name: b.tail_local.copy() for b in arm.bones}
+    mats = {b.name: b.matrix_local.copy() for b in arm.bones}
+    parents = {b.name: (b.parent.name if b.parent else None) for b in arm.bones}
+    return heads, tails, mats, parents
 
 
-def _signed_angle(u: Vector, v: Vector, normal: Vector) -> float:
-    angle = u.angle(v)
-    return -angle if u.cross(v).angle(normal) < 1.0 else angle
+def _set_active(ob):
+    if bpy.context.object is not None and bpy.context.object.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.ops.object.select_all(action="DESELECT")
+    ob.hide_set(False)
+    ob.select_set(True)
+    bpy.context.view_layer.objects.active = ob
 
 
-def _pole_angle(base, ik, pole: Vector) -> float:
-    pole_normal = (ik.tail - base.head).cross(pole - base.head)
-    projected = pole_normal.cross(base.tail - base.head)
-    return _signed_angle(base.x_axis, projected, base.tail - base.head)
+def _store_originals(ob, heads, tails, mats, parents):
+    ob["cs2rig_originals"] = json.dumps(
+        {
+            name: {
+                "parent": parents[name],
+                "head": list(heads[name]),
+                "tail": list(tails[name]),
+                "matrix": [list(row) for row in mats[name]],
+            }
+            for name in heads
+        }
+    )
 
 
-def _copy_bone(edit_bones, source, name: str, parent):
-    bone = edit_bones.new(name)
-    bone.head, bone.tail, bone.roll = source.head, source.tail, source.roll
-    bone.parent = parent
-    bone.use_deform = False
-    return bone
+def original_bones(ob) -> dict:
+    raw = ob.get("cs2rig_originals")
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
 
 
-def _new_bone(edit_bones, name: str, head: Vector, tail: Vector, parent, z_towards: Vector | None = None):
-    bone = edit_bones.new(name)
-    bone.head, bone.tail = head, tail
-    bone.parent = parent
-    bone.use_deform = False
-    if z_towards is not None:
-        bone.align_roll(z_towards)
-    return bone
+def pole_point(shoulder, elbow, tip, distance=0.30):
+    """Pole target in the rest chain plane, on the joint's bump side.
+
+    Keeps the IK chain able to reproduce its rest pose exactly once the pole
+    angle is right, instead of pulling it a couple of degrees off plane.
+    """
+    shoulder, elbow, tip = Vector(shoulder), Vector(elbow), Vector(tip)
+    axis = tip - shoulder
+    if axis.length < 1e-6:
+        return elbow + Vector((0.0, distance, 0.0))
+    axis.normalize()
+    bump = (elbow - shoulder) - (elbow - shoulder).dot(axis) * axis
+    if bump.length < 1e-6:
+        return elbow + Vector((0.0, distance, 0.0))
+    return elbow + bump.normalized() * distance
 
 
-def _drive(armature: bpy.types.Object, owner, path: str, prop: str, expression: str = "") -> None:
-    """Drive a property from one of the armature's switches, without needing Python scripts enabled."""
-    driver = owner.driver_add(path).driver
+def _drive(armature, path: str, prop: str, expression: str = "ik") -> None:
+    """Drive a property from an armature switch, with a simple expression only.
+
+    Simple expressions are evaluated without Python scripts, so the rig works
+    on a factory-settings Blender.
+    """
+    curve = armature.driver_add(path)
+    driver = curve.driver
     variable = driver.variables.new()
     variable.name = "ik"
     variable.type = "SINGLE_PROP"
     variable.targets[0].id = armature
     variable.targets[0].data_path = f'["{prop}"]'
-    if expression:
-        driver.type = "SCRIPTED"
-        driver.expression = expression  # simple expressions are evaluated without Python
-    else:
-        driver.type = "AVERAGE"
+    driver.type = "SCRIPTED"
+    driver.expression = expression
 
 
-def _axis_along(bone: bpy.types.Bone, direction: Vector) -> tuple[str, float]:
+def _switch_ui(armature, prop: str, description: str, default: float) -> None:
+    armature[prop] = float(default)
+    try:
+        armature.id_properties_ui(prop).update(
+            min=0.0,
+            max=1.0,
+            soft_min=0.0,
+            soft_max=1.0,
+            default=float(default),
+            subtype="FACTOR",
+            description=description,
+        )
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# removal
+# --------------------------------------------------------------------------- #
+def remove(ob, quiet=False) -> None:
+    """Strip every trace of the control rig. The game skeleton is untouched."""
+    if ob is None or ob.type != "ARMATURE":
+        return
+    _set_active(ob)
+
+    for pose_bone in ob.pose.bones:
+        for constraint in list(pose_bone.constraints):
+            if constraint.name.startswith((RIG_CON, CONSTRAINT_PREFIX)):
+                pose_bone.constraints.remove(constraint)
+
+    animation = ob.animation_data
+    if animation is not None:
+        for curve in list(animation.drivers):
+            path = curve.data_path
+            if (
+                RIG_CON in path
+                or PROP_IK in path
+                or CONSTRAINT_PREFIX in path
+                or '["ik_' in path
+            ):
+                animation.drivers.remove(curve)
+    for pose_bone in list(ob.pose.bones):
+        try:
+            ob.driver_remove(f'pose.bones["{pose_bone.name}"].hide')
+        except Exception:
+            pass
+
+    bpy.ops.object.mode_set(mode="EDIT")
+    edit_bones = ob.data.edit_bones
+    doomed = [
+        bone
+        for bone in edit_bones
+        if rigdata.is_rig_bone(bone.name) or rigdata.is_old_rig_bone(bone.name)
+    ]
+    for bone in doomed:
+        edit_bones.remove(bone)
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    set_eye_look_keys(ob, False)
+    restored = restore_eyes(ob)
+    if restored and not quiet:
+        print("[cs2rig] eye weights restored:", restored)
+
+    doomed_keys = [
+        key
+        for key in ob.keys()
+        if key in FOLLOWS
+        or key.startswith("ik_")
+        or key in (RIG_VERSION_PROP, PROP_CLIP, "cs2rig_version", "cs2rig_originals")
+    ]
+    for key in doomed_keys:
+        del ob[key]
+
+    rig_layout.remove_shapes(ob)
+    rig_layout.cleanup(ob)
+    try:
+        ob.data.display_type = "OCTAHEDRAL"
+    except Exception:
+        pass
+    try:
+        ob.show_in_front = False
+    except Exception:
+        pass
+
+    if not quiet:
+        print(f"[cs2rig] removed {len(doomed)} rig bones")
+
+
+# --------------------------------------------------------------------------- #
+# build
+# --------------------------------------------------------------------------- #
+def build(ob, ik_default=True, make_widgets=True):
+    """Build the full-body control rig on an agent armature. Idempotent."""
+    if ob is None or ob.type != "ARMATURE":
+        raise ValueError("Select the agent armature first")
+
+    remove(ob, quiet=True)
+
+    arm = ob.data
+    heads, tails, mats, parents = _points(arm)
+    for needed in ("root_motion", "pelvis", "spine_0", "head_0"):
+        if needed not in heads:
+            raise ValueError(f"Not a CS2 agent skeleton - '{needed}' is missing")
+
+    _store_originals(ob, heads, tails, mats, parents)
+    _set_active(ob)
+
+    ik_chain = []  # (chain end bone, rest elbow, rest tip, pole control, target control)
+    switches = []  # (IK control, [(game bone, constraint), ...])
+
+    def direction(game):
+        next_name = IK_CHAIN_NEXT.get(game)
+        if next_name and next_name in heads and (heads[next_name] - heads[game]).length > 1e-4:
+            return (heads[next_name] - heads[game]).normalized(), (heads[next_name] - heads[game]).length
+        if game == "head_0":
+            return UP, 0.12
+        if game.startswith("ball_"):
+            return FORWARD, 0.08
+        if game == "root_motion":
+            return UP, 0.25
+        return (mats[game].to_3x3() @ Vector((0.0, 1.0, 0.0))).normalized(), 0.08
+
+    bpy.ops.object.mode_set(mode="EDIT")
+    edit_bones = arm.edit_bones
+
+    def ctl(name, head, tail, parent, ref=FORWARD):
+        bone = edit_bones.new(name)
+        bone.head = Vector(head)
+        bone.tail = Vector(tail)
+        if (bone.tail - bone.head).length < 1e-4:
+            bone.tail = bone.head + FORWARD * 0.03
+        bone.use_deform = False
+        bone.use_connect = False
+        if parent:
+            bone.parent = edit_bones[parent]
+        try:
+            bone.align_roll(Vector(ref))
+        except Exception:
+            pass
+        return bone
+
+    def xform(name, game, parent):
+        bone = edit_bones.new(name)
+        bone.head = heads[game]
+        bone.tail = tails[game]
+        bone.align_roll(mats[game].to_3x3() @ Vector((0.0, 0.0, 1.0)))
+        bone.use_deform = False
+        bone.use_connect = False
+        if parent:
+            bone.parent = edit_bones[parent]
+        return bone
+
+    def control(game, parent, tail=None, ref=FORWARD, scale=0.6):
+        """Anatomical control plus the rest-preserving bone that drives the game bone."""
+        delta, length = direction(game)
+        if tail is None:
+            tail = heads[game] + delta * max(min(length * scale, 0.15), 0.03)
+        ref = Vector(ref)
+        if game.startswith("finger_"):
+            # local X = curl axis, so +X rotation always bends toward the palm
+            side = game[-1]
+            wrist = heads.get("hand_" + side)
+            along = Vector(tail) - heads[game]
+            if wrist is not None and along.length > 1e-6:
+                axis = along.normalized().cross(wrist - heads[game])
+                if axis.length > 1e-6:
+                    axis.normalize()
+                    ref = axis.cross(along.normalized())
+        ctl(CTL + game, heads[game], tail, parent, ref)
+        xform(MCH + game, game, CTL + game)
+        return CTL + game
+
+    def ik_bone(name, head, tail, parent):
+        bone = edit_bones.new(name)
+        bone.head = Vector(head)
+        bone.tail = Vector(tail)
+        bone.use_deform = False
+        bone.use_connect = False
+        if parent:
+            bone.parent = edit_bones[parent]
+        try:
+            bone.align_roll(FORWARD)
+        except Exception:
+            pass
+        return bone
+
+    # --- root / pelvis / spine -------------------------------------------- #
+    control("root_motion", None, tail=heads["root_motion"] + UP * 0.25, ref=FORWARD)
+    control("pelvis", CTL + "root_motion", tail=heads["pelvis"] + direction("pelvis")[0] * 0.12)
+
+    spine_parent = CTL + "pelvis"
+    for name in SPINE:
+        if name not in heads:
+            continue
+        control(name, spine_parent)
+        spine_parent = CTL + name
+
+    # --- arms -------------------------------------------------------------- #
+    palm_normal = {}
+    for side in SIDES:
+        clavicle, upper = f"clavicle_{side}", f"arm_upper_{side}"
+        lower, hand = f"arm_lower_{side}", f"hand_{side}"
+        if upper not in heads:
+            continue
+
+        if clavicle in heads:
+            control(clavicle, CTL + "spine_3")
+            control(upper, CTL + clavicle)
+        else:
+            control(upper, CTL + "spine_3")
+        control(lower, CTL + upper)
+        control(hand, CTL + lower, tail=heads[f"finger_middle_meta_{side}"])
+
+        across = heads[f"finger_index_meta_{side}"] - heads[f"finger_pinky_meta_{side}"]
+        hand_dir = heads[f"finger_middle_meta_{side}"] - heads[hand]
+        if across.length > 1e-5 and hand_dir.length > 1e-5:
+            palm_normal[side] = across.cross(hand_dir).normalized()
+
+        shoulder, elbow, tip = heads[upper], heads[lower], heads[hand]
+        pole = pole_point(shoulder, elbow, tip, 0.30)
+        ctl(
+            f"CTL_elbow_pole_{side}",
+            pole,
+            pole + (pole - elbow).normalized() * 0.12,
+            CTL + "spine_3",
+        )
+
+        ik_bone(IKB + upper, shoulder, elbow, CTL + (clavicle if clavicle in heads else "spine_3"))
+        ik_bone(IKB + lower, elbow, tip, IKB + upper)
+        xform(MCH + upper + "_IK", upper, IKB + upper)
+        xform(MCH + lower + "_IK", lower, IKB + lower)
+
+        ctl(f"CTL_hand_ik_{side}", tip, tip + (tip - elbow).normalized() * 0.09, CTL + "root_motion")
+        xform(f"MCH_hand_{side}_IK", hand, f"CTL_hand_ik_{side}")
+
+        ik_chain.append((IKB + lower, elbow, tip, f"CTL_elbow_pole_{side}", f"CTL_hand_ik_{side}"))
+
+        # fingers hang off the *game* hand so they follow IK and FK alike
+        for finger, count in FINGERS:
+            if count == 4:
+                sequence = [
+                    f"finger_{finger}_meta_{side}",
+                    f"finger_{finger}_0_{side}",
+                    f"finger_{finger}_1_{side}",
+                    f"finger_{finger}_2_{side}",
+                ]
+            else:
+                sequence = [
+                    f"finger_{finger}_0_{side}",
+                    f"finger_{finger}_1_{side}",
+                    f"finger_{finger}_2_{side}",
+                ]
+            parent = hand
+            for bone in sequence:
+                if bone not in heads:
+                    continue
+                control(bone, parent, ref=palm_normal.get(side, FORWARD), scale=0.7)
+                parent = CTL + bone
+
+    # --- legs -------------------------------------------------------------- #
+    for side in SIDES:
+        upper, lower = f"leg_upper_{side}", f"leg_lower_{side}"
+        ankle, ball = f"ankle_{side}", f"ball_{side}"
+        if upper not in heads:
+            continue
+
+        control(upper, CTL + "pelvis")
+        control(lower, CTL + upper)
+        control(ankle, CTL + lower)
+
+        ik_bone(IKB + upper, heads[upper], heads[lower], CTL + "pelvis")
+        ik_bone(IKB + lower, heads[lower], heads[ankle], IKB + upper)
+        xform(MCH + upper + "_IK", upper, IKB + upper)
+        xform(MCH + lower + "_IK", lower, IKB + lower)
+
+        ctl(f"CTL_foot_ik_{side}", heads[ankle], heads[ankle] + FORWARD * 0.12, CTL + "root_motion")
+        xform(f"MCH_ankle_{side}_IK", ankle, f"CTL_foot_ik_{side}")
+
+        knee_pole = pole_point(heads[upper], heads[lower], heads[ankle], 0.45)
+        ctl(
+            f"CTL_knee_pole_{side}",
+            knee_pole,
+            knee_pole + (knee_pole - heads[lower]).normalized() * 0.12,
+            CTL + "pelvis",
+        )
+
+        # the toe follows the resolved ankle in both modes
+        control(ball, ankle, ref=UP, scale=0.8)
+
+        ik_chain.append(
+            (IKB + lower, heads[lower], heads[ankle], f"CTL_knee_pole_{side}", f"CTL_foot_ik_{side}")
+        )
+
+    # --- eyes -------------------------------------------------------------- #
+    if EYE_TARGET in heads:
+        ctl(f"CTL_{EYE_TARGET}", heads[EYE_TARGET], heads[EYE_TARGET] + FORWARD * 0.10, CTL + "head_0")
+
+    for eye_side in rigdata.EYES:
+        eye = f"eyeball_{eye_side}"
+        if eye not in heads or EYE_TARGET not in heads:
+            continue
+        aim = f"MCH_eye_aim_{eye_side}"
+        ctl(aim, heads[eye], heads[eye] + FORWARD * 0.07, CTL + "head_0", ref=UP)
+        xform(MCH + eye, eye, aim)
+
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    # --- constraints ------------------------------------------------------- #
+    pose_bones = ob.pose.bones
+
+    def copy_tr(bone_name, target, name=RIG_CON + "COPY"):
+        constraint = pose_bones[bone_name].constraints.new("COPY_TRANSFORMS")
+        constraint.name = name
+        constraint.target = ob
+        constraint.subtarget = target
+        constraint.target_space = "WORLD"
+        constraint.owner_space = "WORLD"
+        constraint.mix_mode = "REPLACE"
+        return constraint
+
+    # every controlled game bone copies its rest-preserving mechanism bone
+    controlled = [
+        bone.name[len(CTL):]
+        for bone in arm.bones
+        if bone.name.startswith(CTL) and (MCH + bone.name[len(CTL):]) in arm.bones
+    ]
+    for game in controlled:
+        copy_tr(game, MCH + game)
+
+    if EYE_TARGET in pose_bones:
+        for constraint in list(pose_bones[EYE_TARGET].constraints):
+            if constraint.name.startswith(RIG_CON):
+                pose_bones[EYE_TARGET].constraints.remove(constraint)
+        constraint = pose_bones[EYE_TARGET].constraints.new("COPY_LOCATION")
+        constraint.name = RIG_CON + "EYE"
+        constraint.target = ob
+        constraint.subtarget = f"CTL_{EYE_TARGET}"
+        constraint.target_space = "WORLD"
+        constraint.owner_space = "WORLD"
+
+    for side in SIDES:
+        upper, lower, hand = f"arm_upper_{side}", f"arm_lower_{side}", f"hand_{side}"
+        if upper not in pose_bones:
+            continue
+        ik_upper = copy_tr(upper, MCH + upper + "_IK", RIG_CON + "IK")
+        ik_lower = copy_tr(lower, MCH + lower + "_IK", RIG_CON + "IK")
+        ik_hand = copy_tr(hand, f"MCH_hand_{side}_IK", RIG_CON + "IK")
+        solver = pose_bones[IKB + lower].constraints.new("IK")
+        solver.name = RIG_CON + "IK"
+        solver.target, solver.subtarget = ob, f"CTL_hand_ik_{side}"
+        solver.pole_target, solver.pole_subtarget = ob, f"CTL_elbow_pole_{side}"
+        solver.chain_count = 2
+        solver.use_stretch = False
+        switches.append(
+            (f"CTL_hand_ik_{side}", [(upper, ik_upper), (lower, ik_lower), (hand, ik_hand)])
+        )
+
+        leg_upper, leg_lower, ankle = f"leg_upper_{side}", f"leg_lower_{side}", f"ankle_{side}"
+        if leg_upper not in pose_bones:
+            continue
+        ik_leg_upper = copy_tr(leg_upper, MCH + leg_upper + "_IK", RIG_CON + "IK")
+        ik_leg_lower = copy_tr(leg_lower, MCH + leg_lower + "_IK", RIG_CON + "IK")
+        ik_ankle = copy_tr(ankle, f"MCH_ankle_{side}_IK", RIG_CON + "IK")
+        solver = pose_bones[IKB + leg_lower].constraints.new("IK")
+        solver.name = RIG_CON + "IK"
+        solver.target, solver.subtarget = ob, f"CTL_foot_ik_{side}"
+        solver.pole_target, solver.pole_subtarget = ob, f"CTL_knee_pole_{side}"
+        solver.chain_count = 2
+        solver.use_stretch = False
+        switches.append(
+            (
+                f"CTL_foot_ik_{side}",
+                [(leg_upper, ik_leg_upper), (leg_lower, ik_leg_lower), (ankle, ik_ankle)],
+            )
+        )
+
+    # eyes: an anatomical aim bone tracks the target, and the eyeball follows
+    # it through its rest-preserving child, so the Source eye roll never
+    # matters and the gaze is exact
+    for eye_side in rigdata.EYES:
+        eye = f"eyeball_{eye_side}"
+        aim = f"MCH_eye_aim_{eye_side}"
+        if aim in pose_bones and EYE_TARGET in pose_bones:
+            constraint = pose_bones[aim].constraints.new("DAMPED_TRACK")
+            constraint.name = RIG_CON + "EYE"
+            constraint.target = ob
+            constraint.subtarget = EYE_TARGET
+            constraint.track_axis = "TRACK_Y"
+            limit = pose_bones[aim].constraints.new("LIMIT_ROTATION")
+            limit.name = RIG_CON + "EYE_LIMIT"
+            limit.owner_space = "LOCAL"
+            limit.use_limit_x = True
+            limit.min_x = math.radians(-25.0)
+            limit.max_x = math.radians(25.0)
+            limit.use_limit_z = True
+            limit.min_z = math.radians(-35.0)
+            limit.max_z = math.radians(35.0)
+            limit.use_transform_limit = False
+        if MCH + eye in pose_bones:
+            copy_tr(eye, MCH + eye, RIG_CON + "EYE")
+
+    # --- switch properties + drivers --------------------------------------- #
+    for control_name, constraints in switches:
+        limb, side = ("arm" if "hand" in control_name else "leg"), control_name[-1]
+        prop = switch_prop(limb, side)
+        _switch_ui(
+            ob,
+            prop,
+            f"{'Arm' if limb == 'arm' else 'Leg'} {side}: 0 = FK, 1 = IK",
+            1.0 if ik_default else 0.0,
+        )
+        value = 1.0 if ik_default else 0.0
+        pose_bones[control_name][PROP_IK] = value
+        try:
+            pose_bones[control_name].id_properties_ui(PROP_IK).update(
+                min=0.0,
+                max=1.0,
+                soft_min=0.0,
+                soft_max=1.0,
+                default=value,
+                subtype="FACTOR",
+                description="0 = FK, 1 = IK (driven by the armature switch)",
+            )
+        except Exception:
+            pass
+        for bone_name, constraint in constraints:
+            path = f'pose.bones["{bone_name}"].constraints["{constraint.name}"].influence'
+            try:
+                _drive(ob, path, prop)
+            except Exception as exc:  # pragma: no cover
+                print(f"[cs2rig] driver failed on {path}: {exc}")
+        try:
+            # mirror the switch on the control, where animators look for it
+            _drive(ob, f'pose.bones["{control_name}"]["{PROP_IK}"]', prop)
+        except Exception as exc:  # pragma: no cover
+            print(f"[cs2rig] mirror driver failed on {control_name}: {exc}")
+
+    for prop, (owner_name, target_name, label) in FOLLOWS.items():
+        if owner_name not in pose_bones or target_name not in pose_bones:
+            continue
+        _switch_ui(ob, prop, label, 0.0)
+        constraint = pose_bones[owner_name].constraints.new("CHILD_OF")
+        constraint.name = PARENT_CONSTRAINT
+        constraint.target = ob
+        constraint.subtarget = target_name
+        path = f'pose.bones["{owner_name}"].constraints["{PARENT_CONSTRAINT}"].influence'
+        _drive(ob, path, prop, "ik")
+
+    ob.update_tag()
+    bpy.context.view_layer.update()
+
+    # --- twist distribution ------------------------------------------------- #
+    _add_twists(ob)
+
+    # --- pole angles -------------------------------------------------------- #
+    _solve_poles(ob, ik_chain)
+
+    # --- display ------------------------------------------------------------ #
+    rig_layout.organise(ob)
+    if make_widgets:
+        try:
+            rig_layout.add_shapes(ob)
+        except Exception as exc:
+            print(f"[cs2rig] widget setup skipped: {exc}")
+
+    set_eye_look_keys(ob, True)
+    bound = bind_eyes(ob)
+    if bound:
+        print("[cs2rig] eyeballs bound:", bound)
+
+    ob[RIG_VERSION_PROP] = RIG_VERSION
+    ob[PROP_CLIP] = False
+    ob.update_tag()
+    bpy.context.view_layer.update()
+    return ob
+
+
+def _twist_about_axis(pose_bone, rest_matrix):
+    """Signed rotation of a pose bone about its own rest length axis."""
+    axis = (rest_matrix.to_3x3() @ Vector((0.0, 1.0, 0.0))).normalized()
+    delta = pose_bone.matrix.to_3x3() @ rest_matrix.to_3x3().inverted()
+    quaternion = delta.to_quaternion()
+    return 2.0 * math.atan2(Vector((quaternion.x, quaternion.y, quaternion.z)).dot(axis), quaternion.w)
+
+
+def _solve_poles(ob, ik_chain):
+    """Find the pole angle that does not roll the limb.
+
+    The chain rest pose is nearly straight, so calibrating there is useless:
+    every pole angle gives the same positions and the roll is ambiguous. The
+    chain is therefore bent into three test poses, and the angle that keeps the
+    upper bone free of twist about its own axis is kept.
+    """
+    view_layer = bpy.context.view_layer
+    bones = ob.data.bones
+    for end_bone, _rest_elbow, _rest_tip, _pole, target_name in ik_chain:
+        solver = next((c for c in ob.pose.bones[end_bone].constraints if c.type == "IK"), None)
+        if solver is None:
+            continue
+        target = ob.pose.bones[target_name]
+        start = ob.pose.bones[end_bone].parent
+        if start is None:
+            continue
+        saved = target.matrix.copy()
+        rest_head = target.head.copy()
+        shoulder = start.head.copy()
+        start_rest = bones[start.name].matrix_local
+        poses = []
+        for factor in (0.62, 0.44, 0.30):
+            bend = saved.copy()
+            bend.translation = shoulder + (rest_head - shoulder) * factor
+            poses.append(bend)
+
+        def error(degrees):
+            solver.pole_angle = math.radians(degrees)
+            total = 0.0
+            for bend in poses:
+                target.matrix = bend
+                view_layer.update()
+                evaluated = ob.evaluated_get(bpy.context.evaluated_depsgraph_get())
+                total += abs(_twist_about_axis(evaluated.pose.bones[start.name], start_rest))
+            return total
+
+        coarse = min(range(-180, 180, 10), key=error)
+        fine = min((coarse + i * 0.25 for i in range(-40, 41)), key=error)
+        solver.pole_angle = math.radians(fine)
+        target.matrix = saved
+        view_layer.update()
+    view_layer.update()
+
+
+# --------------------------------------------------------------------------- #
+# twists (also used by the first-person arms)
+# --------------------------------------------------------------------------- #
+def _axis_along(bone, direction_vec):
     """The bone's local axis closest to a direction, and whether it points with or against it."""
-    local = bone.matrix_local.to_3x3().inverted() @ direction
+    local = bone.matrix_local.to_3x3().inverted() @ direction_vec
     index = max(range(3), key=lambda i: abs(local[i]))
     return "xyz"[index], 1.0 if local[index] > 0 else -1.0
 
 
-def _add_twists(armature: bpy.types.Object) -> int:
+def _add_twists(armature) -> int:
+    """Share wrist/forearm twist with the game's twist bones, always on.
+
+    The game turns its twist bones itself and clips carry nothing for them, so
+    these constraints are not part of the rig-mode only set: they work on a raw
+    game clip too, which is what the first-person arms rely on.
+    """
     bones, pose_bones = armature.data.bones, armature.pose.bones
     count = 0
     for side in SIDES:
@@ -216,234 +751,354 @@ def _add_twists(armature: bpy.types.Object) -> int:
     return count
 
 
-def build_rig(context: bpy.types.Context, armature: bpy.types.Object) -> list[tuple[str, str]]:
-    """Add IK controls to an imported agent. Returns the limbs that were rigged."""
-    if has_rig(armature):
-        return rigged_limbs(armature)
-    if RIG_VERSION_PROP in armature.keys():
-        remove_rig(context, armature)  # built by an older version
-    bones = armature.data.bones
-    if ROOT_BONE not in bones:
-        raise RuntimeError(f"This skeleton has no '{ROOT_BONE}' bone, so it is not a CS2 agent.")
-    limbs = [
-        (limb, side)
-        for limb in LIMBS
-        for side in SIDES
-        if all(limb_bones(limb, side)[k] in bones for k in ("upper", "lower", "end"))
-    ]
-    if not limbs:
-        raise RuntimeError("No arm or leg bones were found on this skeleton.")
-
-    context.view_layer.objects.active = armature
-    bpy.ops.object.mode_set(mode="EDIT")
-    edit_bones = armature.data.edit_bones
-    root = edit_bones[ROOT_BONE]
-    pole_angles = {}
-    with_roll = set()
-    for limb, side in limbs:
-        names = limb_bones(limb, side)
-        upper, lower, end = edit_bones[names["upper"]], edit_bones[names["lower"]], edit_bones[names["end"]]
-        a, b, c = upper.head.copy(), lower.head.copy(), end.head.copy()
-        pole_at = pole_position(a, b, c, LIMBS[limb][4])
-
-        plane_normal = (b - a).cross(pole_at - a)
-        mch_upper = _new_bone(edit_bones, names["mch_upper"], a, b, upper.parent, plane_normal)
-        mch_lower = _new_bone(edit_bones, names["mch_lower"], b, c, mch_upper, plane_normal)
-        mch_lower.use_connect = True
-        ik = _copy_bone(edit_bones, end, names["ik"], root)
-        _new_bone(edit_bones, names["pole"], pole_at, pole_at + Vector((0.0, 0.0, 0.08)), root)
-        _copy_bone(edit_bones, upper, names["tgt_upper"], mch_upper)
-        _copy_bone(edit_bones, lower, names["tgt_lower"], mch_lower)
-        pole_angles[(limb, side)] = _pole_angle(mch_upper, mch_lower, pole_at)
-
-        toe = edit_bones.get(names.get("toe", ""))
-        if limb == "leg":
-            # Roll pivots: the foot control carries the heel pivot, which carries the
-            # ball pivot, which carries the ankle. Toes hang off the heel pivot so
-            # they stay on the ground while the heel lifts.
-            ball_at = toe.head.copy() if toe else c + rig_layout.FORWARD * 0.12
-            forward = Vector((ball_at.x - c.x, ball_at.y - c.y, 0.0))
-            forward = forward.normalized() if forward.length > 1e-4 else rig_layout.FORWARD.copy()
-            heel_at = Vector((c.x, c.y, 0.0)) - forward * HEEL_BEHIND_ANKLE
-            step = forward * 0.08
-            heel = _new_bone(edit_bones, names["mch_heel"], heel_at, heel_at + step, ik, UP)
-            ball = _new_bone(edit_bones, names["mch_ball"], ball_at, ball_at + step, heel, UP)
-            roll_at = heel_at - forward * 0.08 + UP * 0.05
-            _new_bone(edit_bones, names["roll"], roll_at, roll_at + step, ik, UP)
-            _copy_bone(edit_bones, end, names["target"], ball)
-            if toe:
-                _copy_bone(edit_bones, toe, names["ik_toe"], heel)
-            with_roll.add((limb, side))
-    _new_bone(edit_bones, rig_layout.ROOT_DISPLAY_BONE, root.head, root.head + Vector((0.0, 0.2, 0.0)), None)
-    bpy.ops.object.mode_set(mode="POSE")
-
-    pose_bones = armature.pose.bones
-    follow_root = pose_bones[rig_layout.ROOT_DISPLAY_BONE].constraints.new("COPY_LOCATION")
-    follow_root.target = armature
-    follow_root.subtarget = ROOT_BONE
-    for limb, side in limbs:
-        names = limb_bones(limb, side)
-        prop = switch_prop(limb, side)
-        armature[prop] = 0.0
-        ui = armature.id_properties_ui(prop)
-        ui.update(min=0.0, max=1.0, soft_min=0.0, soft_max=1.0, description="0 = game clip / FK, 1 = IK control")
-
-        solver = pose_bones[names["mch_lower"]].constraints.new("IK")
-        solver.target = armature
-        solver.subtarget = names["target"]
-        solver.pole_target = armature
-        solver.pole_subtarget = names["pole"]
-        solver.pole_angle = pole_angles[(limb, side)]
-        solver.chain_count = 2
-        solver.use_stretch = False
-
-        if (limb, side) in with_roll:
-            roll = pose_bones[names["roll"]]
-            roll.rotation_mode = "XYZ"
-            roll.lock_location = roll.lock_scale = (True, True, True)
-            roll.lock_rotation = (False, True, True)
-            # Rolling one way tips the foot back on its heel, the other way lifts the heel off the ball.
-            for pivot, low, high in ((names["mch_heel"], 0.0, ROLL_LIMIT), (names["mch_ball"], -ROLL_LIMIT, 0.0)):
-                copy = pose_bones[pivot].constraints.new("COPY_ROTATION")
-                copy.name = ROLL_CONSTRAINT
-                copy.target = armature
-                copy.subtarget = names["roll"]
-                copy.target_space = copy.owner_space = "LOCAL"
-                copy.use_y = copy.use_z = False
-                limit = pose_bones[pivot].constraints.new("LIMIT_ROTATION")
-                limit.name = ROLL_CONSTRAINT
-                limit.owner_space = "LOCAL"
-                limit.use_limit_x = True
-                limit.min_x, limit.max_x = low, high
-
-        for game, target in follow_pairs(names):
-            if game not in pose_bones or target not in pose_bones:
-                continue
-            follow = pose_bones[game].constraints.new("COPY_TRANSFORMS")
-            follow.name = FOLLOW_CONSTRAINT
-            follow.target = armature
-            follow.subtarget = target
-            _drive(armature, follow, "influence", prop)
-            # Show only the controls that currently drive the limb: IK controls sit at
-            # stale positions while the clip drives it, and FK rings do nothing under IK.
-            _drive(armature, armature, f'pose.bones["{game}"].hide', prop, "ik >= 0.5")
-
-        pose_bones[names["pole"]].lock_rotation = (True, True, True)
-        pose_bones[names["pole"]].lock_scale = (True, True, True)
-        for control in ik_controls(names):
-            if control in pose_bones:
-                _drive(armature, armature, f'pose.bones["{control}"].hide', prop, "ik < 0.5")
-
-    for prop, (owner, target, label) in FOLLOWS.items():
-        if owner not in pose_bones or target not in pose_bones:
+# --------------------------------------------------------------------------- #
+# eyes
+# --------------------------------------------------------------------------- #
+def _mesh_components(mesh):
+    """Vertex islands, as lists of vertex indices."""
+    neighbours = [[] for _ in range(len(mesh.vertices))]
+    for edge in mesh.edges:
+        a, b = edge.vertices
+        neighbours[a].append(b)
+        neighbours[b].append(a)
+    seen = [False] * len(mesh.vertices)
+    islands = []
+    for start in range(len(mesh.vertices)):
+        if seen[start]:
             continue
-        armature[prop] = 0.0
-        armature.id_properties_ui(prop).update(min=0.0, max=1.0, soft_min=0.0, soft_max=1.0, description=label)
-        follow = pose_bones[owner].constraints.new("CHILD_OF")
-        follow.name = PARENT_CONSTRAINT
-        follow.target = armature
-        follow.subtarget = target
-        _drive(armature, follow, "influence", prop)
-
-    _add_twists(armature)
-    rig_layout.organise(armature)
-    rig_layout.add_shapes(armature)
-    armature[RIG_VERSION_PROP] = RIG_VERSION
-    return limbs
-
-
-def remove_rig(context: bpy.types.Context, armature: bpy.types.Object) -> None:
-    """Take the controls off again, leaving the game skeleton and its animation as imported."""
-    context.view_layer.objects.active = armature
-    if context.mode != "OBJECT":
-        bpy.ops.object.mode_set(mode="OBJECT")
-    for pose_bone in armature.pose.bones:
-        for constraint in [c for c in pose_bone.constraints if c.name.startswith(CONSTRAINT_PREFIX)]:
-            constraint.driver_remove("influence")
-            pose_bone.constraints.remove(constraint)
-    rig_layout.remove_shapes(armature)
-    for pose_bone in armature.pose.bones:
-        if armature.driver_remove(f'pose.bones["{pose_bone.name}"].hide'):
-            pose_bone.hide = False
-    bpy.ops.object.mode_set(mode="EDIT")
-    edit_bones = armature.data.edit_bones
-    for bone in [b for b in edit_bones if b.name.startswith(RIG_BONE_PREFIXES)]:
-        edit_bones.remove(bone)
-    bpy.ops.object.mode_set(mode="OBJECT")
-    for key in [k for k in armature.keys() if k.startswith("ik_") or k in FOLLOWS or k == RIG_VERSION_PROP]:
-        del armature[key]
-    rig_layout.organise(armature)
-    armature.data.display_type = "OCTAHEDRAL"
-    armature.show_in_front = False
+        stack = [start]
+        seen[start] = True
+        island = []
+        while stack:
+            vertex = stack.pop()
+            island.append(vertex)
+            for neighbour in neighbours[vertex]:
+                if not seen[neighbour]:
+                    seen[neighbour] = True
+                    stack.append(neighbour)
+        islands.append(island)
+    return islands
 
 
-def _set_matrix(context, pose_bone, matrix: Matrix) -> None:
-    pose_bone.matrix = matrix
-    context.view_layer.update()  # children read the parent's evaluated matrix
+def _agent_meshes(ob):
+    return [
+        obj
+        for obj in bpy.data.objects
+        if obj.type == "MESH"
+        and (obj.parent is ob or any(m.type == "ARMATURE" and m.object is ob for m in obj.modifiers))
+    ]
 
 
-def snap_ik_to_fk(context: bpy.types.Context, armature: bpy.types.Object, limb: str, side: str) -> None:
-    """Move the IK controls onto the current pose and switch the limb to IK."""
-    names = limb_bones(limb, side)
-    pose_bones = armature.pose.bones
-    upper, lower, end = (pose_bones[names[k]] for k in ("upper", "lower", "end"))
-    end_matrix = end.matrix.copy()
-    toe = pose_bones.get(names.get("toe", ""))
-    toe_matrix = toe.matrix.copy() if toe else None
-    a, b, c = upper.head.copy(), lower.head.copy(), end.head.copy()
+def set_eye_look_keys(ob, muted) -> int:
+    """Mute the game's eye-look morphs so they never stack on the rig.
 
-    # Clips can move the shoulder/hip bone itself; keep the chain's start on it.
-    mch_upper = pose_bones[names["mch_upper"]]
-    start = mch_upper.matrix.copy()
-    start.translation = a
-    _set_matrix(context, mch_upper, start)
-    if "roll" in names and names["roll"] in pose_bones:
-        pose_bones[names["roll"]].matrix_basis.identity()  # the foot control alone carries the pose
-    _set_matrix(context, pose_bones[names["ik"]], end_matrix)
-    if toe_matrix is not None and names["ik_toe"] in pose_bones:
-        _set_matrix(context, pose_bones[names["ik_toe"]], toe_matrix)
-    pole = pose_bones[names["pole"]]
-    pole_matrix = pole.bone.matrix_local.copy()
-    pole_matrix.translation = pole_position(a, b, c, LIMBS[limb][4])
-    _set_matrix(context, pole, pole_matrix)
-    armature[switch_prop(limb, side)] = 1.0
-    armature.update_tag()
-    context.view_layer.update()
+    CS2 moves eyes with morphs; when the rig drives the eyeballs the morphs
+    must be off, otherwise both apply and the eyes double up.
+    """
+    count = 0
+    for mesh in _agent_meshes(ob):
+        if not mesh.data.shape_keys:
+            continue
+        for key in mesh.data.shape_keys.key_blocks:
+            if key.name.lower().startswith(EYE_LOOK_PREFIX):
+                key.mute = bool(muted)
+                count += 1
+    return count
 
 
-def snap_fk_to_ik(context: bpy.types.Context, armature: bpy.types.Object, limb: str, side: str) -> None:
-    """Copy the IK result onto the game bones and switch the limb back to FK."""
-    pose_bones = armature.pose.bones
-    chain = [pose_bones[game] for game, _ in follow_pairs(limb_bones(limb, side)) if game in pose_bones]
-    solved = [bone.matrix.copy() for bone in chain]
-    armature[switch_prop(limb, side)] = 0.0
-    armature.update_tag()
-    context.view_layer.update()
-    for bone, matrix in zip(chain, solved):
-        _set_matrix(context, bone, matrix)
+def restore_eyes(ob) -> dict:
+    """Put the eyeball weights back exactly as they were before Bind Eyes."""
+    restored = {}
+    for mesh in _agent_meshes(ob):
+        raw = mesh.get("cs2rig_eye_backup")
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        for index, weights in data.items():
+            vertex = int(index)
+            for group in mesh.vertex_groups:
+                group.remove([vertex])
+            for name, weight in weights:
+                group = mesh.vertex_groups.get(name)
+                if group is not None:
+                    group.add([vertex], weight, "REPLACE")
+        restored[mesh.name] = len(data)
+        del mesh["cs2rig_eye_backup"]
+    bpy.context.view_layer.update()
+    return restored
 
 
-def follows(armature: bpy.types.Object) -> list[str]:
+def bind_eyes(ob, radius=0.03, max_faces=250) -> dict:
+    """Weight the eyeball islands to eyeball_l/r.
+
+    CS2 agents keep the eye geometry on head_0 and move it with morphs, so the
+    eyeball bones in the skeleton do nothing. This finds the eyeball islands
+    (small, centred on the bone) and binds them rigidly to the bones, which is
+    what makes an eye-target rig work. A masked agent with no eye geometry
+    simply returns an empty dict.
+    """
+    arm = ob.data
+    if "eyeball_l" not in arm.bones:
+        return {}
+    meshes = _agent_meshes(ob)
+    result = {}
+    for side in rigdata.EYES:
+        bone = arm.bones[f"eyeball_{side}"]
+        centre_target = bone.head_local
+        best = None
+        for mesh in meshes:
+            group = mesh.vertex_groups.get(f"eyeball_{side}")
+            if group is None:
+                continue
+            for island in _mesh_components(mesh.data):
+                if len(island) > max_faces:
+                    continue
+                centre = sum((mesh.data.vertices[i].co for i in island), Vector()) / len(island)
+                distance = (centre - centre_target).length
+                if distance > radius:
+                    continue
+                if best is None or distance < best[0]:
+                    best = (distance, mesh, group, island)
+        if best is None:
+            continue
+        _, mesh, group, island = best
+        backup = {}
+        if "cs2rig_eye_backup" in mesh:
+            try:
+                backup = json.loads(mesh["cs2rig_eye_backup"])
+            except (TypeError, ValueError):
+                backup = {}
+        for index in island:
+            if str(index) in backup:
+                continue
+            backup[str(index)] = [
+                [mesh.vertex_groups[group.group].name, round(group.weight, 6)]
+                for group in mesh.data.vertices[index].groups
+            ]
+        mesh["cs2rig_eye_backup"] = json.dumps(backup)
+        for vertex_group in mesh.vertex_groups:
+            vertex_group.remove(island)
+        group.add(island, 1.0, "REPLACE")
+        result[side] = (mesh.name, len(island))
+    bpy.context.view_layer.update()
+    return result
+
+
+def blink_key(ob):
+    """The body mesh's ``blink_eyes`` shape key, or None when the agent has no eyes."""
+    for mesh in _agent_meshes(ob):
+        keys = mesh.data.shape_keys
+        if keys and BLINK_KEY in keys.key_blocks:
+            return keys.key_blocks[BLINK_KEY]
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# clip mode / snapping
+# --------------------------------------------------------------------------- #
+def clip_mode(ob) -> bool:
+    return bool(ob and ob.get(PROP_CLIP, False))
+
+
+def set_clip_mode(ob, clip) -> None:
+    """Mute every rig constraint so imported game clips play untouched.
+
+    Also hands the eye-look morphs back to the game: in rig mode they are
+    muted because the eyeball bones drive the gaze, in clip mode they are live
+    again so the clip's own eye animation shows.
+    """
+    for pose_bone in ob.pose.bones:
+        for constraint in pose_bone.constraints:
+            if constraint.name.startswith(RIG_CON):
+                constraint.mute = bool(clip)
+    set_eye_look_keys(ob, not clip)
+    ob[PROP_CLIP] = bool(clip)
+    ob.update_tag()
+    bpy.context.view_layer.update()
+
+
+def _world_delta(ob, bone_name):
+    rest = ob.data.bones[bone_name].matrix_local
+    return ob.pose.bones[bone_name].matrix @ rest.inverted()
+
+
+def _depth(pose_bone) -> int:
+    return len(pose_bone.parent_recursive)
+
+
+def _has_active_clip(ob) -> bool:
+    """True when the armature has a live CS2 game clip on its action or NLA tracks."""
+    animation = ob.animation_data
+    if animation is None:
+        return False
+    action = animation.action
+    if action is not None and action.get(rigdata.CLIP_PROP):
+        return True
+    for track in getattr(animation, "nla_tracks", ()):
+        if track.mute:
+            continue
+        for strip in track.strips:
+            if not strip.mute and strip.action is not None and strip.action.get(rigdata.CLIP_PROP):
+                return True
+    return False
+
+
+def capture_pose(ob) -> int:
+    """Put the pose the clip is currently showing onto the controls.
+
+    Called when leaving Clip Mode with a game clip or NLA chain loaded: the rig
+    then holds the frame instead of snapping back to the bind pose. Without a
+    clip there is nothing to capture and the controls are left alone.
+    """
+    if not _has_active_clip(ob):
+        return 0
+
+    pose_bones = ob.pose.bones
+    pairs = [
+        (pose_bone.name, pose_bone.name[len(CTL):])
+        for pose_bone in pose_bones
+        if pose_bone.name.startswith(CTL)
+        and pose_bone.name[len(CTL):] in ob.data.bones
+        and (MCH + pose_bone.name[len(CTL):]) in ob.data.bones
+    ]
+    deltas = {game: _world_delta(ob, game) for _control, game in pairs}
+    for control_name, game in sorted(pairs, key=lambda pair: _depth(pose_bones[pair[0]])):
+        pose_bones[control_name].matrix = deltas[game] @ ob.data.bones[control_name].matrix_local
+        bpy.context.view_layer.update()
+
+    for limb, end, pole in (
+        ("arm", "hand", "elbow_pole"),
+        ("leg", "ankle", "knee_pole"),
+    ):
+        for side in SIDES:
+            control_name = f"CTL_{'hand' if limb == 'arm' else 'foot'}_ik_{side}"
+            if control_name not in pose_bones:
+                continue
+            if ob[switch_prop(limb, side)] < 0.5:
+                continue
+            if f"{end}_{side}" not in deltas:
+                continue
+            pose_bones[control_name].matrix = (
+                deltas[f"{end}_{side}"] @ ob.data.bones[control_name].matrix_local
+            )
+            upper = pose_bones[f"{'arm' if limb == 'arm' else 'leg'}_upper_{side}"]
+            lower = pose_bones[f"{'arm' if limb == 'arm' else 'leg'}_lower_{side}"]
+            tip = pose_bones[f"{end}_{side}"]
+            point = pole_point(upper.head, lower.head, tip.head, 0.30 if limb == "arm" else 0.45)
+            pole_bone = pose_bones[f"CTL_{pole}_{side}"]
+            matrix = pole_bone.matrix.copy()
+            matrix.translation = point
+            pole_bone.matrix = matrix
+            bpy.context.view_layer.update()
+    return len(pairs)
+
+
+def enter_rig_mode(ob) -> None:
+    """Leave Clip Mode, keeping the clip's current pose on the controls."""
+    if clip_mode(ob):
+        capture_pose(ob)
+    set_clip_mode(ob, False)
+
+
+def snap(ob, limb, side, to_ik) -> None:
+    """Switch FK <-> IK for one limb without moving the character."""
+    if limb == "hand":
+        game = [f"arm_upper_{side}", f"arm_lower_{side}", f"hand_{side}"]
+        switch = switch_prop("arm", side)
+        target = f"CTL_hand_ik_{side}"
+        pole = f"CTL_elbow_pole_{side}"
+    else:
+        game = [f"leg_upper_{side}", f"leg_lower_{side}", f"ankle_{side}"]
+        switch = switch_prop("leg", side)
+        target = f"CTL_foot_ik_{side}"
+        pole = f"CTL_knee_pole_{side}"
+
+    pose_bones = ob.pose.bones
+    if to_ik:
+        shoulder = pose_bones[game[0]].head.copy()
+        elbow = pose_bones[game[1]].head.copy()
+        tip = pose_bones[game[2]].head.copy()
+        point = pole_point(shoulder, elbow, tip, 0.30 if limb == "hand" else 0.45)
+        matrix = pose_bones[pole].matrix.copy()
+        matrix.translation = point
+        pose_bones[pole].matrix = matrix
+        bpy.context.view_layer.update()
+
+        delta = _world_delta(ob, game[2])
+        rest_target = ob.data.bones[target].matrix_local
+        pose_bones[target].matrix = delta @ rest_target
+        ob[switch] = 1.0
+        ob.update_tag()
+    else:
+        # Read the pose the IK is showing before the drivers switch back: in
+        # background mode a depsgraph update can lag the switch, so the deltas
+        # must be taken while the IK result is still live.
+        deltas = {name: _world_delta(ob, name) for name in game}
+        ob[switch] = 0.0
+        ob.update_tag()
+        bpy.context.view_layer.update()
+        for name in game:
+            ctl_name = CTL + name
+            pose_bones[ctl_name].matrix = deltas[name] @ ob.data.bones[ctl_name].matrix_local
+            bpy.context.view_layer.update()
+    bpy.context.view_layer.update()
+
+
+def snap_ik_to_fk(context, armature, limb, side) -> None:
+    """Move the IK control onto the current pose and switch the limb to IK."""
+    snap(armature, "hand" if limb == "arm" else "foot", side, True)
+
+
+def snap_fk_to_ik(context, armature, limb, side) -> None:
+    """Copy the IK result onto the FK controls and switch the limb back to FK."""
+    snap(armature, "hand" if limb == "arm" else "foot", side, False)
+
+
+# --------------------------------------------------------------------------- #
+# follow switches
+# --------------------------------------------------------------------------- #
+def follows(armature) -> list[str]:
     """The follow switches this rig has."""
     return [prop for prop in FOLLOWS if prop in armature.keys()]
 
 
-def set_follow(context: bpy.types.Context, armature: bpy.types.Object, prop: str, on: bool) -> None:
+def set_follow(context, armature, prop, on) -> None:
     """Make one bone follow another, or let it go, without moving it."""
-    owner_name, target_name, _ = FOLLOWS[prop]
+    owner_name, target_name, _label = FOLLOWS[prop]
     pose_bones = armature.pose.bones
     owner, target = pose_bones[owner_name], pose_bones[target_name]
-    if on and owner_name.startswith("IK-hand_"):
+    if on and owner_name == f"{CTL}hand_ik_L":
         # The hand control only matters under IK; bring it onto the hand first.
-        side = owner_name.rsplit("_", 1)[1]
-        if armature[switch_prop("arm", side)] < 0.5:
-            snap_ik_to_fk(context, armature, "arm", side)
+        if armature[switch_prop("arm", "L")] < 0.5:
+            snap_ik_to_fk(context, armature, "arm", "L")
     kept = owner.matrix.copy()
+    constraint = owner.constraints.get(PARENT_CONSTRAINT)
+    if constraint is None:
+        raise RuntimeError(f"{owner_name} has no follow constraint")
     if on:
         # Start following from where both bones are now.
-        owner.constraints[PARENT_CONSTRAINT].inverse_matrix = (armature.matrix_world @ target.matrix).inverted()
+        constraint.inverse_matrix = (armature.matrix_world @ target.matrix).inverted()
     armature[prop] = 1.0 if on else 0.0
     armature.update_tag()
     context.view_layer.update()
     if not on:
-        _set_matrix(context, owner, kept)
+        owner.matrix = kept
+        context.view_layer.update()
+
+
+# --------------------------------------------------------------------------- #
+# panel-facing wrappers (the 0.3.x names)
+# --------------------------------------------------------------------------- #
+def build_rig(context, armature) -> list[tuple[str, str]]:
+    """Add the control rig to an imported agent. Returns the limbs that got IK."""
+    if not has_rig(armature):
+        build(armature)
+    return rigged_limbs(armature)
+
+
+def remove_rig(context, armature) -> None:
+    """Take the controls off again, leaving the game skeleton and its animation as imported."""
+    remove(armature)

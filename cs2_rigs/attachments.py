@@ -1,0 +1,968 @@
+"""Charms, StatTrak counters, name tags, holstered weapons and the Dual Berettas grip.
+
+The transforms are the game's own attachment points, read from each model's MDAT
+block. A weapon's ``keychain``/``stattrak``/``nametag`` point is where the shared
+model sits; an agent's ``primary``/``pistol``/``knife`` point is where a holstered
+weapon's ``weapon_holster_center`` goes.
+"""
+
+from __future__ import annotations
+
+import math
+import uuid
+from pathlib import Path
+
+import bpy
+from mathutils import Matrix, Quaternion, Vector
+
+from . import importer
+from .core import attachments as attachments_mod
+from .core import catalog as catalog_mod
+from .core import glb as glb_mod
+from .core import targets
+from .session import Session, SetupError
+
+ROLE_PROP = targets.ROLE_PROP
+OWNER_PROP = "cs2rig_attachment_owner"
+GROUP_ROOT_PROP = "cs2rig_attachment_root"
+SLOT_PROP = "cs2rig_attachment_slot"
+
+CHARM_ROLE = "charm"
+STAT_TRAK_ROLE = "stattrak"
+NAME_TAG_ROLE = "nametag"
+HOLSTERED_ROLE = "holstered_weapon"
+
+HOLSTER_SLOT_PROP = "cs2rig_holster_slot"
+HOLSTER_KEY_PROP = "cs2rig_holster_key"
+DUAL_WIELD_PROP = "cs2rig_dual_wield"
+DUAL_WIELD_CONSTRAINT = "CS2 Rigs Dual Wield"
+
+STAT_TRAK_MODEL = "weapons/models/shared/stattrak/stattrak_module.vmdl_c"
+NAME_TAG_MODEL = "weapons/models/shared/nametag/nametag_module.vmdl_c"
+STAT_TRAK_DISPLAY_MATERIAL = "stattrak_module_display.vmat"
+CHARM_CLIP = "idle"
+
+LED_IMAGE_PROP = "cs2rig_stattrak_image"
+LED_MATERIAL_PROP = "cs2rig_stattrak_material"
+LED_WIDTH = 384
+LED_HEIGHT = 64
+LED_CELL = 64
+NAME_TAG_MAX_LEN = 20
+
+# 5x7 digits, the shapes a real counter's segments make.
+_DIGITS = {
+    "0": ("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
+    "1": ("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
+    "2": ("01110", "10001", "00001", "00010", "00100", "01000", "11111"),
+    "3": ("11110", "00001", "00001", "01110", "00001", "00001", "11110"),
+    "4": ("00010", "00110", "01010", "10010", "11111", "00010", "00010"),
+    "5": ("11111", "10000", "10000", "11110", "00001", "00001", "11110"),
+    "6": ("00110", "01000", "10000", "11110", "10001", "10001", "01110"),
+    "7": ("11111", "00001", "00010", "00100", "01000", "01000", "01000"),
+    "8": ("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
+    "9": ("01110", "10001", "10001", "01111", "00001", "00010", "01100"),
+}
+
+
+def _principled(material: bpy.types.Material | None):
+    if material is None or material.node_tree is None:
+        return None
+    return next((node for node in material.node_tree.nodes if node.type == "BSDF_PRINCIPLED"), None)
+
+
+def _vmat_name(material: bpy.types.Material | None) -> str:
+    if material is None:
+        return ""
+    try:
+        return str(material["vmat"]["Name"])
+    except (TypeError, KeyError):
+        return ""
+
+
+def _unique_collection(name: str) -> bpy.types.Collection:
+    base = name
+    index = 1
+    while name in bpy.data.collections:
+        index += 1
+        name = f"{base}.{index:03d}"
+    collection = bpy.data.collections.new(name)
+    bpy.context.scene.collection.children.link(collection)
+    return collection
+
+
+def _unique_object_name(name: str) -> str:
+    base = name
+    index = 1
+    while name in bpy.data.objects:
+        index += 1
+        name = f"{base}.{index:03d}"
+    return name
+
+
+def _weapon_model(session: Session, target: bpy.types.Object) -> catalog_mod.Weapon | None:
+    key = importer.weapon_key(target)
+    if not key:
+        return None
+    return next((weapon for weapon in catalog_mod.catalog_weapons(session.catalog()) if weapon.key == key), None)
+
+
+def _weapon_glb(session: Session, weapon: catalog_mod.Weapon) -> Path:
+    return importer._export_weapon_glb(session, weapon)
+
+
+def _agent_glb(session: Session, agent: bpy.types.Object) -> Path:
+    key = agent.get(importer.AGENT_KEY_PROP, "")
+    if not key:
+        raise RuntimeError(f"{agent.name} is not an imported agent.")
+    return importer.ensure_model_export(session, session.agent(key))
+
+
+def _active_body_is_legacy(target: bpy.types.Object) -> bool:
+    """True when the old-layout body is the one being shown, so its attachments are the right ones."""
+    meshes = [obj for obj in importer.weapon_objects(target) if obj.type == "MESH"]
+    legacy, current = targets.select_weapon_bodies(meshes)
+    if legacy is not None and not legacy.hide_render and not legacy.hide_get():
+        return True
+    return current is None and legacy is not None
+
+
+def attachment_matrix(glb: Path, point: attachments_mod.AttachmentPoint) -> Matrix:
+    """The point in the armature's Blender Z-up space: parent bone rest frame plus game offset.
+
+    Source2Viewer exports glTF world transforms in Y-up space while keeping each
+    bone's local axes in Source 2's bone frame (+X forward, +Y left, +Z up), and
+    bakes a -90 deg Z rotation into imported meshes (+Y forward, +X right). The
+    left +90 deg X converts world space to Blender Z-up, and the right +90 deg Z
+    cancels the -90 deg Z baked into the imported attachment model.
+    """
+    try:
+        game = Matrix(glb_mod.node_world_matrix(glb_mod.read_json(glb), point.parent_bone))
+    except KeyError as exc:
+        raise RuntimeError(f"The model has no '{point.parent_bone}' bone for its {point.name} attachment.") from exc
+    to_blender = Matrix.Rotation(math.pi / 2, 4, "X")
+    undo_gltf_yaw = Matrix.Rotation(math.pi / 2, 4, "Z")
+    local = Matrix.Translation(Vector(point.origin_m)) @ Quaternion(point.rotation_wxyz).to_matrix().to_4x4()
+    return (to_blender @ game) @ local @ undo_gltf_yaw
+
+
+def _weapon_point(
+    session: Session,
+    target: bpy.types.Object,
+    name: str,
+) -> tuple[attachments_mod.AttachmentPoint, Matrix]:
+    weapon = _weapon_model(session, target)
+    if weapon is None:
+        raise RuntimeError("Select a held or standalone weapon first.")
+    points = session.model_attachments(weapon.model_path)
+    point = attachments_mod.attachment(name, points, legacy=_active_body_is_legacy(target))
+    if point is None:
+        raise RuntimeError(f"{weapon.label} has no {name} attachment.")
+    return point, attachment_matrix(_weapon_glb(session, weapon), point)
+
+
+def _agent_point(session: Session, agent: bpy.types.Object, name: str) -> tuple[attachments_mod.AttachmentPoint, Matrix]:
+    key = agent.get(importer.AGENT_KEY_PROP, "")
+    model = session.agent(key)
+    points = session.model_attachments(model.model_path)
+    point = points.get(name)
+    if point is None:
+        raise RuntimeError(f"{model.label or key} has no {name} holster attachment.")
+    return point, attachment_matrix(_agent_glb(session, agent), point)
+
+
+def _bone(armature: bpy.types.Object, name: str):
+    """A bone by its game name, which writes the side in lower case where Blender capitalises it."""
+    bone = armature.data.bones.get(name)
+    if bone is None:
+        folded = name.casefold()
+        bone = next((candidate for candidate in armature.data.bones if candidate.name.casefold() == folded), None)
+    return bone
+
+
+def _parent_to_bone(obj: bpy.types.Object, armature: bpy.types.Object, bone_name: str, local_matrix: Matrix) -> None:
+    """Hang `obj` off a bone so its armature-space matrix is `local_matrix`."""
+    bone = _bone(armature, bone_name)
+    if bone is None:
+        raise RuntimeError(f"{armature.name} has no '{bone_name}' bone.")
+    obj.parent = armature
+    obj.parent_type = "BONE"
+    obj.parent_bone = bone.name
+    obj.matrix_parent_inverse = (
+        Matrix.Translation((0.0, -bone.length, 0.0))
+        @ bone.matrix_local.inverted()
+        @ local_matrix
+    )
+    obj.matrix_basis.identity()
+
+
+def _import_group(context: bpy.types.Context, glb: Path, label: str) -> tuple[list[bpy.types.Object], bpy.types.Object, bpy.types.Collection]:
+    actions_before = set(bpy.data.actions)
+    objects = importer._import_glb(context, glb)
+    for action in [action for action in bpy.data.actions if action not in actions_before]:
+        bpy.data.actions.remove(action)
+    collection = _unique_collection(label)
+    for obj in objects:
+        for old in list(obj.users_collection):
+            old.objects.unlink(obj)
+        collection.objects.link(obj)
+    roots = [obj for obj in objects if obj.parent is None]
+    if len(roots) != 1:
+        for obj in objects:
+            bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.collections.remove(collection)
+        raise RuntimeError(f"Expected one root object in {glb.name}, found {len(roots)}.")
+    return objects, roots[0], collection
+
+
+def _tag_group(objects: list[bpy.types.Object], role: str, owner: str, root: bpy.types.Object, *, slot: int = 0) -> None:
+    for obj in objects:
+        obj[ROLE_PROP] = role
+        obj[OWNER_PROP] = owner
+        obj[GROUP_ROOT_PROP] = obj is root
+        obj[SLOT_PROP] = slot
+
+
+def _owned(role: str, owner: str) -> list[bpy.types.Object]:
+    return [
+        obj
+        for obj in bpy.data.objects
+        if obj.get(ROLE_PROP) == role and obj.get(OWNER_PROP) == owner
+    ]
+
+
+def _remove_owned(role: str, owner: str) -> None:
+    objects = _owned(role, owner)
+    if not objects:
+        return
+    collections = {collection for obj in objects for collection in obj.users_collection}
+    meshes = {obj.data for obj in objects if obj.type == "MESH" and obj.data is not None}
+    curves = {obj.data for obj in objects if obj.type == "FONT" and obj.data is not None}
+    for obj in objects:
+        bpy.data.objects.remove(obj, do_unlink=True)
+    for mesh in meshes:
+        if mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+    for curve in curves:
+        if curve.users == 0:
+            bpy.data.curves.remove(curve)
+    for collection in collections:
+        if collection.users == 0 or (not collection.objects and not collection.children):
+            bpy.data.collections.remove(collection)
+
+
+def _owner(root: bpy.types.Object) -> str:
+    return importer.instance_id(root)
+
+
+def _store(root: bpy.types.Object, prop: str, raw: str | None) -> None:
+    if raw:
+        root[prop] = raw
+    elif prop in root.keys():
+        del root[prop]
+
+
+def _export_charm(session: Session, charm: attachments_mod.Charm) -> Path:
+    out_dir = session.cache.model_dir(f"charm/{charm.name}")
+    try:
+        return session.export_model(charm.vmdl_c, out_dir, [CHARM_CLIP], materials=True)
+    except RuntimeError:
+        return session.converter.export(session.install.main_package, charm.vmdl_c, out_dir, (), True)
+
+
+def _export_shared(session: Session, folder: str, model: str) -> Path:
+    out_dir = session.cache.model_dir(f"shared/{folder}")
+    return session.converter.export(session.install.main_package, model, out_dir, (), True)
+
+
+def _load_texture(session: Session, path: str) -> bpy.types.Image | None:
+    if not path:
+        return None
+    try:
+        image = bpy.data.images.load(str(session.texture(path)), check_existing=True)
+    except (RuntimeError, OSError):
+        return None
+    if image.packed_file is None:
+        image.pack()
+    return image
+
+
+def _apply_charm_material(session: Session, objects: list[bpy.types.Object], vmat_path: str) -> None:
+    """A workshop charm's art lives in its keychain_material, not in the blank model."""
+    if not vmat_path:
+        return
+    try:
+        values = session.material(vmat_path)
+    except (RuntimeError, SetupError):
+        return
+    color = _load_texture(session, str(values.get("g_tColor", "")))
+    normal = _load_texture(session, str(values.get("g_tNormal", "")))
+    if color is None:
+        return
+    for obj in objects:
+        if obj.type != "MESH":
+            continue
+        for slot in obj.material_slots:
+            material = slot.material
+            bsdf = _principled(material)
+            if material is None or bsdf is None or material.node_tree is None:
+                continue
+            tree = material.node_tree
+            color_node = tree.nodes.new("ShaderNodeTexImage")
+            color_node.image = color
+            color_node.location = (bsdf.location.x - 400, bsdf.location.y + 250)
+            for link in list(bsdf.inputs["Base Color"].links):
+                tree.links.remove(link)
+            tree.links.new(color_node.outputs["Color"], bsdf.inputs["Base Color"])
+            if normal is not None:
+                normal_node = tree.nodes.new("ShaderNodeTexImage")
+                normal_node.image = normal
+                normal_node.location = (bsdf.location.x - 650, bsdf.location.y - 100)
+                normal_map = tree.nodes.new("ShaderNodeNormalMap")
+                normal_map.location = (bsdf.location.x - 300, bsdf.location.y - 100)
+                tree.links.new(normal_node.outputs["Color"], normal_map.inputs["Color"])
+                for link in list(bsdf.inputs["Normal"].links):
+                    tree.links.remove(link)
+                tree.links.new(normal_map.outputs["Normal"], bsdf.inputs["Normal"])
+
+
+def charm_state(target: bpy.types.Object | None) -> attachments_mod.AttachedCharm | None:
+    root = importer.weapon_root(target) if target is not None else None
+    if root is None:
+        return None
+    return attachments_mod.deserialize_charm(str(root.get(attachments_mod.CHARM_PROP, "")))
+
+
+def stat_trak_state(target: bpy.types.Object | None) -> attachments_mod.AttachedStatTrak | None:
+    root = importer.weapon_root(target) if target is not None else None
+    if root is None:
+        return None
+    return attachments_mod.deserialize_stattrak(str(root.get(attachments_mod.STAT_TRAK_PROP, "")))
+
+
+def name_tag_state(target: bpy.types.Object | None) -> attachments_mod.AttachedNameTag | None:
+    root = importer.weapon_root(target) if target is not None else None
+    if root is None:
+        return None
+    return attachments_mod.deserialize_name_tag(str(root.get(attachments_mod.NAME_TAG_PROP, "")))
+
+
+def holstered_weapons(agent: bpy.types.Object | None) -> list[attachments_mod.HolsteredWeapon]:
+    if agent is None or agent.type != "ARMATURE":
+        return []
+    return attachments_mod.deserialize_holstered(str(agent.get(attachments_mod.HOLSTERED_PROP, "")))
+
+
+def _clean_led_material(owner: str) -> None:
+    for material in [m for m in bpy.data.materials if m.get(LED_MATERIAL_PROP) == owner]:
+        if material.users == 0:
+            bpy.data.materials.remove(material)
+    for image in [i for i in bpy.data.images if i.get(LED_IMAGE_PROP) == owner]:
+        if image.users == 0:
+            bpy.data.images.remove(image)
+
+
+def _led_pixels(kills: int) -> list[float]:
+    """The six digits as linear RGB floats, bottom row first, for Blender's image pixels."""
+    text = attachments_mod.format_kills(kills)
+    pixels = [0.002, 0.0015, 0.001, 1.0] * (LED_WIDTH * LED_HEIGHT)
+
+    def put(x: int, y: int) -> None:
+        if 0 <= x < LED_WIDTH and 0 <= y < LED_HEIGHT:
+            index = (y * LED_WIDTH + x) * 4
+            pixels[index:index + 4] = [1.0, 0.11, 0.004, 1.0]
+            # A dim neighbour gives the LED a little bloom in a render.
+            for dx, dy in ((1, 0), (0, 1), (-1, 0), (0, -1)):
+                nx, ny = x + dx, y + dy
+                if 0 <= nx < LED_WIDTH and 0 <= ny < LED_HEIGHT:
+                    neighbour = (ny * LED_WIDTH + nx) * 4
+                    if pixels[neighbour] < 0.2:
+                        pixels[neighbour:neighbour + 3] = [0.16, 0.018, 0.001]
+
+    cell = LED_CELL
+    dot = 7
+    for position, char in enumerate(text):
+        glyph = _DIGITS.get(char)
+        if glyph is None:
+            continue
+        glyph_width = 5 * dot
+        glyph_height = 7 * dot
+        left = position * cell + (cell - glyph_width) // 2
+        bottom = (LED_HEIGHT - glyph_height) // 2
+        for row, line in enumerate(glyph):
+            for column, bit in enumerate(line):
+                if bit != "1":
+                    continue
+                base_x = left + column * dot
+                base_y = bottom + (6 - row) * dot
+                for y in range(base_y, base_y + dot - 1):
+                    for x in range(base_x, base_x + dot - 1):
+                        put(x, y)
+    return pixels
+
+
+def _make_led_material(owner: str, image: bpy.types.Image) -> bpy.types.Material:
+    material = bpy.data.materials.new(_unique_object_name(f"CS2 StatTrak LED {owner[:6]}"))
+    material[LED_MATERIAL_PROP] = owner
+    material.use_nodes = True
+    tree = material.node_tree
+    tree.nodes.clear()
+    output = tree.nodes.new("ShaderNodeOutputMaterial")
+    output.location = (400, 0)
+    emission = tree.nodes.new("ShaderNodeEmission")
+    emission.location = (100, 0)
+    emission.inputs["Strength"].default_value = 3.5
+    texture = tree.nodes.new("ShaderNodeTexImage")
+    texture.image = image
+    texture.interpolation = "Closest"
+    texture.location = (-250, 0)
+    tree.links.new(texture.outputs["Color"], emission.inputs["Color"])
+    tree.links.new(emission.outputs["Emission"], output.inputs["Surface"])
+    return material
+
+
+def _led_image(owner: str, kills: int) -> bpy.types.Image:
+    name = f"CS2 StatTrak {owner[:8]}"
+    image = bpy.data.images.get(name)
+    if image is None:
+        image = bpy.data.images.new(name, LED_WIDTH, LED_HEIGHT, alpha=False, float_buffer=False)
+        image[LED_IMAGE_PROP] = owner
+        image.colorspace_settings.name = "sRGB"
+    image.pixels[:] = _led_pixels(kills)
+    image.update()
+    if image.packed_file is None:
+        try:
+            image.pack()
+        except RuntimeError:
+            pass
+    return image
+
+
+def _display_faces(obj: bpy.types.Object, display_slot: int):
+    mesh = obj.data
+    indices = [poly.index for poly in mesh.polygons if poly.material_index == display_slot]
+    if not indices:
+        return None
+    vertices = {index for poly_index in indices for index in mesh.polygons[poly_index].vertices}
+    points = [mesh.vertices[index].co.copy() for index in vertices]
+    low = Vector(min(point[i] for point in points) for i in range(3))
+    high = Vector(max(point[i] for point in points) for i in range(3))
+    normal = Vector((0.0, 0.0, 0.0))
+    for poly_index in indices:
+        normal += mesh.polygons[poly_index].normal
+    if normal.length < 1e-8:
+        normal = Vector((1.0, 0.0, 0.0))
+    normal.normalize()
+    return low, high, normal
+
+
+def _build_led(context: bpy.types.Context, module: bpy.types.Object, display_slot: int, owner: str, kills: int) -> bpy.types.Object:
+    faces = _display_faces(module, display_slot)
+    if faces is None:
+        raise RuntimeError("The StatTrak module has no display faces.")
+    low, high, normal = faces
+    size = high - low
+    # The game display is a horizontal window: digits read left-to-right along
+    # its long axis (local Y) and stand upright along its height axis (local Z).
+    axes = sorted(range(3), key=lambda axis: size[axis], reverse=True)
+    long_axis, short_axis, normal_axis = axes[0], axes[1], axes[2]
+    center = (low + high) * 0.5
+    center[normal_axis] = high[normal_axis] + 0.00035
+
+    u = Vector((0.0, 0.0, 0.0))
+    u[long_axis] = 1.0
+    v = Vector((0.0, 0.0, 0.0))
+    v[short_axis] = 1.0
+    if u.cross(v).dot(normal) < 0:
+        u.negate()
+    half_u = size[long_axis] * 0.46
+    half_v = size[short_axis] * 0.44
+
+    mesh = bpy.data.meshes.new(_unique_object_name("CS2 StatTrak LED"))
+    vertices = [
+        center - u * half_u - v * half_v,
+        center + u * half_u - v * half_v,
+        center + u * half_u + v * half_v,
+        center - u * half_u + v * half_v,
+    ]
+    mesh.from_pydata([tuple(vertex) for vertex in vertices], [], [(0, 1, 2, 3)])
+    mesh.update()
+    uv_layer = mesh.uv_layers.new(name="UVMap")
+    for loop, (uu, vv) in zip(mesh.loops, ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))):
+        uv_layer.data[loop.index].uv = (uu, vv)
+
+    image = _led_image(owner, kills)
+    material = _make_led_material(owner, image)
+    mesh.materials.append(material)
+
+    led = bpy.data.objects.new(_unique_object_name("CS2 StatTrak LED"), mesh)
+    module.users_collection[0].objects.link(led)
+    led.parent = module
+    led.matrix_parent_inverse.identity()
+    led.matrix_basis.identity()
+    return led
+
+
+def _display_material(material: bpy.types.Material) -> bpy.types.Material:
+    """A black backing for the game display, so only our LED plane lights up."""
+    replacement = material.copy()
+    replacement.name = f"{material.name}.led_backing"
+    replacement.use_nodes = True
+    tree = replacement.node_tree
+    tree.nodes.clear()
+    output = tree.nodes.new("ShaderNodeOutputMaterial")
+    shader = tree.nodes.new("ShaderNodeBsdfPrincipled")
+    shader.inputs["Base Color"].default_value = (0.004, 0.004, 0.005, 1.0)
+    shader.inputs["Roughness"].default_value = 0.35
+    tree.links.new(shader.outputs["BSDF"], output.inputs["Surface"])
+    return replacement
+
+
+def _set_display_material(objects: list[bpy.types.Object]) -> int | None:
+    """Replace the game's dynamic display material and return its slot index."""
+    for obj in objects:
+        if obj.type != "MESH":
+            continue
+        for index, material in enumerate(obj.data.materials):
+            if material is not None and STAT_TRAK_DISPLAY_MATERIAL in _vmat_name(material):
+                backing = _display_material(material)
+                obj.data.materials[index] = backing
+                return index
+    return None
+
+
+def attach_charm(
+    session: Session,
+    context: bpy.types.Context,
+    target: bpy.types.Object,
+    charm: attachments_mod.Charm,
+    *,
+    slot: int = attachments_mod.CHARM_SLOT,
+    offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    scale: float = 1.0,
+) -> attachments_mod.AttachedCharm:
+    """Put a real CS2 charm on a held or standalone weapon's keychain point."""
+    if slot != attachments_mod.CHARM_SLOT:
+        raise RuntimeError("A weapon has one keychain slot.")
+    root = importer.weapon_root(target)
+    if root is None or root.type != "ARMATURE":
+        raise RuntimeError("Select a held or standalone weapon first.")
+    remove_charm(target)
+    point, matrix = _weapon_point(session, target, "keychain")
+    objects, charm_root, _collection = _import_group(context, _export_charm(session, charm), charm.label or charm.name)
+    owner = _owner(root)
+    placement = matrix @ Matrix.Translation(Vector(offset) * 0.01) @ Matrix.Diagonal((scale, scale, scale, 1.0))
+    _parent_to_bone(charm_root, root, point.parent_bone, placement)
+    _tag_group(objects, CHARM_ROLE, owner, charm_root, slot=slot)
+    _apply_charm_material(session, objects, charm.material)
+    state = attachments_mod.AttachedCharm(
+        name=charm.name,
+        label=charm.label,
+        model=charm.model,
+        slot=slot,
+        offset=offset,
+        scale=scale,
+    )
+    _store(root, attachments_mod.CHARM_PROP, attachments_mod.serialize_charm(state))
+    return state
+
+
+def remove_charm(target: bpy.types.Object) -> None:
+    root = importer.weapon_root(target)
+    if root is None:
+        return
+    _remove_owned(CHARM_ROLE, _owner(root))
+    _store(root, attachments_mod.CHARM_PROP, None)
+
+
+def set_charm_placement(
+    session: Session,
+    target: bpy.types.Object,
+    *,
+    offset: tuple[float, float, float],
+    scale: float,
+) -> bool:
+    """Move the attached charm without exporting anything again."""
+    root = importer.weapon_root(target)
+    state = charm_state(target)
+    if root is None or state is None:
+        return False
+    point, matrix = _weapon_point(session, target, "keychain")
+    charm_root = next(
+        (
+            obj
+            for obj in _owned(CHARM_ROLE, _owner(root))
+            if obj.get(GROUP_ROOT_PROP)
+        ),
+        None,
+    )
+    if charm_root is None:
+        return False
+    placement = matrix @ Matrix.Translation(Vector(offset) * 0.01) @ Matrix.Diagonal((scale, scale, scale, 1.0))
+    _parent_to_bone(charm_root, root, point.parent_bone, placement)
+    state = attachments_mod.AttachedCharm(
+        name=state.name,
+        label=state.label,
+        model=state.model,
+        slot=state.slot,
+        offset=offset,
+        scale=scale,
+    )
+    _store(root, attachments_mod.CHARM_PROP, attachments_mod.serialize_charm(state))
+    return True
+
+
+def attach_stat_trak(session: Session, context: bpy.types.Context, target: bpy.types.Object, kills: int = 0) -> attachments_mod.AttachedStatTrak:
+    """Put the game's StatTrak module on the weapon and light its LED with the kill count."""
+    root = importer.weapon_root(target)
+    if root is None or root.type != "ARMATURE":
+        raise RuntimeError("Select a held or standalone weapon first.")
+    remove_stat_trak(target)
+    kills = attachments_mod.clamp_kills(kills)
+    point, matrix = _weapon_point(session, target, "stattrak")
+    objects, module, _collection = _import_group(context, _export_shared(session, "stattrak", STAT_TRAK_MODEL), "StatTrak")
+    owner = _owner(root)
+    _parent_to_bone(module, root, point.parent_bone, matrix)
+    _tag_group(objects, STAT_TRAK_ROLE, owner, module)
+    display_slot = _set_display_material(objects)
+    if display_slot is None:
+        raise RuntimeError("The StatTrak module's LED display was not in the game model.")
+    led = _build_led(context, module, display_slot, owner, kills)
+    led[OWNER_PROP] = owner
+    led[ROLE_PROP] = STAT_TRAK_ROLE
+    led[GROUP_ROOT_PROP] = False
+    state = attachments_mod.AttachedStatTrak(kills=kills)
+    _store(root, attachments_mod.STAT_TRAK_PROP, attachments_mod.serialize_stattrak(state))
+    return state
+
+
+def remove_stat_trak(target: bpy.types.Object) -> None:
+    root = importer.weapon_root(target)
+    if root is None:
+        return
+    owner = _owner(root)
+    _remove_owned(STAT_TRAK_ROLE, owner)
+    _clean_led_material(owner)
+    _store(root, attachments_mod.STAT_TRAK_PROP, None)
+
+
+def update_stat_trak_kills(target: bpy.types.Object, kills: int) -> bool:
+    root = importer.weapon_root(target)
+    state = stat_trak_state(target)
+    if root is None or state is None:
+        return False
+    kills = attachments_mod.clamp_kills(kills)
+    owner = _owner(root)
+    updated = False
+    for image in [i for i in bpy.data.images if i.get(LED_IMAGE_PROP) == owner]:
+        image.pixels[:] = _led_pixels(kills)
+        image.update()
+        updated = True
+    if updated:
+        _store(root, attachments_mod.STAT_TRAK_PROP, attachments_mod.serialize_stattrak(attachments_mod.AttachedStatTrak(kills=kills)))
+    return updated
+
+
+def _format_name_tag(text: str) -> str:
+    return str(text or "Name Tag")[:NAME_TAG_MAX_LEN]
+
+
+def _name_tag_size(label: str, long_span: float, height_span: float) -> float:
+    return min(height_span * 0.68, long_span * 1.15 / max(1, len(label)))
+
+
+def attach_name_tag(session: Session, context: bpy.types.Context, target: bpy.types.Object, text: str = "") -> attachments_mod.AttachedNameTag:
+    """Put the game's name tag plaque on the weapon and write custom text on it."""
+    root = importer.weapon_root(target)
+    if root is None or root.type != "ARMATURE":
+        raise RuntimeError("Select a held or standalone weapon first.")
+    remove_name_tag(target)
+    point, matrix = _weapon_point(session, target, "nametag")
+    objects, plaque_root, _collection = _import_group(context, _export_shared(session, "nametag", NAME_TAG_MODEL), "Name Tag")
+    owner = _owner(root)
+    _parent_to_bone(plaque_root, root, point.parent_bone, matrix)
+    _tag_group(objects, NAME_TAG_ROLE, owner, plaque_root)
+    mesh = next((obj for obj in objects if obj.type == "MESH"), None)
+    if mesh is None:
+        raise RuntimeError("The name tag model has no plaque mesh.")
+    _build_name_text(mesh, owner, text)
+    stored = str(text)[:NAME_TAG_MAX_LEN]
+    state = attachments_mod.AttachedNameTag(text=stored)
+    _store(root, attachments_mod.NAME_TAG_PROP, attachments_mod.serialize_name_tag(state))
+    return state
+
+
+def _build_name_text(plaque: bpy.types.Object, owner: str, text: str) -> bpy.types.Object:
+    """Write the custom name horizontally on the plaque's outward face."""
+    low = Vector((min(corner[i] for corner in plaque.bound_box) for i in range(3)))
+    high = Vector((max(corner[i] for corner in plaque.bound_box) for i in range(3)))
+    size = high - low
+    normal_axis = min(range(3), key=lambda axis: size[axis])
+    long_axis = max(range(3), key=lambda axis: size[axis])
+    middle_axis = next(axis for axis in range(3) if axis not in (normal_axis, long_axis))
+
+    holder = plaque.parent if plaque.parent is not None else plaque
+    location = (low + high) * 0.5
+    # The plaque's outward face is +X on this model; put the text a hair in front of it.
+    location[normal_axis] = high[normal_axis] + 0.0002
+
+    label = _format_name_tag(text)
+    curve = bpy.data.curves.new(_unique_object_name("CS2 Name Tag Text"), "FONT")
+    curve.body = label
+    curve.align_x = "CENTER"
+    curve.align_y = "CENTER"
+    curve.size = _name_tag_size(label, size[long_axis], size[middle_axis])
+    curve.extrude = 0.00005
+    curve.resolution_u = 2
+    obj = bpy.data.objects.new(curve.name, curve)
+    holder.users_collection[0].objects.link(obj)
+    obj.parent = holder
+    obj.matrix_parent_inverse.identity()
+    obj.location = location
+
+    # Text starts facing +Z and reading +X. Face it out along the plate's +X,
+    # read horizontally along its long axis (+Y) and stand upright along +Z.
+    right = Vector((0.0, 0.0, 0.0))
+    right[long_axis] = 1.0
+    up = Vector((0.0, 0.0, 0.0))
+    up[middle_axis] = 1.0
+    normal = Vector((0.0, 0.0, 0.0))
+    normal[normal_axis] = 1.0
+    if right.cross(up).dot(normal) < 0:
+        right.negate()
+    basis = Matrix(
+        (
+            (right.x, up.x, normal.x),
+            (right.y, up.y, normal.y),
+            (right.z, up.z, normal.z),
+        )
+    )
+    obj.rotation_euler = basis.to_euler()
+
+    material = bpy.data.materials.new(_unique_object_name("CS2 Name Tag Text"))
+    material.use_nodes = True
+    bsdf = _principled(material)
+    if bsdf is not None:
+        bsdf.inputs["Base Color"].default_value = (0.82, 0.82, 0.78, 1.0)
+        bsdf.inputs["Metallic"].default_value = 0.75
+        bsdf.inputs["Roughness"].default_value = 0.28
+        bsdf.inputs["Emission Color"].default_value = (0.5, 0.5, 0.45, 1.0)
+        bsdf.inputs["Emission Strength"].default_value = 0.08
+    curve.materials.append(material)
+    obj[ROLE_PROP] = NAME_TAG_ROLE
+    obj[OWNER_PROP] = owner
+    obj[GROUP_ROOT_PROP] = False
+    obj["cs2rig_nametag_long"] = float(size[long_axis])
+    obj["cs2rig_nametag_height"] = float(size[middle_axis])
+    return obj
+
+
+def update_name_tag(target: bpy.types.Object, text: str) -> bool:
+    root = importer.weapon_root(target)
+    state = name_tag_state(target)
+    if root is None or state is None:
+        return False
+    owner = _owner(root)
+    curve = next(
+        (
+            obj
+            for obj in _owned(NAME_TAG_ROLE, owner)
+            if obj.type == "FONT"
+        ),
+        None,
+    )
+    if curve is None:
+        return False
+    label = _format_name_tag(text)
+    stored = str(text)[:NAME_TAG_MAX_LEN]
+    curve.data.body = label
+    long_span = float(curve.get("cs2rig_nametag_long", 0.0715))
+    height_span = float(curve.get("cs2rig_nametag_height", 0.0094))
+    curve.data.size = _name_tag_size(label, long_span, height_span)
+    _store(root, attachments_mod.NAME_TAG_PROP, attachments_mod.serialize_name_tag(attachments_mod.AttachedNameTag(text=stored)))
+    return True
+
+
+def remove_name_tag(target: bpy.types.Object) -> None:
+    root = importer.weapon_root(target)
+    if root is None:
+        return
+    _remove_owned(NAME_TAG_ROLE, _owner(root))
+    _store(root, attachments_mod.NAME_TAG_PROP, None)
+
+
+def _setup_holstered(
+    objects: list[bpy.types.Object],
+    root: bpy.types.Object,
+    weapon: catalog_mod.Weapon,
+    agent: bpy.types.Object,
+    slot: str,
+) -> None:
+    meshes = [obj for obj in objects if obj.type == "MESH"]
+    has_hd = any("body_hd" in obj.name for obj in meshes)
+    for obj in objects:
+        if obj.type == "MESH":
+            part = importer._part_name(obj.name)
+            obj.name = f"{weapon.key}.holstered.{part}"
+            obj[ROLE_PROP] = targets.WEAPON_BODY_ROLE
+            obj[targets.BODY_KIND_PROP] = targets.weapon_body_kind(part)
+            if (has_hd and "legacy" in part) or "eholster" in part:
+                obj.hide_set(True)
+                obj.hide_render = True
+    root.name = f"{weapon.key}.holstered"
+    root[targets.ROLE_PROP] = HOLSTERED_ROLE
+    root[HOLSTER_KEY_PROP] = weapon.key
+    root[HOLSTER_SLOT_PROP] = slot
+    root[OWNER_PROP] = importer.instance_id(agent)
+    root[GROUP_ROOT_PROP] = True
+    root[importer.INSTANCE_PROP] = uuid.uuid4().hex
+    for bone in getattr(root, "pose", None).bones if hasattr(root, "pose") else []:
+        bone.matrix_basis.identity()
+
+
+def holster_weapon(
+    session: Session,
+    context: bpy.types.Context,
+    agent: bpy.types.Object,
+    weapon: catalog_mod.Weapon,
+    slot: str = "primary",
+) -> attachments_mod.HolsteredWeapon:
+    """Put a weapon on an agent's real primary/pistol/knife holster attachment."""
+    if slot not in attachments_mod.HOLSTER_SLOTS:
+        raise RuntimeError(f"Unknown holster slot '{slot}'.")
+    if agent.type != "ARMATURE":
+        raise RuntimeError("Select a third-person agent first.")
+    remove_holstered(agent, slot)
+    agent_point, agent_matrix = _agent_point(session, agent, slot)
+    weapon_points = session.model_attachments(weapon.model_path)
+    holster = weapon_points.get("weapon_holster_center")
+    if holster is None:
+        raise RuntimeError(f"{weapon.label} has no weapon_holster_center attachment.")
+    weapon_glb = _weapon_glb(session, weapon)
+    holster_matrix = attachment_matrix(weapon_glb, holster)
+
+    objects, root = importer._import_weapon_glb(context, weapon_glb)
+    collection = _unique_collection(f"{weapon.name or weapon.label} (holstered)")
+    for obj in objects:
+        for old in list(obj.users_collection):
+            old.objects.unlink(obj)
+        collection.objects.link(obj)
+    _setup_holstered(objects, root, weapon, agent, slot)
+    _parent_to_bone(root, agent, agent_point.parent_bone, agent_matrix @ holster_matrix.inverted())
+    if root.animation_data:
+        root.animation_data.action = None
+    for bone in root.pose.bones:
+        bone.matrix_basis.identity()
+
+    state = attachments_mod.HolsteredWeapon(key=weapon.key, slot=slot)
+    items = [item for item in holstered_weapons(agent) if item.slot != slot]
+    items.append(state)
+    items.sort(key=lambda item: attachments_mod.HOLSTER_SLOTS.index(item.slot))
+    agent[attachments_mod.HOLSTERED_PROP] = attachments_mod.serialize_holstered(items)
+    return state
+
+
+def remove_holstered(agent: bpy.types.Object, slot: str = "") -> int:
+    if agent is None or agent.type != "ARMATURE":
+        return 0
+    items = holstered_weapons(agent)
+    removed = 0
+    for obj in [o for o in bpy.data.objects if o.get(ROLE_PROP) == HOLSTERED_ROLE and o.get(OWNER_PROP) == importer.instance_id(agent)]:
+        if not obj.get(GROUP_ROOT_PROP):
+            continue
+        if slot and obj.get(HOLSTER_SLOT_PROP, "") != slot:
+            continue
+        group = [obj, *obj.children_recursive]
+        collections = {collection for child in group for collection in child.users_collection}
+        for child in group:
+            bpy.data.objects.remove(child, do_unlink=True)
+        for collection in collections:
+            if collection.users == 0 or (not collection.objects and not collection.children):
+                bpy.data.collections.remove(collection)
+        removed += 1
+    if removed:
+        items = [item for item in items if not (slot and item.slot == slot)] if slot else []
+        if items:
+            agent[attachments_mod.HOLSTERED_PROP] = attachments_mod.serialize_holstered(items)
+        elif attachments_mod.HOLSTERED_PROP in agent.keys():
+            del agent[attachments_mod.HOLSTERED_PROP]
+    return removed
+
+
+def _remove_constraints(owner: str) -> None:
+    for obj in bpy.data.objects:
+        if obj.type != "ARMATURE":
+            continue
+        for pose_bone in obj.pose.bones:
+            for constraint in [
+                c
+                for c in pose_bone.constraints
+                if c.name == DUAL_WIELD_CONSTRAINT
+                and c.target is not None
+                and c.target.get(DUAL_WIELD_PROP) == owner
+            ]:
+                pose_bone.constraints.remove(constraint)
+    for empty in [o for o in bpy.data.objects if o.get(DUAL_WIELD_PROP) == owner]:
+        bpy.data.objects.remove(empty, do_unlink=True)
+
+
+def remove_dual_wield(agent: bpy.types.Object | None) -> None:
+    if agent is None:
+        return
+    _remove_constraints(importer.instance_id(agent))
+
+
+def fix_dual_wield(
+    session: Session,
+    context: bpy.types.Context,
+    agent: bpy.types.Object,
+    weapon_root: bpy.types.Object,
+) -> bool:
+    """Make the Dual Berettas' left pistol follow the agent's left-hand attachment.
+
+    The right pistol rides the weapon root on the right hand as usual. The left
+    pistol's grip bone is given a world-space Copy Transforms constraint aimed at
+    an empty that sits on the agent's own ``weapon_hand_l`` point, with the rest
+    rotation between the two carried as a constant so the pistol keeps its pose.
+    """
+    if weapon_root is None or weapon_root.type != "ARMATURE" or importer.is_viewmodel_arms(agent):
+        return False
+    key = weapon_root.get(targets.WEAPON_KEY_PROP, "")
+    weapon = next((w for w in catalog_mod.catalog_weapons(session.catalog()) if w.key == key), None)
+    if weapon is None or key != "elite":
+        return False
+    if "weapon_hand_l" not in weapon_root.pose.bones or "hand_L" not in agent.pose.bones:
+        return False
+    owner = importer.instance_id(agent)
+    _remove_constraints(owner)
+
+    weapon_glb = _weapon_glb(session, weapon)
+    agent_glb = _agent_glb(session, agent)
+    hand_point = session.model_attachments(session.agent(agent.get(importer.AGENT_KEY_PROP, "")).model_path).get("weapon_hand_l")
+    if hand_point is None:
+        return False
+    attach_rest = attachment_matrix(agent_glb, hand_point)
+    try:
+        agent_wpn = importer._game_rest_matrix(agent_glb, "wpn")
+        weapon_root_rest = importer._game_rest_matrix(weapon_glb, importer.WEAPON_ROOT_BONE)
+        weapon_grip_rest = importer._game_rest_matrix(weapon_glb, "weapon_hand_l")
+    except KeyError:
+        return False
+    grip_in_agent = agent_wpn @ weapon_root_rest.inverted() @ weapon_grip_rest
+    rest_rotation = grip_in_agent.to_quaternion() @ attach_rest.to_quaternion().inverted()
+    target_rest = Matrix.Translation(attach_rest.translation) @ (rest_rotation @ attach_rest.to_quaternion()).to_matrix().to_4x4()
+
+    empty = bpy.data.objects.new(_unique_object_name(f"CS2 {key} left hand"), None)
+    agent.users_collection[0].objects.link(empty)
+    empty[DUAL_WIELD_PROP] = owner
+    _parent_to_bone(empty, agent, hand_point.parent_bone, target_rest)
+
+    constraint = weapon_root.pose.bones["weapon_hand_l"].constraints.new("COPY_TRANSFORMS")
+    constraint.name = DUAL_WIELD_CONSTRAINT
+    constraint.target = empty
+    constraint.target_space = "WORLD"
+    constraint.owner_space = "WORLD"
+    context.view_layer.update()
+    agent.update_tag()
+    weapon_root.update_tag()
+    context.view_layer.update()
+    return True

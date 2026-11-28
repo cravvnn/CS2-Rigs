@@ -12,14 +12,20 @@ from pathlib import Path
 
 import bpy
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
+from bpy_extras.io_utils import ImportHelper
 
-from . import clip_browser, clip_previews, eyes, gloves, hdri, importer, maps, paint, rig, session, stickers, studio, updater, viewmodel
+from . import attachments as attachment_mod
+from . import campath as campath_mod
+from . import clip_browser, clip_previews, eyes, gloves, hdri, importer, loadouts, mapnav, maps, nla, paint, rig, session, stickers, studio, updater, viewmodel
+from .core import attachments as attachments_core
 from .core import cache as cache_mod
+from .core import campath as campath_core
 from .core import clipdata as clipdata_mod
 from .core import hdri as hdri_core
 from .core import log as log_mod
 from .core import catalog as catalog_mod
 from .core import gloves as gloves_mod
+from .core import nla as nla_core
 from .core import proc
 from .core import skins as skins_mod
 from .core import stickers as stickers_mod
@@ -44,6 +50,8 @@ _glove_items: list[tuple[str, str, str]] = []
 _stickers_by_search: dict[str, stickers_mod.StickerKit] = {}
 _stickers_by_material: dict[str, stickers_mod.StickerKit] = {}
 _sticker_search_by_material: dict[str, str] = {}
+_charms_by_search: dict[str, attachments_core.Charm] = {}
+_charms: list[attachments_core.Charm] = []
 _hdri_items: list[tuple[str, str, str]] = []
 _hdri_skies: dict[str, hdri_core.Skybox] = {}
 _map_job: maps.BuildJob | None = None
@@ -54,6 +62,7 @@ _exit_hooked = False
 _syncing_studio = False
 _syncing_pov = False
 _syncing_sticker = False
+_syncing_attachment = False
 _syncing_hdri = False
 _sticker_slot_items: list[tuple[str, str, str]] = [
     (str(i), f"Slot {i + 1}", f"Weapon sticker slot {i + 1}")
@@ -68,6 +77,8 @@ _pov_preset_items: list[tuple[str, str, str]] = [
     for key in vm_core.PRESET_ORDER
 ]
 _probe_enum_items: list[tuple[str, str, str]] = []
+_spot_enum_items: list[tuple[str, str, str]] = []
+_spot_choices: dict[str, tuple[str, object]] = {}
 
 
 def _on_studio_setting_changed(self, context) -> None:
@@ -96,6 +107,22 @@ def _on_hdri_rotation_changed(self, context) -> None:
 
 def _hdri_enum(self, context):
     return _hdri_items or [("NONE", "No CS2 skies", "Read the game files to list the game's skies")]
+
+
+def _fill_charms(context: bpy.types.Context, charm_list: list[attachments_core.Charm]) -> None:
+    """Populate the searchable charm collection for prop_search."""
+    wm = context.window_manager
+    coll = wm.cs2rig_charms
+    coll.clear()
+    _charms_by_search.clear()
+    _charms[:] = charm_list
+    label_counts: dict[str, int] = {}
+    for charm in charm_list:
+        label_counts[charm.label] = label_counts.get(charm.label, 0) + 1
+    for charm in charm_list:
+        display = f"{charm.label} [{charm.id}]" if label_counts[charm.label] > 1 else charm.label
+        _charms_by_search[display] = charm
+        coll.add().name = display
 
 
 def _sync_sticker_controls(context) -> None:
@@ -152,6 +179,7 @@ def _sync_sticker_controls(context) -> None:
 def _on_sticker_slot_changed(self, context) -> None:
     if not _syncing_sticker:
         _sync_sticker_controls(context)
+        _sync_attachment_controls(context)
 
 
 def _on_sticker_param_changed(self, context) -> None:
@@ -172,6 +200,78 @@ def _on_sticker_param_changed(self, context) -> None:
         scale=self.cs2rig_sticker_scale,
         rotation_deg=self.cs2rig_sticker_rotation,
     )
+
+
+def _charm_search_name(charm: attachments_core.Charm) -> str:
+    for search, candidate in _charms_by_search.items():
+        if candidate.name == charm.name:
+            return search
+    return charm.label
+
+
+def _sync_attachment_controls(context) -> None:
+    """Point the Attachments controls at what the active weapon and agent already carry."""
+    global _syncing_attachment
+    if context is None:
+        return
+    wm = context.window_manager
+    target = importer.find_weapon_target(context)
+    agent = importer.find_character_rig(context)
+    _syncing_attachment = True
+    try:
+        charm = attachment_mod.charm_state(target)
+        if charm is not None:
+            wm.cs2rig_charm = _charm_search_name(charm)
+            wm.cs2rig_charm_offset_x, wm.cs2rig_charm_offset_y, wm.cs2rig_charm_offset_z = charm.offset
+            wm.cs2rig_charm_scale = charm.scale
+        stat = attachment_mod.stat_trak_state(target)
+        if stat is not None:
+            wm.cs2rig_stattrak_kills = stat.kills
+        name = attachment_mod.name_tag_state(target)
+        if name is not None:
+            wm.cs2rig_nametag_text = name.text
+        if agent is not None and not importer.is_viewmodel_arms(agent):
+            holstered = attachment_mod.holstered_weapons(agent)
+            if holstered:
+                if any(item[0] == holstered[-1].key for item in _weapon_items):
+                    wm.cs2rig_holster_weapon = holstered[-1].key
+                wm.cs2rig_holster_slot = holstered[-1].slot
+    finally:
+        _syncing_attachment = False
+
+
+def _on_charm_placement_changed(self, context) -> None:
+    """Move an attached charm live when its offset or scale changes."""
+    if _syncing_attachment or context is None:
+        return
+    target = importer.find_weapon_target(context)
+    if target is None or attachment_mod.charm_state(target) is None:
+        return
+    try:
+        attachment_mod.set_charm_placement(
+            session.get(),
+            target,
+            offset=(self.cs2rig_charm_offset_x, self.cs2rig_charm_offset_y, self.cs2rig_charm_offset_z),
+            scale=self.cs2rig_charm_scale,
+        )
+    except RuntimeError as exc:
+        self.cs2rig_error = str(exc)
+
+
+def _on_stattrak_kills_changed(self, context) -> None:
+    if _syncing_attachment or context is None:
+        return
+    target = importer.find_weapon_target(context)
+    if target is not None:
+        attachment_mod.update_stat_trak_kills(target, self.cs2rig_stattrak_kills)
+
+
+def _on_nametag_text_changed(self, context) -> None:
+    if _syncing_attachment or context is None:
+        return
+    target = importer.find_weapon_target(context)
+    if target is not None:
+        attachment_mod.update_name_tag(target, self.cs2rig_nametag_text)
 
 
 def _on_pov_preset_changed(self, context) -> None:
@@ -354,6 +454,13 @@ def _glove_enum(self, context):
     return _glove_items or [("NONE", "No gloves", "Read the game files to list the glove finishes")]
 
 
+def _preset_enum(self, context):
+    names = loadouts.preset_store().names()
+    items = [("NONE", "No preset", "Choose a saved loadout to apply")]
+    items += [(name, name, "A saved loadout") for name in names]
+    return items
+
+
 def _fill_clips(context: bpy.types.Context) -> None:
     """List the clips to choose from: viewmodel clips for a first-person rig, world clips for a third-person agent."""
     wm = context.window_manager
@@ -401,6 +508,10 @@ def _fill_lists(context: bpy.types.Context, current: session.Session) -> None:
     _clip_labels[:] = [catalog_mod.clip_label(clip) for clip in sorted(data.get("clips", []), key=catalog_mod.clip_order)]
     _kits.clear()
     _kits.update({kit.name: kit for kit in current.skins()})
+    try:
+        current.defindexes()  # the !gen item table, read once and cached with the other catalogues
+    except (RuntimeError, OSError) as exc:
+        log_mod.logger.warning("listing item defindexes failed: %s", exc)
     _paintable.clear()
     _paintable.update(kit.name for kit in _kits.values() if current.can_apply(kit))
     _skin_items.clear()
@@ -410,8 +521,13 @@ def _fill_lists(context: bpy.types.Context, current: session.Session) -> None:
         if kit.name in _paintable
     ]
     _fill_stickers(context, current.stickers())
+    _fill_charms(context, current.charms())
     _fill_hdri(current)
     _fill_clips(context)
+    try:
+        mapnav.ensure_scene_spots(context, current)
+    except Exception:
+        log_mod.logger.exception("reading the map locations after filling the lists failed")
 
 
 def _fill_hdri(current: session.Session) -> None:
@@ -516,6 +632,7 @@ def _sync_to_scene(context: bpy.types.Context) -> None:
     if armature is not None:
         _choose(wm, "cs2rig_agent", armature.get(importer.AGENT_KEY_PROP), _agent_items)
         _fill_clips(context)  # the clips depend on the rig type and held weapon
+        nla.sync_in_place(armature)
         if importer.is_viewmodel_arms(armature):
             preset, fov, ox, oy, oz = viewmodel.read_pov_settings(armature)
             _syncing_pov = True
@@ -541,6 +658,7 @@ def _sync_to_scene(context: bpy.types.Context) -> None:
             _choose(wm, "cs2rig_skin", skin[0], _skin_enum(None, context))
             wm.cs2rig_wear, wm.cs2rig_seed = skin[1], skin[2]
         _sync_sticker_controls(context)
+        _sync_attachment_controls(context)
 
 
 @bpy.app.handlers.persistent
@@ -625,6 +743,10 @@ class CS2RIG_ClipName(bpy.types.PropertyGroup):
 
 class CS2RIG_StickerName(bpy.types.PropertyGroup):
     pass  # the sticker search label is stored in the built-in `name`
+
+
+class CS2RIG_CharmName(bpy.types.PropertyGroup):
+    pass  # the charm search label is stored in the built-in `name`
 
 
 class CS2RIG_OT_download_converter(bpy.types.Operator):
@@ -919,7 +1041,10 @@ class CS2RIG_OT_load_clip(_CharacterOperator):
             _report_error(self, context, "Choose a clip first.")
             return {"CANCELLED"}
         armature = importer.find_character_rig(context)
+        had_chain = nla.has_chain(armature)
         with importer.working_on(context, armature):
+            if had_chain:
+                nla.clear(armature, context.scene)
             action = importer.load_clip(context, session.get(), armature, catalog_mod.CLIP_PREFIX + label)
         weapon = _held_weapon(armature)
         is_fp = importer.is_viewmodel_arms(armature)
@@ -929,17 +1054,94 @@ class CS2RIG_OT_load_clip(_CharacterOperator):
             or not clip_fam
             or clip_fam in (catalog_mod.clip_family(weapon), catalog_mod.SHARED_CLIP_FAMILY, "arms")
         )
+        note = " The NLA chain was cleared." if had_chain else ""
         if action.get(importer.COMPOSED_PROP):
-            self.report({"WARNING"}, f"Loaded {label}. It is additive: the game plays it on top of another clip, so here it is shown over the rest pose.")
+            self.report(
+                {"WARNING"},
+                f"Loaded {label}. It is additive: the game plays it on top of another clip, so here it is shown over the rest pose.{note}",
+            )
         elif fits:
-            self.report({"INFO"}, f"Loaded {label}.")
+            self.report({"INFO"}, f"Loaded {label}.{note}")
         else:
             # The weapon bone sits where this clip holds its own kind of weapon.
             self.report(
                 {"WARNING"},
                 f"Loaded {label}, a {clip_fam} clip. "
-                f"The {weapon.label} will not sit in the hands; use a {catalog_mod.clip_family(weapon)} clip.",
+                f"The {weapon.label} will not sit in the hands; use a {catalog_mod.clip_family(weapon)} clip.{note}",
             )
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_append_clip_nla(_CharacterOperator):
+    bl_idname = "cs2rig.append_clip_nla"
+    bl_label = "Append to NLA"
+    bl_description = "Load the chosen clip and add it after the current CS2 Rigs NLA chain, smoothly blending the join"
+
+    @classmethod
+    def poll(cls, context):
+        if not _clip_labels:
+            cls.poll_message_set(_NEEDS_REFRESH)
+            return False
+        return super().poll(context)
+
+    @_reports_errors
+    def execute(self, context):
+        label = context.window_manager.cs2rig_clip
+        if not label:
+            _report_error(self, context, "Choose a clip first.")
+            return {"CANCELLED"}
+        armature = importer.find_character_rig(context)
+        with importer.working_on(context, armature):
+            nla.append_clip(
+                context,
+                session.get(),
+                armature,
+                catalog_mod.CLIP_PREFIX + label,
+                context.window_manager.cs2rig_blend_frames,
+            )
+        summary = nla.chain_summary(armature)
+        if summary is not None:
+            count, start, end = summary
+            self.report({"INFO"}, f"Appended {label}. NLA: {count} clips · {start}–{end}.")
+        else:
+            self.report({"INFO"}, f"Appended {label}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_clear_nla(_CharacterOperator):
+    bl_idname = "cs2rig.clear_nla"
+    bl_label = "Clear NLA"
+    bl_description = "Remove the CS2 Rigs NLA chain and play the chain's first clip on its own again"
+
+    @_reports_errors
+    def execute(self, context):
+        armature = importer.find_character_rig(context)
+        removed = nla.clear(armature, context.scene)
+        if removed:
+            self.report({"INFO"}, f"Cleared {removed} CS2 Rigs NLA track(s). The first clip now plays on its own.")
+        else:
+            self.report({"INFO"}, "There is no CS2 Rigs NLA chain to clear.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_toggle_in_place(_AgentOperator):
+    bl_idname = "cs2rig.toggle_in_place"
+    bl_label = "In-Place"
+    bl_description = (
+        "Lock the agent's horizontal root motion so it animates in place on a turntable or in a loop; "
+        "the vertical bob, stride and upper-body motion stay"
+    )
+
+    on: BoolProperty(name="On", default=True)
+
+    @_reports_errors
+    def execute(self, context):
+        armature = importer.find_agent_armature(context)
+        nla.set_in_place(context, armature, self.on)
+        if self.on:
+            self.report({"INFO"}, "In-Place on: the agent stays over its root, with its bob and limbs still moving.")
+        else:
+            self.report({"INFO"}, "In-Place off: full root motion is back.")
         return {"FINISHED"}
 
 
@@ -1205,6 +1407,7 @@ class CS2RIG_OT_apply_skin(bpy.types.Operator):
         else:
             self.report({"INFO"}, f"Applied {job.kit.label}.")
         _sync_sticker_controls(context)
+        _sync_attachment_controls(context)
         return {"FINISHED"}
 
     def _step(self, context, job: paint.FinishJob) -> bool:
@@ -1287,6 +1490,7 @@ class CS2RIG_OT_remove_skin(bpy.types.Operator):
         current = session.get() if stickers.applied_stickers(target) else None
         paint.remove_skin(target, session=current)
         _sync_sticker_controls(context)
+        _sync_attachment_controls(context)
         return {"FINISHED"}
 
 
@@ -1319,6 +1523,7 @@ class CS2RIG_OT_apply_sticker(bpy.types.Operator):
         slot = int(wm.cs2rig_sticker_slot)
         stickers.apply_sticker(session.get(), target, kit, slot, wear=wm.cs2rig_sticker_wear)
         _sync_sticker_controls(context)
+        _sync_attachment_controls(context)
         self.report({"INFO"}, f"Applied {kit.label} to Slot {slot + 1}.")
         return {"FINISHED"}
 
@@ -1343,6 +1548,7 @@ class CS2RIG_OT_remove_sticker(bpy.types.Operator):
         slot = int(context.window_manager.cs2rig_sticker_slot)
         stickers.remove_sticker(session.get(), target, slot)
         _sync_sticker_controls(context)
+        _sync_attachment_controls(context)
         self.report({"INFO"}, f"Removed sticker from Slot {slot + 1}.")
         return {"FINISHED"}
 
@@ -1363,6 +1569,7 @@ class CS2RIG_OT_clear_stickers(bpy.types.Operator):
         target = importer.find_weapon_target(context)
         stickers.clear_stickers(target)
         _sync_sticker_controls(context)
+        _sync_attachment_controls(context)
         self.report({"INFO"}, "Cleared all stickers.")
         return {"FINISHED"}
 
@@ -1387,7 +1594,342 @@ class CS2RIG_OT_reset_sticker_transform(bpy.types.Operator):
         slot = int(context.window_manager.cs2rig_sticker_slot)
         stickers.reset_slot_transform(session.get(), target, slot)
         _sync_sticker_controls(context)
+        _sync_attachment_controls(context)
         self.report({"INFO"}, f"Reset Slot {slot + 1} placement.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_apply_gen_code(bpy.types.Operator):
+    bl_idname = "cs2rig.apply_gen_code"
+    bl_label = "Apply !gen"
+    bl_description = (
+        "Apply a !gen code from a community server or marketplace. Imports the weapon when the scene has none, "
+        "then applies its finish, wear, seed and stickers. About 10 seconds the first time"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        if not _kits:
+            cls.poll_message_set(_NEEDS_REFRESH)
+            return False
+        return bool(context.window_manager.cs2rig_gen_code.strip())
+
+    @_reports_errors
+    def execute(self, context):
+        result = loadouts.apply_code(context, session.get(), context.window_manager.cs2rig_gen_code)
+        _sync_to_scene(context)
+        _sync_sticker_controls(context)
+        for warning in result.warnings:
+            self.report({"WARNING"}, warning)
+        self.report({"INFO"}, f"Applied {result.summary}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_copy_gen_code(bpy.types.Operator):
+    bl_idname = "cs2rig.copy_gen_code"
+    bl_label = "Copy !gen"
+    bl_description = "Copy the active weapon's finish, wear, seed and stickers as a !gen code"
+    bl_options = {"REGISTER"}
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        return target is not None and bool(importer.weapon_key(target))
+
+    @_reports_errors
+    def execute(self, context):
+        code = loadouts.copy_code(context, session.get())
+        context.window_manager.clipboard = code
+        context.window_manager.cs2rig_gen_code = code
+        self.report({"INFO"}, "Copied the !gen code.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_save_preset(bpy.types.Operator):
+    bl_idname = "cs2rig.save_preset"
+    bl_label = "Save"
+    bl_description = "Save the current agent, weapon, finish, gloves and stickers as a named loadout preset"
+    bl_options = {"REGISTER"}
+
+    name: StringProperty(name="Preset Name", description="The name to save this loadout under")
+
+    @classmethod
+    def poll(cls, context):
+        if not _agent_items:
+            return False
+        return importer.find_weapon_target(context) is not None or importer.find_character_rig(context) is not None
+
+    @_reports_errors
+    def execute(self, context):
+        wm = context.window_manager
+        name = self.name.strip() or wm.cs2rig_preset_name.strip()
+        if not name and wm.cs2rig_preset not in ("", "NONE"):
+            name = wm.cs2rig_preset
+        if not name:
+            _report_error(self, context, "Type a preset name first.")
+            return {"CANCELLED"}
+        preset = loadouts.capture_preset(context, session.get(), name)
+        loadouts.preset_store().save(preset)
+        wm.cs2rig_preset_name = preset.name
+        self.report({"INFO"}, f"Saved the loadout preset '{preset.name}'.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_load_preset(bpy.types.Operator):
+    bl_idname = "cs2rig.load_preset"
+    bl_label = "Load"
+    bl_description = "Apply a saved loadout preset to the scene"
+    bl_options = {"REGISTER", "UNDO"}
+
+    name: StringProperty(name="Preset Name", description="The saved loadout to apply")
+
+    @classmethod
+    def poll(cls, context):
+        return bool(_agent_items) and bool(loadouts.preset_store().names())
+
+    @_reports_errors
+    def execute(self, context):
+        wm = context.window_manager
+        name = self.name.strip() or wm.cs2rig_preset
+        if not name or name == "NONE":
+            _report_error(self, context, "Choose a saved preset first.")
+            return {"CANCELLED"}
+        preset = loadouts.preset_store().get(name)
+        if preset is None:
+            _report_error(self, context, f"The preset '{name}' is no longer there.")
+            return {"CANCELLED"}
+        result = loadouts.apply_preset(context, session.get(), preset)
+        _sync_to_scene(context)
+        _sync_sticker_controls(context)
+        for warning in result.warnings:
+            self.report({"WARNING"}, warning)
+        self.report({"INFO"}, f"Loaded the loadout preset '{preset.name}'.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_delete_preset(bpy.types.Operator):
+    bl_idname = "cs2rig.delete_preset"
+    bl_label = "Delete Preset"
+    bl_description = "Delete a saved loadout preset"
+    bl_options = {"REGISTER"}
+
+    name: StringProperty(name="Preset Name", description="The saved loadout to delete")
+
+    @classmethod
+    def poll(cls, context):
+        return bool(loadouts.preset_store().names())
+
+    @_reports_errors
+    def execute(self, context):
+        wm = context.window_manager
+        name = self.name.strip() or wm.cs2rig_preset
+        if not name or name == "NONE":
+            _report_error(self, context, "Choose a saved preset first.")
+            return {"CANCELLED"}
+        if not loadouts.preset_store().delete(name):
+            _report_error(self, context, f"The preset '{name}' is no longer there.")
+            return {"CANCELLED"}
+        if wm.cs2rig_preset == name:
+            wm.cs2rig_preset = "NONE"
+        self.report({"INFO"}, f"Deleted the loadout preset '{name}'.")
+        return {"FINISHED"}
+
+
+def _charm_target_error(self, context) -> bool:
+    if not _charms_by_search:
+        _report_error(self, context, _NEEDS_REFRESH)
+        return True
+    return False
+
+
+def _chosen_charm():
+    wm = bpy.context.window_manager
+    chosen = wm.cs2rig_charm.strip()
+    charm = _charms_by_search.get(chosen)
+    if charm is None and chosen:
+        hits = attachments_core.search_charms(list(_charms_by_search.values()), chosen, limit=1)
+        charm = hits[0] if hits else None
+    return charm
+
+
+class CS2RIG_OT_attach_charm(bpy.types.Operator):
+    bl_idname = "cs2rig.attach_charm"
+    bl_label = "Attach Charm"
+    bl_description = "Put the chosen CS2 charm on the active weapon's own keychain point"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        return target is not None and bool(importer.weapon_key(target))
+
+    @_reports_errors
+    def execute(self, context):
+        if _charm_target_error(self, context):
+            return {"CANCELLED"}
+        charm = _chosen_charm()
+        if charm is None:
+            _report_error(self, context, "Choose a charm first.")
+            return {"CANCELLED"}
+        wm = context.window_manager
+        target = importer.find_weapon_target(context)
+        attachment_mod.attach_charm(
+            session.get(),
+            context,
+            target,
+            charm,
+            offset=(wm.cs2rig_charm_offset_x, wm.cs2rig_charm_offset_y, wm.cs2rig_charm_offset_z),
+            scale=wm.cs2rig_charm_scale,
+        )
+        _sync_attachment_controls(context)
+        self.report({"INFO"}, f"Attached {charm.label}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_remove_charm(bpy.types.Operator):
+    bl_idname = "cs2rig.remove_charm"
+    bl_label = "Remove Charm"
+    bl_description = "Take the charm off the active weapon"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        return target is not None and attachment_mod.charm_state(target) is not None
+
+    @_reports_errors
+    def execute(self, context):
+        attachment_mod.remove_charm(importer.find_weapon_target(context))
+        _sync_attachment_controls(context)
+        self.report({"INFO"}, "Removed the charm.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_attach_stattrak(bpy.types.Operator):
+    bl_idname = "cs2rig.attach_stattrak"
+    bl_label = "Attach StatTrak"
+    bl_description = "Put the game's StatTrak module on the active weapon and light its counter with the kill count"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        return target is not None and bool(importer.weapon_key(target))
+
+    @_reports_errors
+    def execute(self, context):
+        target = importer.find_weapon_target(context)
+        attachment_mod.attach_stat_trak(session.get(), context, target, context.window_manager.cs2rig_stattrak_kills)
+        _sync_attachment_controls(context)
+        self.report({"INFO"}, f"Attached StatTrak at {context.window_manager.cs2rig_stattrak_kills} kills.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_remove_stattrak(bpy.types.Operator):
+    bl_idname = "cs2rig.remove_stattrak"
+    bl_label = "Remove StatTrak"
+    bl_description = "Take the StatTrak module off the active weapon"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        return target is not None and attachment_mod.stat_trak_state(target) is not None
+
+    @_reports_errors
+    def execute(self, context):
+        attachment_mod.remove_stat_trak(importer.find_weapon_target(context))
+        _sync_attachment_controls(context)
+        self.report({"INFO"}, "Removed the StatTrak module.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_attach_nametag(bpy.types.Operator):
+    bl_idname = "cs2rig.attach_nametag"
+    bl_label = "Attach Name Tag"
+    bl_description = "Put the game's name tag plate on the active weapon with custom engraved text"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        return target is not None and bool(importer.weapon_key(target))
+
+    @_reports_errors
+    def execute(self, context):
+        target = importer.find_weapon_target(context)
+        attachment_mod.attach_name_tag(session.get(), context, target, context.window_manager.cs2rig_nametag_text)
+        _sync_attachment_controls(context)
+        self.report({"INFO"}, "Attached the name tag.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_remove_nametag(bpy.types.Operator):
+    bl_idname = "cs2rig.remove_nametag"
+    bl_label = "Remove Name Tag"
+    bl_description = "Take the name tag plate off the active weapon"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        return target is not None and attachment_mod.name_tag_state(target) is not None
+
+    @_reports_errors
+    def execute(self, context):
+        attachment_mod.remove_name_tag(importer.find_weapon_target(context))
+        _sync_attachment_controls(context)
+        self.report({"INFO"}, "Removed the name tag.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_holster_weapon(bpy.types.Operator):
+    bl_idname = "cs2rig.holster_weapon"
+    bl_label = "Holster Weapon"
+    bl_description = "Put the chosen weapon on the selected agent's own back, hip or belt holster point"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        agent = importer.find_agent_armature(context)
+        return agent is not None and bool(_weapons)
+
+    @_reports_errors
+    def execute(self, context):
+        agent = importer.find_agent_armature(context)
+        weapon = _weapons.get(context.window_manager.cs2rig_holster_weapon)
+        if agent is None or weapon is None:
+            _report_error(self, context, "Select a third-person agent and a weapon first.")
+            return {"CANCELLED"}
+        slot = context.window_manager.cs2rig_holster_slot
+        attachment_mod.holster_weapon(session.get(), context, agent, weapon, slot)
+        _sync_attachment_controls(context)
+        self.report({"INFO"}, f"Holstered {weapon.label} ({slot}).")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_remove_holstered(bpy.types.Operator):
+    bl_idname = "cs2rig.remove_holstered"
+    bl_label = "Remove Holstered"
+    bl_description = "Take the weapon out of the selected holster slot"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        agent = importer.find_agent_armature(context)
+        return agent is not None and bool(attachment_mod.holstered_weapons(agent))
+
+    @_reports_errors
+    def execute(self, context):
+        agent = importer.find_agent_armature(context)
+        slot = context.window_manager.cs2rig_holster_slot
+        removed = attachment_mod.remove_holstered(agent, slot)
+        if not removed:
+            self.report({"WARNING"}, f"No holstered weapon in the {slot} slot.")
+            return {"CANCELLED"}
+        _sync_attachment_controls(context)
+        self.report({"INFO"}, f"Removed {removed} holstered weapon(s).")
         return {"FINISHED"}
 
 
@@ -1538,8 +2080,8 @@ class CS2RIG_OT_build_rig(_AgentOperator):
     bl_idname = "cs2rig.build_rig"
     bl_label = "Add Pose Controls"
     bl_description = (
-        "Add hand and foot IK controls, elbow and knee poles, and foot roll to the selected agent. "
-        "Game clips keep working"
+        "Add the full-body control rig: IK arms and legs with calibrated poles, "
+        "spine, neck, head, per-finger curl and eye tracking. Game clips keep working"
     )
 
     @classmethod
@@ -1595,6 +2137,53 @@ class CS2RIG_OT_pose_mode(bpy.types.Operator):
 
 def _limb_name(limb: str, side: str) -> str:
     return f"{'left' if side == 'L' else 'right'} {limb}"
+
+
+class CS2RIG_OT_clip_mode(_AgentOperator):
+    bl_idname = "cs2rig.clip_mode"
+    bl_label = "Clip Mode"
+    bl_description = (
+        "Play game clips on the raw skeleton (Clip Mode), or hand the character back to the "
+        "controls (Rig Mode). Switching back to Rig Mode keeps the pose the clip is showing"
+    )
+
+    clip: BoolProperty()
+
+    @classmethod
+    def poll(cls, context):
+        armature = importer.find_agent_armature(context)
+        return armature is not None and rig.has_rig(armature)
+
+    @_reports_errors
+    def execute(self, context):
+        armature = importer.find_agent_armature(context)
+        if self.clip:
+            rig.set_clip_mode(armature, True)
+        else:
+            rig.enter_rig_mode(armature)
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_select_controls(_AgentOperator):
+    bl_idname = "cs2rig.select_controls"
+    bl_label = "Select Controls"
+    bl_description = "Select every control bone, so they can be moved together"
+
+    @classmethod
+    def poll(cls, context):
+        armature = importer.find_agent_armature(context)
+        return armature is not None and rig.has_rig(armature)
+
+    @_reports_errors
+    def execute(self, context):
+        armature = importer.find_agent_armature(context)
+        importer.require_visible(armature)
+        importer._make_active(context, armature)
+        if context.mode != "POSE":
+            bpy.ops.object.mode_set(mode="POSE")
+        for pose_bone in armature.pose.bones:
+            pose_bone.select = pose_bone.name.startswith(rig.CTL)
+        return {"FINISHED"}
 
 
 class CS2RIG_OT_snap_limb(_AgentOperator):
@@ -1692,6 +2281,10 @@ class CS2RIG_OT_add_map(bpy.types.Operator):
             self.report({"INFO"}, f"Linked {game_map.name} to its new file.")
             return {"FINISHED"}
         maps.add_sky(context.scene, game_map.name, library, collection, link, use_map)
+        try:
+            mapnav.ensure_spots(session.get(), game_map.name, collection)
+        except Exception:
+            log_mod.logger.exception("reading the map locations of %s failed", game_map.name)
         probes = maps.probe_worlds(collection)
         if probes:
             context.window_manager.cs2rig_map_probe = f"{game_map.name}|{int(probes[0]['index'])}"
@@ -1836,6 +2429,112 @@ class CS2RIG_OT_apply_map_probes(bpy.types.Operator):
         context.window_manager.cs2rig_map_probe = f"{self.name}|{applied}"
         _sync_hdri_controls(context)
         self.report({"INFO"}, f"Applied {self.name}'s indoor cubemap {applied}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_teleport_to_spot(bpy.types.Operator):
+    bl_idname = "cs2rig.teleport_to_spot"
+    bl_label = "Teleport"
+    bl_description = (
+        "Move the active agent, first-person root, studio or camera to this map location, "
+        "standing on the map floor and facing the map's own yaw"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    target: StringProperty(
+        name="Target",
+        description="What to move. Auto uses the active agent, first-person rig, studio or camera",
+        default="auto",
+        options={"SKIP_SAVE"},
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return bool(_spot_choices) or bool(mapnav.spots_in_scene(context))
+
+    @_reports_errors
+    def execute(self, context):
+        chosen = _chosen_spot(context)
+        if chosen is None:
+            _report_error(self, context, "Choose a map location first. Add a map to read its locations.")
+            return {"CANCELLED"}
+        map_name, spot = chosen
+        kind, _obj, _location = mapnav.teleport(context, map_name, spot, self.target)
+        self.report({"INFO"}, f"Moved the {kind} to {spot.label} in {map_name}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_map_camera_view(bpy.types.Operator):
+    bl_idname = "cs2rig.map_camera_view"
+    bl_label = "Camera View"
+    bl_description = "Put the scene camera at this map camera's exact position, angles and FOV"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        chosen = _chosen_spot(context)
+        return chosen is not None and chosen[1].kind == "camera"
+
+    @_reports_errors
+    def execute(self, context):
+        chosen = _chosen_spot(context)
+        if chosen is None or chosen[1].kind != "camera":
+            _report_error(self, context, "Choose a map camera first.")
+            return {"CANCELLED"}
+        map_name, spot = chosen
+        camera = mapnav.snap_camera(context, map_name, spot)
+        context.scene.camera = camera
+        self.report({"INFO"}, f"Scene camera is at {spot.label} in {map_name}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_import_campath(bpy.types.Operator, ImportHelper):
+    bl_idname = "cs2rig.import_campath"
+    bl_label = "Import Camera Path"
+    bl_description = (
+        "Import an HLAE campath XML or BVH, or a SourceMVM-compatible campath.json, "
+        "as a camera keyframed at the scene's frame rate"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    filter_glob: StringProperty(default="*.xml;*.bvh;*.json", options={"HIDDEN"})
+    start_frame: IntProperty(
+        name="Start Frame",
+        description="The scene frame the first camera path key lands on",
+        default=1,
+        min=0,
+    )
+    fov: FloatProperty(
+        name="BVH FOV",
+        description="Field of view for a BVH camera export, which does not store one",
+        default=90.0,
+        min=campath_core.MIN_FOV,
+        max=campath_core.MAX_FOV,
+    )
+    tick_rate: FloatProperty(
+        name="JSON Tick Rate",
+        description="Demo ticks per second for a campath.json's DemoTick values",
+        default=campath_core.DEFAULT_TICK_RATE,
+        min=1.0,
+        max=1000.0,
+    )
+
+    @_reports_errors
+    def execute(self, context):
+        if not self.filepath:
+            _report_error(self, context, "Choose a camera path file first.")
+            return {"CANCELLED"}
+        path = campath_core.load(Path(self.filepath), tick_rate=self.tick_rate)
+        camera, first, last = campath_mod.import_path(
+            context,
+            path,
+            start_frame=self.start_frame,
+            fov=self.fov if path.kind == "hlae-bvh" else None,
+        )
+        self.report(
+            {"INFO"},
+            f"Imported {Path(self.filepath).name} as {camera.name}: frames {first} to {last} at {campath_mod.scene_fps(context.scene):g} FPS.",
+        )
         return {"FINISHED"}
 
 
@@ -2000,9 +2699,10 @@ def _next_hint(context, armature: bpy.types.Object | None, standalone: bpy.types
         return "Next: import an agent or a weapon."
     if not importer.held_weapon_key(armature):
         return "Next: choose a weapon and press Hold Weapon."
-    action = armature.animation_data.action if armature.animation_data else None
-    if action is None or not action.get(importer.CLIP_KEY_PROP):
-        return "Next: choose a clip and press Load Clip."
+    if not nla.has_chain(armature):
+        action = armature.animation_data.action if armature.animation_data else None
+        if action is None or not action.get(importer.CLIP_KEY_PROP):
+            return "Next: choose a clip and press Load Clip."
     if importer.is_viewmodel_arms(armature):
         return "Next: adjust POV Camera, or add a map."
     if not rig.has_rig(armature):
@@ -2059,6 +2759,10 @@ def _gloves_header(armature: bpy.types.Object) -> str:
 
 
 def _clip_header(armature: bpy.types.Object) -> str:
+    summary = nla.chain_summary(armature)
+    if summary is not None:
+        count = summary[0]
+        return f"NLA · {count} {'clip' if count == 1 else 'clips'}"
     action = armature.animation_data.action if armature.animation_data else None
     if action is None:
         return "None"
@@ -2099,6 +2803,36 @@ def _probe_items(self, context) -> list[tuple[str, str, str]]:
             items.append((f"{name}|{index}", f"{name} · {label}", f"{name}: {label}"))
     _probe_enum_items[:] = items or _PRESS_REFRESH
     return _probe_enum_items
+
+
+def _spot_items(self, context) -> list[tuple[str, str, str]]:
+    """Every map location of every map in the scene, by map."""
+    if context is None or getattr(context, "scene", None) is None:
+        return _PRESS_REFRESH
+    items = []
+    choices = {}
+    for name, spots in mapnav.spots_in_scene(context).items():
+        for spot in spots:
+            identifier = f"{name}|{spot.key}"
+            label = f"{spot.label}  ·  {name}"
+            items.append((identifier, label, f"{name}: {spot.detail or spot.kind}"))
+            choices[identifier] = (name, spot)
+    _spot_choices.clear()
+    _spot_choices.update(choices)
+    _spot_enum_items[:] = items or [("NONE", "No map locations", "Add a map; its spawns, cameras and callouts are read when it is added")]
+    return _spot_enum_items
+
+
+def _chosen_spot(context: bpy.types.Context):
+    """The map and spot picked in the Map Location list, or None."""
+    if context is None or getattr(context, "scene", None) is None:
+        return None
+    value = context.window_manager.cs2rig_map_spot
+    chosen = _spot_choices.get(value)
+    if chosen is None:
+        _spot_items(None, context)
+        chosen = _spot_choices.get(value)
+    return chosen
 
 
 def _studio_header(context: bpy.types.Context) -> str:
@@ -2227,6 +2961,28 @@ def _draw_weapon(
         body.label(text=applied, icon="CHECKMARK")
 
 
+def _draw_loadouts(layout, context) -> None:
+    wm = context.window_manager
+    selected = wm.cs2rig_preset if wm.cs2rig_preset != "NONE" else ""
+    body = _section(layout, "cs2rig_loadouts", "Loadouts", selected or "None", default_closed=True)
+    if body is None:
+        return
+    body.use_property_split = True
+    body.prop(wm, "cs2rig_gen_code")
+    row = body.row(align=True)
+    row.operator("cs2rig.apply_gen_code", icon="IMPORT")
+    row.operator("cs2rig.copy_gen_code", icon="COPYDOWN")
+    body.separator()
+    body.prop(wm, "cs2rig_preset")
+    body.prop(wm, "cs2rig_preset_name")
+    row = body.row(align=True)
+    row.operator("cs2rig.save_preset", icon="FILE_TICK")
+    row.operator("cs2rig.load_preset", icon="FILEBROWSER")
+    row.operator("cs2rig.delete_preset", text="", icon="X")
+    if not loadouts.preset_store().names():
+        body.label(text="No saved loadouts yet.", icon="INFO")
+
+
 def _draw_stickers(layout, context, target: bpy.types.Object) -> None:
     body = _section(layout, "cs2rig_stickers", "Stickers", _stickers_header(target), default_closed=True)
     if body is None:
@@ -2250,6 +3006,67 @@ def _draw_stickers(layout, context, target: bpy.types.Object) -> None:
         body.operator("cs2rig.reset_sticker_transform", icon="LOOP_BACK")
     if stickers.applied_stickers(target):
         body.operator("cs2rig.clear_stickers", icon="TRASH")
+
+
+def _attachments_header(target: bpy.types.Object | None, armature: bpy.types.Object | None) -> str:
+    parts = []
+    charm = attachment_mod.charm_state(target)
+    if charm is not None:
+        parts.append(charm.label)
+    stat = attachment_mod.stat_trak_state(target)
+    if stat is not None:
+        parts.append(f"StatTrak {stat.kills:,}")
+    if attachment_mod.name_tag_state(target) is not None:
+        parts.append("Name Tag")
+    holstered = attachment_mod.holstered_weapons(armature) if armature is not None and not importer.is_viewmodel_arms(armature) else []
+    if holstered:
+        parts.append("1 holstered" if len(holstered) == 1 else f"{len(holstered)} holstered")
+    return " · ".join(parts) or "None"
+
+
+def _draw_attachments(layout, context, target: bpy.types.Object | None, armature: bpy.types.Object | None) -> None:
+    body = _section(layout, "cs2rig_attachments", "Attachments", _attachments_header(target, armature), default_closed=True)
+    if body is None:
+        return
+    body.use_property_split = True
+    wm = context.window_manager
+    has_weapon = target is not None and bool(importer.weapon_key(target))
+
+    if has_weapon:
+        body.label(text="Charm", icon="BOOKMARKS")
+        row = body.row(align=True)
+        row.prop_search(wm, "cs2rig_charm", wm, "cs2rig_charms", text="")
+        row.operator("cs2rig.attach_charm", text="", icon="ADD")
+        row.operator("cs2rig.remove_charm", text="", icon="X")
+        charm = attachment_mod.charm_state(target)
+        if charm is not None:
+            body.prop(wm, "cs2rig_charm_offset_x")
+            body.prop(wm, "cs2rig_charm_offset_y")
+            body.prop(wm, "cs2rig_charm_offset_z")
+            body.prop(wm, "cs2rig_charm_scale")
+
+        body.label(text="StatTrak", icon="MOD_HUE_SATURATION")
+        row = body.row(align=True)
+        row.prop(wm, "cs2rig_stattrak_kills", text="Kills")
+        row.operator("cs2rig.attach_stattrak", text="", icon="ADD")
+        row.operator("cs2rig.remove_stattrak", text="", icon="X")
+
+        body.label(text="Name Tag", icon="TEXT")
+        row = body.row(align=True)
+        row.prop(wm, "cs2rig_nametag_text", text="")
+        row.operator("cs2rig.attach_nametag", text="", icon="ADD")
+        row.operator("cs2rig.remove_nametag", text="", icon="X")
+    else:
+        body.label(text="Hold or import a weapon to use charms, StatTrak and name tags.", icon="INFO")
+
+    if armature is not None and not importer.is_viewmodel_arms(armature) and _weapons:
+        body.label(text="Holstered Weapon", icon="ARMATURE_DATA")
+        row = body.row(align=True)
+        row.prop(wm, "cs2rig_holster_weapon", text="")
+        row.prop(wm, "cs2rig_holster_slot", text="")
+        row = body.row(align=True)
+        row.operator("cs2rig.holster_weapon", icon="ADD")
+        row.operator("cs2rig.remove_holstered", text="", icon="X")
 
 
 def _draw_gloves(layout, context, armature: bpy.types.Object) -> None:
@@ -2284,6 +3101,22 @@ def _draw_animation(layout, context, armature: bpy.types.Object) -> None:
     row = body.row(align=True)
     row.operator("cs2rig.load_clip", icon="PLAY")
     row.operator("cs2rig.browse_clips", icon="VIEWZOOM")
+    body.prop(wm, "cs2rig_blend_frames", slider=True)
+    chain = nla.chain_summary(armature)
+    row = body.row(align=True)
+    row.operator("cs2rig.append_clip_nla", icon="NLA")
+    if chain is not None:
+        row.operator("cs2rig.clear_nla", text="Clear NLA", icon="X")
+        body.label(text=nla_core.summary_text(*chain), icon="NLA")
+    if not importer.is_viewmodel_arms(armature):
+        on = nla.in_place_on(armature)
+        op = body.operator(
+            "cs2rig.toggle_in_place",
+            text="In-Place",
+            depress=on,
+            icon="CHECKBOX_HLT" if on else "CHECKBOX_DEHLT",
+        )
+        op.on = not on
 
 
 def _draw_pov(layout, context, armature: bpy.types.Object) -> None:
@@ -2302,12 +3135,20 @@ def _draw_pov(layout, context, armature: bpy.types.Object) -> None:
 
 def _draw_pose(layout, context, armature: bpy.types.Object) -> None:
     added = rig.has_rig(armature)
+    clip = rig.clip_mode(armature) if added else False
     body = _section(layout, "cs2rig_pose", "Pose Controls", "On" if added else "Off", default_closed=True)
     if body is None:
         return
     if not added:
         body.operator("cs2rig.build_rig", icon="CON_KINEMATIC")
         return
+    row = body.row(align=True)
+    op = row.operator("cs2rig.clip_mode", text="Rig Mode", depress=not clip, icon="ARMATURE_DATA")
+    op.clip = False
+    op = row.operator("cs2rig.clip_mode", text="Clip Mode", depress=clip, icon="ACTION")
+    op.clip = True
+    if clip:
+        body.label(text="Game clips play on the raw skeleton.", icon="INFO")
     if context.mode != "POSE":
         body.operator("cs2rig.pose_mode", icon="ARMATURE_DATA")
         body.label(text="Pose Mode shows the controls.", icon="INFO")
@@ -2329,6 +3170,11 @@ def _draw_pose(layout, context, armature: bpy.types.Object) -> None:
             icon="CHECKBOX_HLT" if on else "CHECKBOX_DEHLT",
         )
         op.prop, op.on = prop, not on
+    blink = rig.blink_key(armature)
+    if blink is not None:
+        row = body.row()
+        row.prop(blink, "value", text="Eye Blink", slider=True)
+    body.operator("cs2rig.select_controls", icon="BONE_DATA")
     body.operator("cs2rig.remove_rig", icon="X")
 
 
@@ -2363,6 +3209,14 @@ def _draw_map(layout, context) -> None:
         if game_map is not None and _newer_build(game_map):
             op = body.operator("cs2rig.add_map", text=f"Rebuild {name}", icon="FILE_REFRESH")
             op.name, op.rebuild = name, True
+    if mapnav.spots_in_scene(context):
+        body.prop(wm, "cs2rig_map_spot")
+        row = body.row(align=True)
+        row.operator("cs2rig.teleport_to_spot", icon="ORIENTATION_GLOBAL")
+        chosen = _chosen_spot(context)
+        if chosen is not None and chosen[1].kind == "camera":
+            row.operator("cs2rig.map_camera_view", text="Camera View", icon="CAMERA_DATA")
+    body.operator("cs2rig.import_campath", icon="IMPORT")
     for name in maps.missing_maps():
         row = body.row(align=True)
         row.alert = True
@@ -2469,8 +3323,17 @@ class CS2RIG_PT_main(bpy.types.Panel):
             return
         _draw_agent(layout, context, armature)
         _draw_weapon(layout, context, weapon_target)
-        if weapon_target is not None and importer.weapon_key(weapon_target):
+        _draw_loadouts(layout, context)
+        has_weapon = weapon_target is not None and bool(importer.weapon_key(weapon_target))
+        if has_weapon:
             _draw_stickers(layout, context, weapon_target)
+        holstered = (
+            armature is not None
+            and not is_fp
+            and bool(attachment_mod.holstered_weapons(armature))
+        )
+        if has_weapon or holstered:
+            _draw_attachments(layout, context, weapon_target, armature)
         if armature is not None:
             _draw_gloves(layout, context, armature)
             _draw_animation(layout, context, armature)
@@ -2487,6 +3350,7 @@ _classes = (
     CS2RIG_Preferences,
     CS2RIG_ClipName,
     CS2RIG_StickerName,
+    CS2RIG_CharmName,
     CS2RIG_OT_download_converter,
     CS2RIG_OT_check_update,
     CS2RIG_OT_install_update,
@@ -2499,6 +3363,9 @@ _classes = (
     CS2RIG_OT_look_through_pov,
     CS2RIG_OT_fix_eyes,
     CS2RIG_OT_load_clip,
+    CS2RIG_OT_append_clip_nla,
+    CS2RIG_OT_clear_nla,
+    CS2RIG_OT_toggle_in_place,
     CS2RIG_OT_build_clip_previews,
     CS2RIG_OT_cancel_clip_previews,
     CS2RIG_OT_cancel_map_build,
@@ -2513,17 +3380,35 @@ _classes = (
     CS2RIG_OT_remove_sticker,
     CS2RIG_OT_clear_stickers,
     CS2RIG_OT_reset_sticker_transform,
+    CS2RIG_OT_apply_gen_code,
+    CS2RIG_OT_copy_gen_code,
+    CS2RIG_OT_save_preset,
+    CS2RIG_OT_load_preset,
+    CS2RIG_OT_delete_preset,
+    CS2RIG_OT_attach_charm,
+    CS2RIG_OT_remove_charm,
+    CS2RIG_OT_attach_stattrak,
+    CS2RIG_OT_remove_stattrak,
+    CS2RIG_OT_attach_nametag,
+    CS2RIG_OT_remove_nametag,
+    CS2RIG_OT_holster_weapon,
+    CS2RIG_OT_remove_holstered,
     CS2RIG_OT_apply_gloves,
     CS2RIG_OT_remove_gloves,
     CS2RIG_OT_build_rig,
     CS2RIG_OT_remove_rig,
     CS2RIG_OT_pose_mode,
+    CS2RIG_OT_clip_mode,
+    CS2RIG_OT_select_controls,
     CS2RIG_OT_snap_limb,
     CS2RIG_OT_set_follow,
     CS2RIG_OT_add_map,
     CS2RIG_OT_remove_map,
     CS2RIG_OT_apply_map_sky,
     CS2RIG_OT_apply_map_probes,
+    CS2RIG_OT_teleport_to_spot,
+    CS2RIG_OT_map_camera_view,
+    CS2RIG_OT_import_campath,
     CS2RIG_OT_apply_hdri,
     CS2RIG_OT_remove_hdri,
     CS2RIG_OT_add_studio,
@@ -2628,6 +3513,80 @@ def register():
         precision=1,
         update=_on_sticker_param_changed,
     )
+    wm.cs2rig_charms = CollectionProperty(type=CS2RIG_CharmName)
+    wm.cs2rig_charm = StringProperty(
+        name="Charm",
+        description="Search and choose a CS2 charm to hang from the weapon's keychain point",
+    )
+    wm.cs2rig_charm_offset_x = FloatProperty(
+        name="Offset X",
+        description="Charm placement offset along the weapon's side, in centimetres. Updates live",
+        min=-5.0,
+        max=5.0,
+        default=0.0,
+        step=10,
+        precision=2,
+        update=_on_charm_placement_changed,
+    )
+    wm.cs2rig_charm_offset_y = FloatProperty(
+        name="Offset Y",
+        description="Charm placement offset across the weapon, in centimetres. Updates live",
+        min=-5.0,
+        max=5.0,
+        default=0.0,
+        step=10,
+        precision=2,
+        update=_on_charm_placement_changed,
+    )
+    wm.cs2rig_charm_offset_z = FloatProperty(
+        name="Offset Z",
+        description="Charm placement offset along the weapon's length, in centimetres. Updates live",
+        min=-5.0,
+        max=5.0,
+        default=0.0,
+        step=10,
+        precision=2,
+        update=_on_charm_placement_changed,
+    )
+    wm.cs2rig_charm_scale = FloatProperty(
+        name="Scale",
+        description="Charm size. 1 is the game's size. Updates live",
+        min=0.2,
+        max=5.0,
+        default=1.0,
+        step=10,
+        precision=2,
+        update=_on_charm_placement_changed,
+    )
+    wm.cs2rig_stattrak_kills = IntProperty(
+        name="Kills",
+        description="The kill count shown on the StatTrak LED readout, 0 to 999999. Updates live",
+        min=0,
+        max=999999,
+        default=0,
+        update=_on_stattrak_kills_changed,
+    )
+    wm.cs2rig_nametag_text = StringProperty(
+        name="Name",
+        description="The custom text engraved on the name tag plate. Updates live",
+        maxlen=20,
+        update=_on_nametag_text_changed,
+    )
+    wm.cs2rig_holster_weapon = EnumProperty(
+        name="Weapon",
+        description="The weapon to hang on the selected agent's back, hip or belt",
+        items=lambda self, context: _weapon_items or _PRESS_REFRESH,
+    )
+    wm.cs2rig_holster_slot = EnumProperty(
+        name="Slot",
+        description="Which of the agent's own holster points to use",
+        items=(
+            ("primary", "Back", "The agent's primary rifle holster point"),
+            ("pistol", "Hip", "The agent's pistol holster point"),
+            ("knife", "Belt", "The agent's knife holster point"),
+        ),
+        default="primary",
+    )
     wm.cs2rig_glove = EnumProperty(name="Gloves", description="The glove finish to put on the selected agent's hands", items=_glove_enum)
     wm.cs2rig_glove_wear = FloatProperty(
         name="Glove Wear",
@@ -2642,6 +3601,19 @@ def register():
         min=0,
         max=1000,
         default=0,
+    )
+    wm.cs2rig_gen_code = StringProperty(
+        name="!gen Code",
+        description="A !gen, !g, !s or !gengl code from a community server or marketplace",
+    )
+    wm.cs2rig_preset = EnumProperty(
+        name="Preset",
+        description="A saved loadout to apply, or the one to save over",
+        items=_preset_enum,
+    )
+    wm.cs2rig_preset_name = StringProperty(
+        name="Preset Name",
+        description="The name to save the current loadout under",
     )
     wm.cs2rig_map = EnumProperty(name="Map", description="The map to add to the scene. Backdrop scenes are the small scenes behind the game's menus", items=lambda self, context: _map_items or _PRESS_REFRESH)
     wm.cs2rig_map_link = BoolProperty(
@@ -2659,6 +3631,11 @@ def register():
         description="Which baked indoor cubemap of the maps in this scene to use for its lighting",
         items=_probe_items,
     )
+    wm.cs2rig_map_spot = EnumProperty(
+        name="Map Location",
+        description="A spawn, bombsite, map camera or callout of a map in this scene. Teleport moves the active subject there",
+        items=_spot_items,
+    )
     wm.cs2rig_clips = CollectionProperty(type=CS2RIG_ClipName)
     wm.cs2rig_clip = StringProperty(name="Clip", description="The game animation to load on the selected agent")
     wm.cs2rig_match_clips = BoolProperty(
@@ -2666,6 +3643,13 @@ def register():
         description="List only clips made for the kind of weapon the agent holds, so it sits in the hands. Untick to see every clip",
         default=True,
         update=lambda self, context: _fill_clips(context),
+    )
+    wm.cs2rig_blend_frames = IntProperty(
+        name="Blend Frames",
+        description="Frames a clip appended to the NLA chain takes to blend in from the clip before it",
+        min=0,
+        max=30,
+        default=nla_core.DEFAULT_BLEND_FRAMES,
     )
     wm.cs2rig_studio_preset = EnumProperty(
         name="Lighting",
@@ -2789,6 +3773,19 @@ def unregister():
         "cs2rig_hdri",
         "cs2rig_studio_backdrop",
         "cs2rig_studio_preset",
+        "cs2rig_preset_name",
+        "cs2rig_preset",
+        "cs2rig_gen_code",
+        "cs2rig_holster_slot",
+        "cs2rig_holster_weapon",
+        "cs2rig_nametag_text",
+        "cs2rig_stattrak_kills",
+        "cs2rig_charm_scale",
+        "cs2rig_charm_offset_z",
+        "cs2rig_charm_offset_y",
+        "cs2rig_charm_offset_x",
+        "cs2rig_charm",
+        "cs2rig_charms",
         "cs2rig_glove_seed",
         "cs2rig_glove_wear",
         "cs2rig_glove",
@@ -2803,9 +3800,11 @@ def unregister():
         "cs2rig_seed",
         "cs2rig_wear",
         "cs2rig_skin",
+        "cs2rig_blend_frames",
         "cs2rig_match_clips",
         "cs2rig_clip",
         "cs2rig_clips",
+        "cs2rig_map_spot",
         "cs2rig_map_probe",
         "cs2rig_map_sky",
         "cs2rig_map_link",

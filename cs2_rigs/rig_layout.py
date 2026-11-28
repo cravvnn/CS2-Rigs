@@ -1,9 +1,10 @@
-"""How the rig looks and is organised: control shapes and bone collections.
+"""How the control rig looks and is organised: collections and control shapes.
 
-Imported bones point wherever the importer guessed, so drawing them as bones is
-unreadable. Every bone an animator touches gets its own wire shape, built in
-armature space from the real joint positions and then moved into that bone's
-space. Everything else goes into hidden collections.
+The game skeleton stays in a hidden collection, the mechanism bones in another,
+and only ``CTL_`` controls are visible. Every control gets a wire shape drawn at
+its own head, with the shape size set per bone. The widget meshes are shared by
+all rigged agents in the file and are never linked into a scene, so they cannot
+show up in a render or a view layer.
 """
 
 from __future__ import annotations
@@ -11,132 +12,91 @@ from __future__ import annotations
 import math
 
 import bpy
-from mathutils import Vector
 
-WIDGET_COLLECTION = "CS2 Rigs Widgets"
-WIDGET_PREFIX = "WGT-"
-# Clips rotate the root bone, so its ring is drawn at a bone that only follows its position.
-ROOT_DISPLAY_BONE = "MCH-root_flat"
-SIDES = ("L", "R")
-FINGERS = ("thumb", "index", "middle", "ring", "pinky")
-UP = Vector((0.0, 0.0, 1.0))
-FORWARD = Vector((0.0, -1.0, 0.0))  # agents face -Y
+from .core import rigdata
 
-# Collections in display order: (name, visible)
-COLLECTIONS = (
-    ("Root", True),
-    ("Torso", True),
-    ("Arms FK", True),
-    ("Legs FK", True),
-    ("IK", True),
-    ("Fingers", True),
-    ("Weapon", True),
-    ("Secondary", False),  # jiggle, twist, eye and attachment bones the game drives
-    ("Mechanism", False),  # rig internals
+COLL_CTRL = "CS2 Controls"
+COLL_DEFORM = "CS2 Deform"
+COLL_MCH = "CS2 MCH"
+COLLECTIONS = ((COLL_CTRL, True), (COLL_MCH, False), (COLL_DEFORM, False))
+OLD_COLLECTIONS = (
+    "Root",
+    "Torso",
+    "Arms FK",
+    "Legs FK",
+    "IK",
+    "Fingers",
+    "Weapon",
+    "Secondary",
+    "Mechanism",
 )
-TORSO = ("pelvis", "spine_0", "spine_1", "spine_2", "spine_3", "neck_0", "head_0")
-ARM = ("clavicle", "arm_upper", "arm_lower", "hand")
-LEG = ("leg_upper", "leg_lower", "ankle", "ball")
-WEAPON = ("wpnPivot", "wpn")
-# Rings around a bone: (bone, next joint, radius, position along the way to the next joint)
-TORSO_RINGS = (
-    ("pelvis", "spine_0", 0.23, 0.0),
-    ("spine_0", "spine_1", 0.19, 0.3),
-    ("spine_1", "spine_2", 0.19, 0.3),
-    ("spine_2", "spine_3", 0.20, 0.3),
-    ("spine_3", "neck_0", 0.21, 0.4),
-    ("neck_0", "head_0", 0.085, 0.4),
+
+WIDGET_COLLECTION = "CS2Rig Widgets"
+WIDGET_PREFIX = "WGT_cs2_"
+OLD_WIDGET_COLLECTION = "CS2 Rigs Widgets"
+OLD_WIDGET_PREFIX = "WGT-"
+WIDGET_NAMES = (
+    "ring",
+    "flat",
+    "target",
+    "gizmo",
+    "sphere",
+    "box",
+    "diamond",
+    "pad",
+    "compass",
 )
-LIMB_RINGS = (
-    ("clavicle", "arm_upper", 0.055, 0.6),
-    ("arm_upper", "arm_lower", 0.075, 0.45),
-    ("arm_lower", "hand", 0.06, 0.45),
-    ("hand", "finger_middle_0", 0.05, 0.6),
-    ("leg_upper", "leg_lower", 0.11, 0.4),
-    ("leg_lower", "ankle", 0.08, 0.4),
-    ("ankle", "ball", 0.07, 0.5),
-)
-PALETTE = {"L": "THEME04", "R": "THEME01", "C": "THEME09", "ROOT": "THEME03"}
+
+PALETTE = {
+    "root": "THEME01",
+    "pelvis": "THEME02",
+    "centre": "THEME03",
+    "left": "THEME04",
+    "right": "THEME01",
+    "ik": "THEME09",
+}
 
 
 def collection_for(name: str) -> str:
     """Which collection a bone belongs in, from its name alone."""
-    if name.startswith(("MCH-", "TGT-")):
-        return "Mechanism"
-    if name.startswith("IK-"):
-        return "IK"
-    if name == "root_motion":
-        return "Root"
-    if name in TORSO:
-        return "Torso"
-    if name in WEAPON:
-        return "Weapon"
-    stem, _, side = name.rpartition("_")
-    if side in SIDES:
-        if stem in ARM:
-            return "Arms FK"
-        if stem in LEG:
-            return "Legs FK"
-        # finger_<name>_<0-2>; the 'meta' palm bones stay with the game-driven bones
-        parts = stem.split("_")
-        if len(parts) == 3 and parts[0] == "finger" and parts[2].isdigit():
-            return "Fingers"
-    return "Secondary"
+    if name.startswith(rigdata.CTL):
+        return COLL_CTRL
+    if rigdata.is_rig_bone(name):
+        return COLL_MCH
+    return COLL_DEFORM
 
 
 def organise(armature: bpy.types.Object) -> None:
-    """Put every bone in exactly one collection; a bone in none would always show."""
+    """Put every bone in exactly one rig collection; a bone in none would always show."""
     data = armature.data
-    wanted = {name for name, _ in COLLECTIONS}
     collections = {}
     for name, visible in COLLECTIONS:
         collection = data.collections.get(name) or data.collections.new(name)
         collection.is_visible = visible
         collections[name] = collection
     for bone in data.bones:
-        for old in list(bone.collections):
-            old.unassign(bone)
-        collections[collection_for(bone.name)].assign(bone)
-    for collection in list(data.collections_all):
-        if collection.name not in wanted and not collection.bones and not collection.children:
-            data.collections.remove(collection)
-    data.display_type = "STICK"
+        wanted = collections[collection_for(bone.name)]
+        for collection in list(bone.collections):
+            if collection != wanted:
+                collection.unassign(bone)
+        if not bone.collections:
+            wanted.assign(bone)
+    cleanup(armature)
     armature.show_in_front = True
 
 
-def _ring(centre: Vector, normal: Vector, radius: float, segments: int = 24):
-    normal = normal.normalized()
-    side = normal.orthogonal().normalized()
-    other = normal.cross(side)
-    verts = [
-        centre + (side * math.cos(2 * math.pi * i / segments) + other * math.sin(2 * math.pi * i / segments)) * radius
-        for i in range(segments)
-    ]
-    return verts, [(i, (i + 1) % segments) for i in range(segments)]
+def cleanup(armature: bpy.types.Object) -> None:
+    """Remove our empty collections, and the collections 0.3.x used."""
+    data = armature.data
+    for name in (*[name for name, _ in COLLECTIONS], *OLD_COLLECTIONS):
+        collection = data.collections.get(name)
+        if collection is not None and not collection.bones and not collection.children:
+            data.collections.remove(collection)
 
 
-def _box(centre: Vector, half: Vector):
-    verts = [centre + Vector((half.x * x, half.y * y, half.z * z)) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
-    signs = [(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
-    edges = [(a, b) for a in range(8) for b in range(a + 1, 8) if sum(signs[a][i] != signs[b][i] for i in range(3)) == 1]
-    return verts, edges
-
-
-def _diamond(centre: Vector, radius: float):
-    axes = [Vector((1, 0, 0)), Vector((0, 1, 0)), Vector((0, 0, 1))]
-    verts = [centre + axis * (radius * sign) for axis in axes for sign in (1, -1)]
-    return verts, [(a, b) for a in range(6) for b in range(a + 1, 6) if a // 2 != b // 2]
-
-
-def _join(*shapes):
-    verts, edges = [], []
-    for shape_verts, shape_edges in shapes:
-        offset = len(verts)
-        verts += shape_verts
-        edges += [(a + offset, b + offset) for a, b in shape_edges]
-    return verts, edges
-
-
+# --------------------------------------------------------------------------- #
+# widget meshes
+# --------------------------------------------------------------------------- #
 def _widget_collection() -> bpy.types.Collection:
     collection = bpy.data.collections.get(WIDGET_COLLECTION)
     if collection is None:
@@ -146,124 +106,248 @@ def _widget_collection() -> bpy.types.Collection:
     return collection
 
 
-def _set_shape(armature: bpy.types.Object, bone_name: str, shape, palette: str, drawn_at: str = "") -> None:
-    """Give a bone a wire shape described in armature space.
-
-    `drawn_at` names another bone to draw the shape at, for a control whose own
-    rotation would make its shape misleading.
-    """
-    verts, edges = shape
-    bone = armature.data.bones[drawn_at or bone_name]
-    to_bone = bone.matrix_local.inverted()
-    name = f"{WIDGET_PREFIX}{armature.name}-{bone_name}"
-    old = bpy.data.objects.get(name)
-    if old is not None:
-        bpy.data.objects.remove(old, do_unlink=True)
+def _mesh_widget(name: str, verts, edges) -> bpy.types.Object:
+    obj = bpy.data.objects.get(name)
+    if obj is not None and obj.type == "MESH":
+        return obj
+    if obj is not None:
+        bpy.data.objects.remove(obj, do_unlink=True)
     mesh = bpy.data.meshes.new(name)
-    mesh.from_pydata([tuple(to_bone @ v) for v in verts], edges, [])
+    mesh.from_pydata(verts, edges, [])
+    mesh.update()
     obj = bpy.data.objects.new(name, mesh)
     _widget_collection().objects.link(obj)
-    pose_bone = armature.pose.bones[bone_name]
-    pose_bone.custom_shape = obj
-    pose_bone.custom_shape_transform = armature.pose.bones[drawn_at] if drawn_at else None
-    pose_bone.use_custom_shape_bone_size = False
-    pose_bone.custom_shape_scale_xyz = (1.0, 1.0, 1.0)
-    pose_bone.color.palette = palette
+    return obj
 
 
-def _ring_towards(bones, name: str, towards: str, radius: float, along: float):
-    start = bones[name].head_local
-    direction = bones[towards].head_local - start
-    if direction.length < 1e-5:
-        direction = UP
-    return _ring(start + direction * along, direction, radius)
+def _circle(radius=1.0, segments=24, plane="XZ"):
+    verts, edges = [], []
+    for i in range(segments):
+        angle = math.tau * i / segments
+        cos, sin = math.cos(angle) * radius, math.sin(angle) * radius
+        if plane == "XZ":
+            verts.append((cos, 0.0, sin))
+        elif plane == "XY":
+            verts.append((cos, sin, 0.0))
+        else:
+            verts.append((0.0, cos, sin))
+        edges.append((i, (i + 1) % segments))
+    return verts, edges
+
+
+def _spokes(radius, count=4, inner=0.0, plane="XZ"):
+    verts, edges = [], []
+    for i in range(count):
+        angle = math.tau * i / count
+        cos, sin = math.cos(angle), math.sin(angle)
+        base = len(verts)
+        if plane == "XZ":
+            verts.append((cos * inner, 0.0, sin * inner))
+            verts.append((cos * radius, 0.0, sin * radius))
+        else:
+            verts.append((cos * inner, sin * inner, 0.0))
+            verts.append((cos * radius, sin * radius, 0.0))
+        edges.append((base, base + 1))
+    return verts, edges
+
+
+def _merge(*parts):
+    verts, edges = [], []
+    for part_verts, part_edges in parts:
+        offset = len(verts)
+        verts.extend(part_verts)
+        edges.extend((a + offset, b + offset) for a, b in part_edges)
+    return verts, edges
+
+
+def _target(radius=1.0):
+    """Concentric rings plus a dot: reads as an IK target."""
+    return _merge(
+        _circle(radius, 24, "XZ"),
+        _circle(radius * 0.45, 16, "XZ"),
+        _spokes(radius * 1.25, 4, radius * 1.05, "XZ"),
+    )
+
+
+def _gizmo(radius=1.0):
+    """Three great circles: reads as a free-moving IK handle."""
+    return _merge(
+        _circle(radius, 20, "XZ"),
+        _circle(radius, 20, "XY"),
+        _circle(radius * 0.82, 20, "YZ"),
+    )
+
+
+def _sphere(radius=1.0, rings=4, segments=16):
+    verts, edges = [], []
+    for ring in range(1, rings):
+        phi = math.pi * ring / rings
+        ring_radius = math.sin(phi) * radius
+        y = math.cos(phi) * radius
+        base = len(verts)
+        for i in range(segments):
+            angle = math.tau * i / segments
+            verts.append((math.cos(angle) * ring_radius, y, math.sin(angle) * ring_radius))
+            edges.append((base + i, base + (i + 1) % segments))
+    return verts, edges
+
+
+def _box(size=1.0):
+    v = [
+        (-size, -size, -size),
+        (size, -size, -size),
+        (size, size, -size),
+        (-size, size, -size),
+        (-size, -size, size),
+        (size, -size, size),
+        (size, size, size),
+        (-size, size, size),
+    ]
+    e = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ]
+    return v, e
+
+
+def _diamond(size=1.0):
+    v = [
+        (0, -size * 1.6, 0),
+        (size, 0, size),
+        (-size, 0, size),
+        (-size, 0, -size),
+        (size, 0, -size),
+        (0, size * 1.6, 0),
+    ]
+    e = [
+        (0, 1), (0, 2), (0, 3), (0, 4),
+        (1, 2), (2, 3), (3, 4), (4, 1),
+        (5, 1), (5, 2), (5, 3), (5, 4),
+    ]
+    return v, e
+
+
+def _pad(width=1.0, length=1.7):
+    """Rounded rectangle: reads as a foot pad for toes and the pelvis."""
+    verts, edges = [], []
+    points = 24
+    for i in range(points):
+        angle = math.tau * i / points
+        cos, sin = math.cos(angle), math.sin(angle)
+        px = math.copysign(abs(cos) ** 0.55, cos) * width
+        pz = math.copysign(abs(sin) ** 0.55, sin) * length
+        verts.append((px, 0.0, pz))
+        edges.append((i, (i + 1) % points))
+    return verts, edges
+
+
+def _compass(radius=1.0):
+    """Root: ring, four spikes and a small up arrow."""
+    verts, edges = _merge(_circle(radius, 24, "XY"), _spokes(radius * 1.9, 4, radius, "XY"))
+    base = len(verts)
+    verts.extend(
+        [
+            (0.0, 0.0, radius * 0.15),
+            (0.0, 0.0, radius * 1.35),
+            (radius * 0.22, 0.0, radius),
+            (-radius * 0.22, 0.0, radius),
+        ]
+    )
+    edges.extend([(base, base + 1), (base + 1, base + 2), (base + 1, base + 3)])
+    return verts, edges
+
+
+def widgets() -> dict[str, bpy.types.Object]:
+    return {
+        "ring": _mesh_widget(WIDGET_PREFIX + "ring", *_circle(1.0, 24, "XZ")),
+        "flat": _mesh_widget(WIDGET_PREFIX + "flat", *_circle(1.0, 24, "XY")),
+        "target": _mesh_widget(WIDGET_PREFIX + "target", *_target(1.0)),
+        "gizmo": _mesh_widget(WIDGET_PREFIX + "gizmo", *_gizmo(1.0)),
+        "sphere": _mesh_widget(WIDGET_PREFIX + "sphere", *_sphere(1.0)),
+        "box": _mesh_widget(WIDGET_PREFIX + "box", *_box(1.0)),
+        "diamond": _mesh_widget(WIDGET_PREFIX + "diamond", *_diamond(1.0)),
+        "pad": _mesh_widget(WIDGET_PREFIX + "pad", *_pad(0.85, 1.4)),
+        "compass": _mesh_widget(WIDGET_PREFIX + "compass", *_compass(1.0)),
+    }
+
+
+def _shape_scale(pose_bone, scale: float) -> None:
+    try:
+        pose_bone.use_custom_shape_bone_size = False
+    except Exception:
+        pass
+    try:
+        pose_bone.custom_shape_scale_xyz = (scale, scale, scale)
+    except Exception:
+        try:
+            pose_bone.custom_shape_scale = scale
+        except Exception:
+            pass
+
+
+def _shape_for(name: str) -> tuple[str, float]:
+    """The widget and its size for one control."""
+    if name.startswith(rigdata.CTL + "finger"):
+        return "diamond", 0.011
+    if "pole" in name:
+        return "target", 0.045
+    if name == rigdata.CTL + "root_motion":
+        return "compass", 0.10
+    if name == rigdata.CTL + "pelvis":
+        return "pad", 0.07
+    if name == rigdata.CTL + rigdata.EYE_TARGET:
+        return "target", 0.045
+    if name.endswith(("_ik_L", "_ik_R")):
+        return "gizmo", 0.05
+    if name.startswith(rigdata.CTL + "ball"):
+        return "pad", 0.05
+    return "ring", 0.05
+
+
+def _palette_for(name: str) -> str:
+    if name == rigdata.CTL + "root_motion":
+        return PALETTE["root"]
+    if name == rigdata.CTL + "pelvis":
+        return PALETTE["pelvis"]
+    if "pole" in name or name.endswith(("_ik_L", "_ik_R")):
+        return PALETTE["ik"]
+    if name.endswith("_L"):
+        return PALETTE["left"]
+    if name.endswith("_R"):
+        return PALETTE["right"]
+    return PALETTE["centre"]
 
 
 def add_shapes(armature: bpy.types.Object) -> int:
     """Give every visible control its shape. Returns how many bones got one."""
-    bones = armature.data.bones
+    shapes = widgets()
     count = 0
-
-    def shape(name, geometry, palette, drawn_at=""):
-        nonlocal count
-        if name in bones:
-            _set_shape(armature, name, geometry, palette, drawn_at if drawn_at in bones else "")
-            count += 1
-
-    if "root_motion" in bones:
-        origin = bones["root_motion"].head_local
-        arrow = (
-            [origin + FORWARD * 0.5, origin + FORWARD * 0.72, origin + FORWARD * 0.6 + Vector((0.07, 0, 0)), origin + FORWARD * 0.6 - Vector((0.07, 0, 0))],
-            [(0, 1), (1, 2), (1, 3)],
-        )
-        shape("root_motion", _join(_ring(origin, UP, 0.5, 32), arrow), PALETTE["ROOT"], ROOT_DISPLAY_BONE)
-
-    for name, towards, radius, along in TORSO_RINGS:
-        if name in bones and towards in bones:
-            shape(name, _ring_towards(bones, name, towards, radius, along), PALETTE["C"])
-    if "head_0" in bones:
-        shape("head_0", _ring(bones["head_0"].head_local + UP * 0.1, UP, 0.14), PALETTE["C"])
-
-    for side in SIDES:
-        colour = PALETTE[side]
-        for stem, towards, radius, along in LIMB_RINGS:
-            name, target = f"{stem}_{side}", f"{towards}_{side}"
-            if name in bones and target in bones:
-                shape(name, _ring_towards(bones, name, target, radius, along), colour)
-        ball = f"ball_{side}"
-        if ball in bones:
-            shape(ball, _ring(bones[ball].head_local + FORWARD * 0.05, FORWARD, 0.05), colour)
-
-        for finger in FINGERS:
-            chain = [f"finger_{finger}_{i}_{side}" for i in range(3)]
-            chain = [name for name in chain if name in bones]
-            for index, name in enumerate(chain):
-                start = bones[name].head_local
-                if index + 1 < len(chain):
-                    direction = bones[chain[index + 1]].head_local - start
-                elif index > 0:
-                    # The tip has no child joint; carry on in the last segment's direction.
-                    previous = start - bones[chain[index - 1]].head_local
-                    direction = previous.normalized() * previous.length * 0.8
-                else:
-                    continue
-                shape(name, _ring(start + direction * 0.5, direction, 0.012, 12), colour)
-
-        hand, foot = f"IK-hand_{side}", f"IK-ankle_{side}"
-        if hand in bones:
-            shape(hand, _box(bones[hand].head_local, Vector((0.055, 0.055, 0.055))), colour)
-        if foot in bones:
-            ankle = bones[foot].head_local
-            toe = bones[ball].head_local if ball in bones else ankle + FORWARD * 0.15
-            # A box around the whole foot, from behind the heel to past the toes, down to the ground.
-            low = Vector((ankle.x - 0.065, min(toe.y, ankle.y) - 0.09, 0.0))
-            high = Vector((ankle.x + 0.065, max(toe.y, ankle.y) + 0.07, ankle.z + 0.03))
-            shape(foot, _box((low + high) / 2, (high - low) / 2), colour)
-        toe, roll = f"IK-toe_{side}", f"IK-roll_{side}"
-        if toe in bones:
-            shape(toe, _ring(bones[toe].head_local + FORWARD * 0.05, FORWARD, 0.06), colour)
-        if roll in bones:
-            # A wheel behind the heel, turning about the axis the foot rolls on.
-            shape(roll, _ring(bones[roll].head_local, bones[roll].matrix_local.to_3x3().col[0], 0.045, 16), colour)
-        for joint in ("elbow", "knee"):
-            pole = f"IK-{joint}_{side}"
-            if pole in bones:
-                shape(pole, _diamond(bones[pole].head_local, 0.035), colour)
-
-    if "wpnPivot" in bones:
-        shape("wpnPivot", _diamond(bones["wpnPivot"].head_local, 0.05), PALETTE["ROOT"])
-    if "wpn" in bones:
-        shape("wpn", _box(bones["wpn"].head_local, Vector((0.04, 0.04, 0.04))), PALETTE["ROOT"])
+    for pose_bone in armature.pose.bones:
+        if not pose_bone.name.startswith(rigdata.CTL):
+            continue
+        key, scale = _shape_for(pose_bone.name)
+        pose_bone.custom_shape = shapes[key]
+        _shape_scale(pose_bone, scale)
+        try:
+            pose_bone.color.palette = _palette_for(pose_bone.name)
+        except Exception:
+            pass
+        count += 1
     return count
 
 
 def remove_shapes(armature: bpy.types.Object) -> None:
-    widgets = set()
+    """Clear this armature's control shapes and delete widgets nothing else uses.
+
+    A duplicated agent shares its widget meshes with the original, so a widget
+    that another armature still draws with is kept. Shapes from a 0.3.x rig are
+    cleaned up too, so upgrading a file leaves no orphan widget objects.
+    """
     for pose_bone in armature.pose.bones:
-        if pose_bone.custom_shape is not None and pose_bone.custom_shape.name.startswith(WIDGET_PREFIX):
-            widgets.add(pose_bone.custom_shape)
+        shape = pose_bone.custom_shape
+        if shape is not None and shape.name.startswith((WIDGET_PREFIX, OLD_WIDGET_PREFIX)):
             pose_bone.custom_shape = None
-    # A duplicated agent shares its widgets with the original: keep those still in use.
     in_use = {
         pose_bone.custom_shape
         for obj in bpy.data.objects
@@ -271,4 +355,14 @@ def remove_shapes(armature: bpy.types.Object) -> None:
         for pose_bone in obj.pose.bones
         if pose_bone.custom_shape is not None
     }
-    bpy.data.batch_remove([widget for widget in widgets if widget not in in_use])
+    doomed = [
+        obj
+        for obj in bpy.data.objects
+        if obj.name.startswith((WIDGET_PREFIX, OLD_WIDGET_PREFIX)) and obj not in in_use
+    ]
+    for obj in doomed:
+        bpy.data.objects.remove(obj, do_unlink=True)
+    for name in (WIDGET_COLLECTION, OLD_WIDGET_COLLECTION):
+        collection = bpy.data.collections.get(name)
+        if collection is not None and not collection.objects and not collection.children:
+            bpy.data.collections.remove(collection)

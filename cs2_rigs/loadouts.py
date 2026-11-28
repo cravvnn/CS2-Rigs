@@ -1,0 +1,367 @@
+"""Apply !gen loadout codes and saved loadout presets to the active scene."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import bpy
+
+from . import gloves, importer, paint, stickers
+from .core import catalog as catalog_mod
+from .core import gloves as gloves_mod
+from .core import loadouts as loadouts_mod
+from .core import skins as skins_mod
+from .session import Session, SetupError
+
+# Set by tests to keep their presets out of the user's real preset file.
+PRESET_PATH: Path | None = None
+
+
+def preset_store() -> loadouts_mod.PresetStore:
+    return loadouts_mod.PresetStore(PRESET_PATH)
+
+
+@dataclass
+class AppliedLoadout:
+    summary: str
+    weapon: str = ""
+    finish: str = ""
+    gloves: str = ""
+    stickers: int = 0
+    warnings: list[str] = field(default_factory=list)
+
+
+def _weapon_by_key(session: Session, key: str) -> catalog_mod.Weapon | None:
+    return next((weapon for weapon in catalog_mod.catalog_weapons(session.catalog()) if weapon.key == key), None)
+
+
+def _kit_by_name(session: Session, name: str) -> skins_mod.PaintKit | None:
+    return next((kit for kit in session.skins() if kit.name == name), None)
+
+
+def _sticker_by_name(session: Session, name: str) -> stickers.StickerKit | None:
+    return next((kit for kit in session.stickers() if kit.name == name), None)
+
+
+def _sticker_by_material(session: Session, material: str) -> stickers.StickerKit | None:
+    return next((kit for kit in session.stickers() if kit.material == material), None)
+
+
+def _resolve(
+    session: Session, text: str
+) -> tuple[loadouts_mod.GenCode, dict[int, skins_mod.PaintKit], dict[int, stickers.StickerKit]]:
+    paints = {kit.id: kit for kit in session.skins()}
+    sticker_kits = {kit.id: kit for kit in session.stickers()}
+    code = loadouts_mod.parse_gen_code(text, session.defindexes(), paints=paints, stickers=sticker_kits)
+    return code, paints, sticker_kits
+
+
+def _weapon_target(context: bpy.types.Context, session: Session, weapon: catalog_mod.Weapon) -> bpy.types.Object:
+    """Use the active weapon, put the weapon in the active rig's hands, or import it alone."""
+    target = importer.find_weapon_target(context)
+    rig = importer.find_character_rig(context)
+    if target is not None:
+        current = importer.weapon_key(target)
+        if current == weapon.key:
+            return target
+        if importer.is_character_rig(target):
+            return importer.attach_weapon(context, session, target, weapon)
+        importer.remove_weapon(target)
+        return importer.import_weapon(context, session, weapon)
+    if rig is not None:
+        return importer.attach_weapon(context, session, rig, weapon)
+    return importer.import_weapon(context, session, weapon)
+
+
+def _apply_stickers(
+    session: Session,
+    target: bpy.types.Object,
+    specs: tuple[loadouts_mod.GenSticker, ...],
+    sticker_kits: dict[int, stickers.StickerKit],
+) -> int:
+    stickers.clear_stickers(target)
+    applied = 0
+    for slot, spec in enumerate(specs):
+        if not spec.id:
+            continue
+        kit = sticker_kits[spec.id]
+        stickers.apply_sticker(
+            session,
+            target,
+            kit,
+            slot,
+            wear=spec.wear,
+            offset=spec.offset,
+            scale=spec.scale,
+            rotation_deg=spec.rotation,
+        )
+        applied += 1
+    return applied
+
+
+def _apply_weapon_code(
+    context: bpy.types.Context,
+    session: Session,
+    code: loadouts_mod.GenCode,
+    paints: dict[int, skins_mod.PaintKit],
+    sticker_kits: dict[int, stickers.StickerKit],
+) -> AppliedLoadout:
+    weapon = _weapon_by_key(session, code.key)
+    if weapon is None:
+        raise SetupError(f"Defindex {code.defindex} is {code.item.item_name}, which CS2 Rigs cannot import as a weapon.")
+
+    finish = paints.get(code.paint_id) if code.paint_id else None
+    if code.paint_id and finish is None:
+        raise SetupError(f"The game has no paint kit {code.paint_id}.")
+    if finish is not None and gloves_mod.is_glove_kit(finish):
+        raise SetupError(
+            f"{gloves_mod.label(finish)} is a glove finish. Use a glove defindex (4725 or 5027-5035) for it."
+        )
+    item_class = skins_mod.item_name(code.key)
+    if finish is not None and finish.weapons and item_class not in finish.weapons:
+        raise SetupError(f"{finish.label} is not made for the {weapon.name or weapon.label}.")
+
+    target = _weapon_target(context, session, weapon)
+    if finish is not None:
+        paint.apply_skin(context, session, target, finish, code.wear, code.seed)
+    else:
+        paint.remove_skin(target)
+    count = _apply_stickers(session, target, code.stickers, sticker_kits)
+
+    name = weapon.name or weapon.label
+    summary = name
+    if finish is not None:
+        summary += f" | {finish.label} (wear {code.wear:g}, seed {code.seed})"
+    return AppliedLoadout(
+        summary=summary,
+        weapon=code.key,
+        finish=finish.name if finish is not None else "",
+        stickers=count,
+    )
+
+
+def _apply_glove_code(
+    context: bpy.types.Context,
+    session: Session,
+    code: loadouts_mod.GenCode,
+    paints: dict[int, skins_mod.PaintKit],
+) -> AppliedLoadout:
+    rig = importer.find_character_rig(context)
+    if rig is None:
+        raise SetupError("This !gen code is for gloves. Import an agent or a first-person rig first.")
+
+    if code.paint_id == 0:
+        gloves.remove_gloves(rig)
+        return AppliedLoadout(summary="Stock gloves", gloves="")
+
+    finish = paints.get(code.paint_id)
+    if finish is None:
+        raise SetupError(f"The game has no glove finish {code.paint_id}.")
+    item = gloves_mod.glove_item(finish)
+    if not item:
+        raise SetupError(f"{finish.label} is not a glove finish.")
+    if code.glove and item != code.glove:
+        raise SetupError(f"{finish.label} is for {gloves_mod.GLOVES[item][0]}, not for {code.item.item_name}.")
+    gloves.apply_gloves(context, session, rig, finish, code.wear, code.seed)
+    return AppliedLoadout(
+        summary=gloves_mod.label(finish),
+        gloves=finish.name,
+        finish=finish.name,
+    )
+
+
+def apply_code(context: bpy.types.Context, session: Session, text: str) -> AppliedLoadout:
+    """Apply a !gen, !g, !s, !gengl or !gl code to the scene, importing the weapon when needed."""
+    code, paints, sticker_kits = _resolve(session, text)
+    if code.is_glove:
+        return _apply_glove_code(context, session, code, paints)
+    return _apply_weapon_code(context, session, code, paints, sticker_kits)
+
+
+def copy_code(context: bpy.types.Context, session: Session, target: bpy.types.Object | None = None) -> str:
+    """Write the active weapon's finish and stickers as a !gen code."""
+    target = target if target is not None else importer.find_weapon_target(context)
+    if target is None or not importer.weapon_key(target):
+        raise SetupError("Select a weapon first; there is nothing to copy as a !gen code.")
+    key = importer.weapon_key(target)
+    item = session.defindexes().for_weapon(key)
+    if item is None:
+        raise SetupError(f"No !gen defindex is known for {key}.")
+
+    paint_id, wear, seed = 0, 0.0, 0
+    skin = paint.worn_skin_settings(target)
+    if skin is not None:
+        kit = _kit_by_name(session, skin[0])
+        if kit is None:
+            raise SetupError(f"The finish {skin[0]} is not in the game's paint kit list.")
+        paint_id, wear, seed = kit.id, skin[1], skin[2]
+
+    slots: list[loadouts_mod.GenSticker | None] = [None] * loadouts_mod.MAX_STICKERS
+    for applied in stickers.applied_stickers(target):
+        if not 0 <= applied.slot < loadouts_mod.MAX_STICKERS:
+            continue
+        kit = _sticker_by_material(session, applied.material)
+        if kit is None:
+            raise SetupError(
+                f"The sticker in slot {applied.slot + 1} ({applied.material or 'unknown'}) is not in the game's sticker list."
+            )
+        slots[applied.slot] = loadouts_mod.GenSticker(
+            id=kit.id,
+            wear=applied.wear,
+            offset=applied.offset,
+            rotation=applied.rotation_deg,
+            scale=applied.scale,
+        )
+
+    code = loadouts_mod.GenCode(
+        defindex=item.defindex,
+        paint_id=paint_id,
+        seed=seed,
+        wear=wear,
+        item=item,
+        stickers=tuple(slot or loadouts_mod.EMPTY_STICKER for slot in slots),
+        extended=any(slot is not None and slot.placed for slot in slots),
+    )
+    return loadouts_mod.encode_gen_code(code)
+
+
+def capture_preset(context: bpy.types.Context, session: Session, name: str) -> loadouts_mod.LoadoutPreset:
+    """Read the scene's agent, weapon, finish, gloves and five sticker slots into a preset."""
+    rig = importer.find_character_rig(context)
+    target = importer.find_weapon_target(context)
+    agent = str(rig.get(importer.AGENT_KEY_PROP, "")) if rig is not None else ""
+    key = importer.weapon_key(target) if target is not None else ""
+
+    finish = ""
+    wear, seed = 0.0, 0
+    skin = paint.worn_skin_settings(target) if target is not None else None
+    if skin is not None:
+        finish, wear, seed = skin
+
+    glove_kit = ""
+    glove_wear, glove_seed = 0.0, 0
+    worn = gloves.worn_glove_settings(rig) if rig is not None else None
+    if worn is not None:
+        glove_kit, glove_wear, glove_seed = worn
+
+    slots: list[loadouts_mod.PresetSticker | None] = [None] * loadouts_mod.MAX_STICKERS
+    if target is not None:
+        for applied in stickers.applied_stickers(target):
+            if not 0 <= applied.slot < loadouts_mod.MAX_STICKERS:
+                continue
+            kit = _sticker_by_material(session, applied.material)
+            if kit is None:
+                continue
+            slots[applied.slot] = loadouts_mod.PresetSticker(
+                kit=kit.name,
+                wear=applied.wear,
+                offset=applied.offset,
+                scale=applied.scale,
+                rotation=applied.rotation_deg,
+            )
+
+    return loadouts_mod.LoadoutPreset(
+        name=name,
+        agent=agent,
+        weapon=key,
+        finish=finish,
+        wear=wear,
+        seed=seed,
+        glove_kit=glove_kit,
+        glove_wear=glove_wear,
+        glove_seed=glove_seed,
+        stickers=tuple(slots),
+    )
+
+
+def _remove_standalone_duplicates(context: bpy.types.Context, key: str) -> None:
+    for obj in list(context.scene.objects):
+        if importer.is_standalone_weapon(obj) and importer.weapon_key(obj) == key:
+            importer.remove_weapon(obj)
+
+
+def apply_preset(context: bpy.types.Context, session: Session, preset: loadouts_mod.LoadoutPreset) -> AppliedLoadout:
+    """Put a saved agent, weapon, finish, gloves and stickers back into the scene."""
+    warnings: list[str] = []
+    rig = importer.find_character_rig(context)
+    if preset.agent and rig is None:
+        rig = importer.import_agent(context, session, session.agent(preset.agent))
+    elif preset.agent and rig is not None:
+        current = str(rig.get(importer.AGENT_KEY_PROP, ""))
+        if current and current != preset.agent:
+            warnings.append(f"Saved on {preset.agent}; applied to {current} instead.")
+
+    target = None
+    if preset.weapon:
+        weapon = _weapon_by_key(session, preset.weapon)
+        if weapon is None:
+            raise SetupError(f"The preset's weapon '{preset.weapon}' is not in the installed game.")
+        if rig is not None:
+            if importer.held_weapon_key(rig) != preset.weapon:
+                _remove_standalone_duplicates(context, preset.weapon)
+                target = importer.attach_weapon(context, session, rig, weapon)
+            else:
+                target = rig
+        else:
+            target = importer.find_weapon_target(context)
+            if target is None or importer.weapon_key(target) != preset.weapon:
+                if target is not None:
+                    importer.remove_weapon(target)
+                target = importer.import_weapon(context, session, weapon)
+
+    finish = None
+    if target is not None:
+        if preset.finish:
+            finish = _kit_by_name(session, preset.finish)
+            if finish is None:
+                raise SetupError(f"The preset's finish '{preset.finish}' is not in the installed game.")
+            paint.apply_skin(context, session, target, finish, preset.wear, preset.seed)
+        else:
+            paint.remove_skin(target)
+
+        stickers.clear_stickers(target)
+        for slot, row in enumerate(preset.stickers):
+            if row is None:
+                continue
+            kit = _sticker_by_name(session, row.kit)
+            if kit is None:
+                raise SetupError(f"The preset's sticker '{row.kit}' is not in the installed game.")
+            stickers.apply_sticker(
+                session,
+                target,
+                kit,
+                slot,
+                wear=row.wear,
+                offset=row.offset,
+                scale=row.scale,
+                rotation_deg=row.rotation,
+            )
+
+    gloves_kit = None
+    if rig is not None:
+        if preset.glove_kit:
+            gloves_kit = _kit_by_name(session, preset.glove_kit)
+            if gloves_kit is None or not gloves_mod.is_glove_kit(gloves_kit):
+                raise SetupError(f"The preset's gloves '{preset.glove_kit}' are not in the installed game.")
+            gloves.apply_gloves(context, session, rig, gloves_kit, preset.glove_wear, preset.glove_seed)
+        else:
+            gloves.remove_gloves(rig)
+    elif preset.glove_kit:
+        warnings.append("The preset has gloves, but the scene has no agent or first-person rig.")
+
+    if target is None:
+        summary = "No weapon in the preset"
+    else:
+        weapon = _weapon_by_key(session, preset.weapon)
+        summary = (weapon.name or weapon.label) if weapon is not None else preset.weapon
+        if finish is not None:
+            summary += f" | {finish.label} (wear {preset.wear:g}, seed {preset.seed})"
+    return AppliedLoadout(
+        summary=summary,
+        weapon=preset.weapon,
+        finish=finish.name if finish is not None else "",
+        gloves=gloves_kit.name if gloves_kit is not None else "",
+        stickers=sum(1 for row in preset.stickers if row is not None),
+        warnings=warnings,
+    )

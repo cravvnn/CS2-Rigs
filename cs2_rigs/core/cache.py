@@ -52,6 +52,15 @@ class Cache:
         return self.version_dir / "stickers.json"
 
     @property
+    def charms_file(self) -> Path:
+        return self.version_dir / "charms.json"
+
+    @property
+    def defindexes_file(self) -> Path:
+        """The item defindex table !gen codes use, read from items_game.txt."""
+        return self.version_dir / "defindexes.json"
+
+    @property
     def finishes_file(self) -> Path:
         return self.version_dir / "finishes.json"
 
@@ -64,6 +73,11 @@ class Cache:
     def sticker_markup_dir(self) -> Path:
         """Parsed StickerMarkup slot metadata, one small JSON per weapon model."""
         return self.version_dir / "sticker_markup"
+
+    @property
+    def attachments_dir(self) -> Path:
+        """Parsed model attachment points, one small JSON per weapon or agent model."""
+        return self.version_dir / "attachments"
 
     def finish_dir(self, key: str) -> Path:
         """Where the textures composed for one finish, weapon body, wear and seed are kept."""

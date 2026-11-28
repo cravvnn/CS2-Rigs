@@ -9,12 +9,14 @@ from pathlib import Path
 
 import bpy
 
+from .core import attachments as attachments_mod
 from .core import catalog as catalog_mod
 from .core import clipdata
 from .core import download
 from .core import finish as finish_mod
 from .core import glb as glb_mod
 from .core import gloves as gloves_mod
+from .core import loadouts as loadouts_mod
 from .core import skins as skins_mod
 from .core import stickers as stickers_mod
 from .core import viewmodel as viewmodel_mod
@@ -43,9 +45,12 @@ class Session:
     _catalog: dict | None = None
     _skins: list | None = None
     _stickers: list | None = None
+    _charms: list | None = None
     _finishes: dict | None = None
     _materials: dict = field(default_factory=dict)
     _sticker_markup: dict = field(default_factory=dict)
+    _attachments: dict = field(default_factory=dict)
+    _defindexes: object | None = None
     _clip_info: dict = field(default_factory=dict)
     _listing: list | None = None
 
@@ -56,7 +61,12 @@ class Session:
         return self._listing
 
     def _done_with_listing(self) -> None:
-        if self._catalog is not None and self._skins is not None and self._stickers is not None:
+        if (
+            self._catalog is not None
+            and self._skins is not None
+            and self._stickers is not None
+            and self._charms is not None
+        ):
             self._listing = None  # the lists are built; the listing is large
 
     def catalog(self) -> dict:
@@ -84,6 +94,34 @@ class Session:
             )
             self._done_with_listing()
         return self._stickers
+
+    def charms(self) -> list[attachments_mod.Charm]:
+        """Every CS2 charm, including the highlight reels that reuse a base model."""
+        if self._charms is None:
+            self._charms = attachments_mod.load_or_build_catalogue(
+                self.converter, self.install.main_package, self.cache.charms_file
+            )
+            self._done_with_listing()
+        return self._charms
+
+    def defindexes(self) -> loadouts_mod.DefindexTable:
+        """The item defindex table !gen codes use, read from items_game.txt and cached."""
+        if self._defindexes is None:
+            self._defindexes = loadouts_mod.load_or_build_defindexes(
+                self.converter, self.install.main_package, self.cache.defindexes_file
+            )
+        return self._defindexes
+
+    def model_attachments(self, model_path: str) -> dict[str, attachments_mod.AttachmentPoint]:
+        """A weapon's or agent's own attachment points, read once per model and cached on disk."""
+        path = model_path.replace("\\", "/")
+        if not path.endswith("_c"):
+            path += "_c"
+        if path not in self._attachments:
+            self._attachments[path] = attachments_mod.load_or_build_model_attachments(
+                self.converter, self.install.main_package, self.cache.attachments_dir, path
+            )
+        return self._attachments[path]
 
     def sticker_markup(self, model_path: str) -> dict[str, list[stickers_mod.StickerSlotDefault]]:
         """Parsed StickerMarkup slot metadata for one weapon model, cached on disk."""
@@ -117,6 +155,7 @@ class Session:
             (self.cache.catalog_file, catalog_mod.CATALOG_VERSION),
             (self.cache.skins_file, skins_mod.CATALOGUE_VERSION),
             (self.cache.stickers_file, stickers_mod.CATALOGUE_VERSION),
+            (self.cache.charms_file, attachments_mod.CATALOGUE_VERSION),
             (self.cache.finishes_file, finish_mod.LIBRARY_VERSION),
         )
         return all(_stored_version(path) == version for path, version in stored)

@@ -1,0 +1,382 @@
+"""Unit tests for cs2_rigs.core.loadouts (Blender-free)."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from core import loadouts as lo
+
+ITEMS_GAME = {
+    "items_game": {
+        "items": {
+            "4": {"name": "weapon_glock", "prefab": "weapon_glock_prefab"},
+            "7": {"name": "weapon_ak47", "prefab": "weapon_ak47_prefab"},
+            "9": {"name": "weapon_awp", "prefab": "weapon_awp_prefab"},
+            "16": {"name": "weapon_m4a1", "prefab": "weapon_m4a1_prefab"},
+            "23": {"name": "weapon_mp5sd", "prefab": "weapon_mp5sd_prefab"},
+            "48": {"name": "weapon_incgrenade", "prefab": "weapon_incgrenade_prefab"},
+            "60": {"name": "weapon_m4a1_silencer", "prefab": "weapon_m4a1_silencer_prefab"},
+            "507": {"name": "weapon_knife_karambit", "prefab": "melee_unusual"},
+            "515": {"name": "weapon_knife_butterfly", "prefab": "melee_unusual"},
+            "4725": {"name": "studded_brokenfang_gloves", "prefab": "hands_paintable"},
+            "5027": {"name": "studded_bloodhound_gloves", "prefab": "hands_paintable"},
+            "5028": {"name": "t_gloves", "prefab": "hands"},
+            "5030": {"name": "sporty_gloves", "prefab": "hands_paintable"},
+            "5035": {"name": "studded_hydra_gloves", "prefab": "hands_paintable"},
+            "999": {"name": "weapon_knifegg", "prefab": "melee"},
+        }
+    }
+}
+
+ITEMS_TEXT = """\
+"items_game"
+{
+    "items"
+    {
+        "7" { "name" "weapon_ak47" "prefab" "weapon_ak47_prefab" }
+        "9" { "name" "weapon_awp" "prefab" "weapon_awp_prefab" }
+        "16" { "name" "weapon_m4a1" "prefab" "weapon_m4a1_prefab" }
+        "60" { "name" "weapon_m4a1_silencer" "prefab" "weapon_m4a1_silencer_prefab" }
+        "507" { "name" "weapon_knife_karambit" "prefab" "melee_unusual" }
+        "515" { "name" "weapon_knife_butterfly" "prefab" "melee_unusual" }
+        "5030" { "name" "sporty_gloves" "prefab" "hands_paintable" }
+        "5035" { "name" "studded_hydra_gloves" "prefab" "hands_paintable" }
+    }
+}
+"""
+
+TABLE = lo.parse_defindexes(ITEMS_GAME)
+PAINTS = {639, 10037, 10006}
+STICKERS = {37, 76, 97}
+
+
+def test_defindex_table_maps_weapons_knives_and_gloves():
+    assert TABLE.weapon(7).key == "ak47"
+    assert TABLE.weapon(9).key == "awp"
+    assert TABLE.weapon(16).key == "m4a4"
+    assert TABLE.weapon(60).key == "m4a1_silencer"
+    assert TABLE.weapon(507).key == "knife_karambit"
+    assert TABLE.weapon(515).key == "knife_butterfly"
+    assert TABLE.weapon(4).key == "glock18"
+    assert TABLE.weapon(23).key == "mp5sd"
+    assert TABLE.weapon(48).key == "incendiarygrenade"
+    assert TABLE.glove(5030).glove == "sporty_gloves"
+    assert TABLE.glove(5035).glove == "studded_hydra_gloves"
+    assert TABLE.glove(4725).glove == "studded_brokenfang_gloves"
+    assert TABLE.glove(5027).glove == "studded_bloodhound_gloves"
+    assert TABLE.glove(5028).glove == "t_gloves"
+    assert TABLE.for_weapon("ak47").defindex == 7
+    assert TABLE.for_glove("sporty_gloves").defindex == 5030
+    assert len(TABLE) == 15
+
+
+def test_defindex_json_roundtrip():
+    rows = lo.defindexes_to_json(TABLE)
+    assert lo.defindexes_from_json(rows).by_index[7].key == "ak47"
+
+
+class Converter:
+    def __init__(self, text: str):
+        self.text = text
+        self.reads = 0
+
+    def read_text(self, package: Path, path: str, work_dir: Path) -> str:
+        self.reads += 1
+        assert path == "scripts/items/items_game.txt"
+        return self.text
+
+
+class BrokenConverter:
+    def read_text(self, package: Path, path: str, work_dir: Path) -> str:
+        raise AssertionError("the cache should have been used")
+
+
+def test_load_or_build_defindexes_caches(tmp_path: Path):
+    cache = tmp_path / "defindexes.json"
+    converter = Converter(ITEMS_TEXT)
+    table = lo.load_or_build_defindexes(converter, Path("pak01_dir.vpk"), cache)
+    assert converter.reads == 1
+    assert table.weapon(7).key == "ak47"
+    assert table.glove(5030).glove == "sporty_gloves"
+    assert cache.is_file()
+    stored = json.loads(cache.read_text(encoding="utf-8"))
+    assert stored["version"] == lo.DEFINDEX_VERSION
+
+    cached = lo.load_or_build_defindexes(BrokenConverter(), Path("pak01_dir.vpk"), cache)
+    assert cached.weapon(515).key == "knife_butterfly"
+
+
+def test_parse_classic_four_fields():
+    code = lo.parse_gen_code("!gen 7 639 42 0.15", TABLE)
+    assert code.key == "ak47"
+    assert code.paint_id == 639
+    assert code.seed == 42
+    assert code.wear == 0.15
+    assert not code.is_glove
+    assert code.sticker_count == 0
+    assert len(code.stickers) == 5
+
+
+def test_parse_classic_four_stickers():
+    code = lo.parse_gen_code("!gen 7 639 42 0.15 37 0 37 0.1 0 0 37 0.2", TABLE)
+    assert [sticker.id for sticker in code.stickers] == [37, 37, 0, 37, 0]
+    assert [sticker.wear for sticker in code.stickers] == [0.0, 0.1, 0.0, 0.2, 0.0]
+    assert not code.extended
+    assert code.sticker_count == 3
+
+
+def test_parse_classic_five_stickers():
+    code = lo.parse_gen_code("!gen 7 639 42 0.15 37 0 37 0 37 0 37 0 76 0.25", TABLE)
+    assert [sticker.id for sticker in code.stickers] == [37, 37, 37, 37, 76]
+    assert code.stickers[4].wear == 0.25
+    assert code.sticker_count == 5
+
+
+def test_parse_extended_placement():
+    code = lo.parse_gen_code(
+        "!gen 7 639 42 0.15 "
+        "37 0.1 -0.12 -0.33 15 12.5 "
+        "76 0 0 0 0 0 "
+        "97 0.2 0.05 0.08 -30 20 "
+        "0 0 0 0 0 0 "
+        "37 0 0.2 -0.2 180 40",
+        TABLE,
+    )
+    assert code.extended
+    assert [sticker.id for sticker in code.stickers] == [37, 76, 97, 0, 37]
+    assert code.stickers[0].offset == (-0.12, -0.33)
+    assert code.stickers[0].rotation == 15
+    assert code.stickers[0].scale == 12.5
+    assert code.stickers[1].offset is None
+    assert code.stickers[2].offset == (0.05, 0.08)
+    assert code.stickers[2].rotation == -30
+
+
+def test_parse_extended_scale_only_keeps_default_offset():
+    code = lo.parse_gen_code("!gen 7 639 42 0.15 37 0 0 0 0 12.5", TABLE)
+    assert code.extended
+    assert code.stickers[0].id == 37
+    assert code.stickers[0].offset is None
+    assert code.stickers[0].rotation is None
+    assert code.stickers[0].scale == 12.5
+
+
+def test_parse_glove_gengl_and_gen():
+    code = lo.parse_gen_code("!gengl 5030 10037 42 0.15", TABLE, paints=PAINTS)
+    assert code.is_glove
+    assert code.glove == "sporty_gloves"
+    assert code.paint_id == 10037
+    assert code.sticker_count == 0
+
+    glove_from_gen = lo.parse_gen_code("!gen 4725 10006 7 0.2", TABLE)
+    assert glove_from_gen.is_glove
+    assert glove_from_gen.glove == "studded_brokenfang_gloves"
+
+
+def test_parse_aliases_and_bare_numbers():
+    for text in ("!g 7 639 42 0.15", "!s 7 639 42 0.15", "7 639 42 0.15", "  '!gen 7 639 42 0.15'  "):
+        code = lo.parse_gen_code(text, TABLE)
+        assert code.key == "ak47" and code.seed == 42
+    assert lo.parse_gen_code("!gl 5030 10037 42 0.15", TABLE).is_glove
+
+
+def test_parse_with_known_paints_and_stickers():
+    code = lo.parse_gen_code("!gen 7 639 42 0.15 37 0 76 0 0 0 0 0", TABLE, paints=PAINTS, stickers=STICKERS)
+    assert code.paint_id == 639
+    assert code.stickers[0].id == 37
+    stock = lo.parse_gen_code("!gen 7 0 42 0.15", TABLE, paints=PAINTS, stickers=STICKERS)
+    assert stock.paint_id == 0
+    glove_stock = lo.parse_gen_code("!gengl 5030 0 0 0", TABLE, paints=PAINTS)
+    assert glove_stock.is_glove and glove_stock.paint_id == 0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "   ",
+        "!foo 7 639 42 0.15",
+        "!gen 7 639 42",
+        "!gen 7 639 42 0.15 1 2 3",
+        "!gen 7 639 42 0.15 37 0 37 0 37 0 37 0 37 0 37 0",
+        "!gen 9999 639 42 0.15",
+        "!gengl 7 639 42 0.15",
+        "!gengl 5030 10037 42 0.15 37 0",
+        "!gen 7 639 1001 0.15",
+        "!gen 7 639 -1 0.15",
+        "!gen 7 639 42 1.5",
+        "!gen 7 639 42 -0.1",
+        "!gen 7 639 42 abc",
+        "!gen 7 639 42.5 0.15",
+        "!gen 7 639 42 0.15 37 1.5",
+        "!gen 7 639 42 0.15 37 0 0 0 0 200",
+        "!gen 7 639 42 0.15 37 0 -2 0 0 10",
+    ],
+)
+def test_parse_errors(text: str):
+    with pytest.raises(lo.LoadoutError):
+        lo.parse_gen_code(text, TABLE)
+
+
+def test_parse_errors_are_helpful():
+    with pytest.raises(lo.LoadoutError, match="Unknown item defindex 9999"):
+        lo.parse_gen_code("!gen 9999 639 42 0.15", TABLE)
+    with pytest.raises(lo.LoadoutError, match="Unknown sticker id 12345"):
+        lo.parse_gen_code("!gen 7 639 42 0.15 12345 0 0 0 0 0 0 0", TABLE, stickers=STICKERS)
+    with pytest.raises(lo.LoadoutError, match="Unknown paint kit id 123"):
+        lo.parse_gen_code("!gen 7 123 42 0.15", TABLE, paints=PAINTS)
+    with pytest.raises(lo.LoadoutError, match="Glove codes do not carry stickers"):
+        lo.parse_gen_code("!gen 5030 10037 42 0.15 37 0", TABLE)
+    with pytest.raises(lo.LoadoutError, match="sticker pairs"):
+        lo.parse_gen_code("!gen 7 639 42 0.15 1 2 3", TABLE)
+    with pytest.raises(lo.LoadoutError, match="!gengl takes a glove defindex"):
+        lo.parse_gen_code("!gengl 7 639 42 0.15", TABLE)
+
+
+def test_roundtrip_classic():
+    text = "!gen 7 639 42 0.15 37 0 37 0.1 0 0 76 0.2"
+    code = lo.parse_gen_code(text, TABLE, paints=PAINTS, stickers=STICKERS)
+    again = lo.parse_gen_code(lo.encode_gen_code(code), TABLE, paints=PAINTS, stickers=STICKERS)
+    assert again == code
+    assert lo.encode_gen_code(code) == text
+
+
+def test_roundtrip_five_stickers():
+    text = "!gen 7 639 42 0.15 37 0 37 0 37 0 37 0 76 0.25"
+    code = lo.parse_gen_code(text, TABLE, stickers=STICKERS)
+    assert lo.encode_gen_code(code) == text
+
+
+def test_roundtrip_extended():
+    text = (
+        "!gen 7 639 42 0.15 "
+        "37 0.1 -0.12 -0.33 15 12.5 "
+        "76 0 0 0 0 0 "
+        "97 0.2 0.05 0.08 -30 20 "
+        "0 0 0 0 0 0 "
+        "37 0 0.2 -0.2 180 40"
+    )
+    code = lo.parse_gen_code(text, TABLE, paints=PAINTS, stickers=STICKERS)
+    encoded = lo.encode_gen_code(code)
+    assert encoded == text
+    assert lo.parse_gen_code(encoded, TABLE) == code
+
+
+def test_roundtrip_glove():
+    for text in ("!gengl 5030 10037 42 0.15", "!gen 4725 10006 7 0.2"):
+        code = lo.parse_gen_code(text, TABLE)
+        assert lo.encode_gen_code(code) == text
+        assert lo.parse_gen_code(lo.encode_gen_code(code), TABLE) == code
+
+
+def test_format_number():
+    assert lo.format_number(0.15) == "0.15"
+    assert lo.format_number(42) == "42"
+    assert lo.format_number(-0.125) == "-0.125"
+    assert lo.format_number(0.0) == "0"
+    assert lo.format_number(1.0) == "1"
+
+
+def sample_preset(name: str = "Bloodsport Crowns") -> lo.LoadoutPreset:
+    return lo.LoadoutPreset(
+        name=name,
+        agent="ctm_sas/ctm_sas",
+        weapon="ak47",
+        finish="gs_ak47_bloodsport",
+        wear=0.15,
+        seed=42,
+        glove_kit="sporty_purple",
+        glove_wear=0.2,
+        glove_seed=7,
+        stickers=(
+            lo.PresetSticker(kit="std_crown_foil", wear=0.1, offset=(-0.12, -0.33), scale=12.5, rotation=15.0),
+            None,
+            lo.PresetSticker(kit="kat2014_ibuypower_holo", wear=0.0, offset=None, scale=None, rotation=None),
+            None,
+            lo.PresetSticker(kit="std_crown_foil", wear=0.3, offset=(0.2, -0.2), scale=20.0, rotation=-30.0),
+        ),
+    )
+
+
+def test_preset_roundtrip_all_five_slots(tmp_path: Path):
+    store = lo.PresetStore(tmp_path / "presets.json")
+    preset = sample_preset()
+    store.save(preset)
+    loaded = store.get("Bloodsport Crowns")
+    assert loaded == preset
+    assert len(loaded.stickers) == 5
+    assert loaded.stickers[0].offset == (-0.12, -0.33)
+    assert loaded.stickers[0].scale == 12.5
+    assert loaded.stickers[0].rotation == 15.0
+    assert loaded.stickers[2].kit == "kat2014_ibuypower_holo"
+    assert loaded.stickers[1] is None and loaded.stickers[3] is None
+
+
+def test_preset_crud(tmp_path: Path):
+    store = lo.PresetStore(tmp_path / "presets.json")
+    assert store.names() == []
+    assert store.get("missing") is None
+    assert not store.delete("missing")
+
+    store.save(sample_preset("One"))
+    store.save(sample_preset("Two"))
+    assert store.names() == ["One", "Two"]
+    assert store.delete("One")
+    assert store.names() == ["Two"]
+
+    store.save(sample_preset("Two"))
+    assert store.get("Two").wear == 0.15
+
+    data = json.loads((tmp_path / "presets.json").read_text(encoding="utf-8"))
+    assert data["version"] == lo.PRESET_VERSION
+    assert len(data["presets"]["Two"]["stickers"]) == 5
+    assert data["presets"]["Two"]["gloves"] == {"kit": "sporty_purple", "wear": 0.2, "seed": 7}
+
+
+def test_preset_file_is_lf_and_has_no_bom(tmp_path: Path):
+    store = lo.PresetStore(tmp_path / "presets.json")
+    store.save(sample_preset())
+    raw = (tmp_path / "presets.json").read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+    assert b"\r\n" not in raw
+
+
+def test_preset_store_survives_bad_json(tmp_path: Path):
+    path = tmp_path / "presets.json"
+    path.write_text("{not json", encoding="utf-8")
+    store = lo.PresetStore(path)
+    assert store.names() == []
+    store.save(sample_preset())
+    assert store.names() == ["Bloodsport Crowns"]
+
+
+def test_preset_validation(tmp_path: Path):
+    with pytest.raises(lo.LoadoutError, match="needs a name"):
+        lo.LoadoutPreset(name="  ")
+    with pytest.raises(lo.LoadoutError, match="reserved"):
+        lo.LoadoutPreset(name="none")
+    with pytest.raises(lo.LoadoutError, match="line breaks"):
+        lo.LoadoutPreset(name="bad\nname")
+    with pytest.raises(lo.LoadoutError, match="wear must be between"):
+        lo.LoadoutPreset(name="Bad", wear=1.5)
+    with pytest.raises(lo.LoadoutError, match="glove wear must be between"):
+        lo.LoadoutPreset(name="Bad", glove_wear=-0.1)
+
+    preset = lo.LoadoutPreset(name=" Few slots ", stickers=(lo.PresetSticker(kit="std_crown_foil"),))
+    assert preset.name == "Few slots"
+    assert len(preset.stickers) == 5
+
+
+def test_default_presets_path(tmp_path: Path):
+    assert lo.default_presets_path(tmp_path) == tmp_path / "presets.json"
+
+
+def test_default_presets_path_uses_localappdata(monkeypatch, tmp_path: Path):
+    if sys.platform != "win32":
+        pytest.skip("LOCALAPPDATA is Windows-only")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert lo.default_presets_path() == tmp_path / "cs2-rigs" / "presets.json"

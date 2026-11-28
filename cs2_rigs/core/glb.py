@@ -71,10 +71,21 @@ def root_joint_name(data: dict, preferred: str = "") -> str:
 
 
 def node_world_matrix(data: dict, name: str) -> Matrix4:
-    """World rest matrix of the named node, following its parents to the scene root."""
+    """World rest matrix of the named node, following its parents to the scene root.
+
+    The exporter capitalises bone sides (``leg_upper_R``) where the game's own
+    attachment list writes them lower case, so a case-insensitive match is the
+    useful one. An exact match still wins when a model has both spellings.
+    """
     nodes = data.get("nodes", [])
     parent = {child: index for index, node in enumerate(nodes) for child in node.get("children", [])}
     index = next((i for i, node in enumerate(nodes) if node.get("name") == name), None)
+    if index is None:
+        folded = name.casefold()
+        index = next(
+            (i for i, node in enumerate(nodes) if (node.get("name") or "").casefold() == folded),
+            None,
+        )
     if index is None:
         raise KeyError(name)
     matrix = IDENTITY

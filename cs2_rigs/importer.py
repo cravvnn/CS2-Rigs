@@ -12,6 +12,7 @@ import bpy
 from mathutils import Matrix
 
 from . import eyes
+from . import rig
 from .core import catalog as catalog_mod
 from .core import clipdata
 from .core import glb as glb_mod
@@ -119,10 +120,20 @@ def _import_glb(context: bpy.types.Context, path: Path) -> list[bpy.types.Object
 def _assign_action(armature: bpy.types.Object, action: bpy.types.Action) -> None:
     anim = armature.animation_data or armature.animation_data_create()
     anim.action = action
-    # Blender 4.4+ actions are slotted; pick the slot the importer made.
+    # Blender 4.4+ actions are slotted; pick the slot the importer made. Assigning
+    # another action can leave the previous action's slot handle in place, so the
+    # slot is checked against this action rather than only when it is empty.
     slots = getattr(action, "slots", None)
-    if slots and getattr(anim, "action_slot", None) is None:
-        anim.action_slot = slots[0]
+    if slots:
+        current = getattr(anim, "action_slot", None)
+        if getattr(current, "handle", None) not in {slot.handle for slot in slots}:
+            anim.action_slot = slots[0]
+
+
+def _enter_clip_mode(armature: bpy.types.Object) -> None:
+    """Let a game clip play on the raw skeleton instead of fighting the control rig."""
+    if rig.has_rig(armature):
+        rig.set_clip_mode(armature, True)
 
 
 def _fit_frame_range(context: bpy.types.Context, action: bpy.types.Action) -> None:
@@ -216,6 +227,12 @@ def find_instance(instance: str) -> bpy.types.Object | None:
 
 def remove_weapon(target: bpy.types.Object) -> None:
     """Remove an agent's held weapon, or delete a standalone weapon and its empty collection."""
+    from . import attachments as attachments_mod
+
+    attachments_mod.remove_dual_wield(targets.agent_above(target))
+    attachments_mod.remove_charm(target)
+    attachments_mod.remove_stat_trak(target)
+    attachments_mod.remove_name_tag(target)
     root = weapon_root(target)
     if root is None:
         return
@@ -266,8 +283,9 @@ def _setup_weapon_objects(
             obj.name = f"{weapon.key}.{part}"
             obj[ROLE_PROP] = WEAPON_BODY_ROLE
             obj[BODY_KIND_PROP] = targets.weapon_body_kind(part)
-            # Weapons ship an older low-detail body next to the current one.
-            if has_hd and "legacy" in part:
+            # Weapons ship an older low-detail body next to the current one,
+            # and Dual Berettas ship an auxiliary eholster block that stays hidden in-game.
+            if (has_hd and "legacy" in part) or "eholster" in part:
                 obj.hide_set(True)
                 obj.hide_render = True
     root.name = f"{weapon.key}.weapon"
@@ -346,6 +364,10 @@ def attach_weapon(context: bpy.types.Context, session: Session, armature: bpy.ty
 
     _make_active(context, armature)
 
+    from . import attachments as attachments_mod
+
+    attachments_mod.fix_dual_wield(session, context, armature, root)
+
     return root
 
 
@@ -419,8 +441,19 @@ def _import_grafted(context, rig_glb: Path, clip_glb: Path, clip: str, work_dir:
     return action
 
 
-def load_clip(context: bpy.types.Context, session: Session, armature: bpy.types.Object, clip: str) -> bpy.types.Action:
-    """Convert one game clip for this third-person agent or first-person arms rig and make it its action."""
+def load_clip(
+    context: bpy.types.Context,
+    session: Session,
+    armature: bpy.types.Object,
+    clip: str,
+    *,
+    fit_range: bool = True,
+) -> bpy.types.Action:
+    """Convert one game clip for this third-person agent or first-person arms rig and make it its action.
+
+    `fit_range=False` leaves the scene's frame range alone, for callers that are
+    building a longer NLA chain and will set the range to the whole chain.
+    """
     label = catalog_mod.clip_label(clip)
     fp = is_viewmodel_arms(armature)
     # Reuse a clip already loaded for this rig type / agent. Names are not reliable for this:
@@ -430,12 +463,16 @@ def load_clip(context: bpy.types.Context, session: Session, armature: bpy.types.
             continue
         if fp and existing.get(ROLE_PROP) == VIEWMODEL_ARMS_ROLE:
             _assign_action(armature, existing)
-            _fit_frame_range(context, existing)
+            if fit_range:
+                _fit_frame_range(context, existing)
+            _enter_clip_mode(armature)
             load_weapon_clip(context, session, armature)
             return existing
         if not fp and existing.get(ROLE_PROP) != VIEWMODEL_ARMS_ROLE and existing.get(AGENT_KEY_PROP) == armature[AGENT_KEY_PROP]:
             _assign_action(armature, existing)
-            _fit_frame_range(context, existing)
+            if fit_range:
+                _fit_frame_range(context, existing)
+            _enter_clip_mode(armature)
             load_weapon_clip(context, session, armature)
             return existing
 
@@ -463,8 +500,10 @@ def load_clip(context: bpy.types.Context, session: Session, armature: bpy.types.
     action.use_fake_user = True
     _assign_action(armature, action)
 
-    _fit_frame_range(context, action)
+    if fit_range:
+        _fit_frame_range(context, action)
 
+    _enter_clip_mode(armature)
     load_weapon_clip(context, session, armature)
 
     _make_active(context, armature)
