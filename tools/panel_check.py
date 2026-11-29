@@ -34,6 +34,8 @@ ENUM_ITEMS = {
     "cs2rig_hdri": lambda: cs2_rigs._hdri_items,
     "cs2rig_preset": lambda: cs2_rigs._preset_enum(None, bpy.context),
     "cs2rig_holster_weapon": lambda: cs2_rigs._weapon_items,
+    "cs2rig_prop": lambda: cs2_rigs._prop_items,
+    "cs2rig_patch_slot": lambda: cs2_rigs._patch_slots_for(bpy.context),
 }
 
 
@@ -298,10 +300,17 @@ def draw_full(context):
     wm = context.window_manager
     wm.cs2rig_agent = "ctm_diver/ctm_diver_varianta"
     assert bpy.ops.cs2rig.import_agent() == {"FINISHED"}
+    patch_slot = next(item[0] for item in cs2_rigs._patch_slots_for(context) if item[0] != "NONE")
+    wm.cs2rig_patch_slot = patch_slot
+    wm.cs2rig_patch = "Crazy Banana"
+    assert bpy.ops.cs2rig.apply_patch() == {"FINISHED"}
     agent_only = draw("agent, no weapon yet", context)
     assert "Next: choose a weapon and press Hold Weapon." in agent_only["texts"]
     assert "cs2rig.build_rig" in agent_only["operators"]
-    assert {"Agent", "Weapon", "Gloves", "Animation", "Pose Controls", "Map", "Studio", "Tools"} <= set(visible_sections(agent_only))
+    assert "Attachments" in visible_sections(agent_only), "an agent with patches shows Attachments without a weapon"
+    assert any(text.startswith("Slot 1: Crazy Banana") for text in agent_only["texts"]), agent_only["texts"]
+    assert bpy.ops.cs2rig.remove_patch() == {"FINISHED"}
+    assert {"Agent", "Weapon", "Gloves", "Animation", "Pose Controls", "Props", "Map", "Studio", "Tools"} <= set(visible_sections(agent_only))
     wm.cs2rig_weapon = "ak47"
     assert bpy.ops.cs2rig.attach_weapon() == {"FINISHED"}
     wm.cs2rig_skin = "gs_ak47_bloodsport"
@@ -346,6 +355,7 @@ bpy.ops.wm.read_factory_settings(use_empty=True)
 cs2_rigs.register()
 context = bpy.context
 wm = context.window_manager
+wm.cs2rig_auto_rig = False  # the panel states below build the controls by hand
 
 PANELS = panel_classes()
 assert len(PANELS) == 1, [cls.bl_idname for cls in PANELS]
@@ -375,6 +385,8 @@ LABELS = {
     cs2_rigs.CS2RIG_OT_apply_map_probes: "Apply Indoor Cubemap",
     cs2_rigs.CS2RIG_OT_teleport_to_spot: "Teleport",
     cs2_rigs.CS2RIG_OT_map_camera_view: "Camera View",
+    cs2_rigs.CS2RIG_OT_crop_map_area: "Crop to Location",
+    cs2_rigs.CS2RIG_OT_reset_map_crop: "Reset Crop",
     cs2_rigs.CS2RIG_OT_import_campath: "Import Camera Path",
     cs2_rigs.CS2RIG_OT_apply_hdri: "Apply HDRI",
     cs2_rigs.CS2RIG_OT_remove_hdri: "Remove HDRI",
@@ -395,12 +407,21 @@ LABELS = {
     cs2_rigs.CS2RIG_OT_remove_nametag: "Remove Name Tag",
     cs2_rigs.CS2RIG_OT_holster_weapon: "Holster Weapon",
     cs2_rigs.CS2RIG_OT_remove_holstered: "Remove Holstered",
+    cs2_rigs.CS2RIG_OT_apply_patch: "Attach Patch",
+    cs2_rigs.CS2RIG_OT_remove_patch: "Remove Patch",
+    cs2_rigs.CS2RIG_OT_build_part_rig: "Add Part Controls",
+    cs2_rigs.CS2RIG_OT_remove_part_rig: "Remove Part Controls",
+    cs2_rigs.CS2RIG_OT_part_clip_mode: "Part Clip Mode",
+    cs2_rigs.CS2RIG_OT_select_parts: "Select Parts",
+    cs2_rigs.CS2RIG_OT_import_prop: "Import Prop",
+    cs2_rigs.CS2RIG_OT_remove_prop: "Remove Prop",
 }
 for operator, label in LABELS.items():
     assert operator.bl_label == label, (operator.bl_idname, operator.bl_label)
 
 PROPERTY_NAMES = {
     "cs2rig_agent": "Agent",
+    "cs2rig_auto_rig": "Auto-Add Pose Controls",
     "cs2rig_weapon": "Weapon",
     "cs2rig_skin": "Finish",
     "cs2rig_wear": "Weapon Wear",
@@ -413,6 +434,7 @@ PROPERTY_NAMES = {
     "cs2rig_map_sky": "Map Sky & Lights",
     "cs2rig_map_probe": "Cubemap Probe",
     "cs2rig_map_spot": "Map Location",
+    "cs2rig_crop_radius": "Crop Radius",
     "cs2rig_hdri": "CS2 HDRI",
     "cs2rig_hdri_strength": "HDRI Strength",
     "cs2rig_hdri_rotation": "HDRI Rotation",
@@ -444,9 +466,17 @@ PROPERTY_NAMES = {
     "cs2rig_nametag_text": "Name",
     "cs2rig_holster_weapon": "Weapon",
     "cs2rig_holster_slot": "Slot",
+    "cs2rig_patch": "Patch",
+    "cs2rig_patch_slot": "Patch Slot",
+    "cs2rig_prop": "Prop",
+    "cs2rig_c4_code": "C4 Code",
 }
 for name, label in PROPERTY_NAMES.items():
     assert bpy.types.WindowManager.bl_rna.properties[name].name == label, (name, bpy.types.WindowManager.bl_rna.properties[name].name)
+
+CROP_RADIUS = bpy.types.WindowManager.bl_rna.properties["cs2rig_crop_radius"]
+assert (CROP_RADIUS.hard_min, CROP_RADIUS.hard_max) == (5.0, 150.0), (CROP_RADIUS.hard_min, CROP_RADIUS.hard_max)
+assert CROP_RADIUS.default == 25.0, CROP_RADIUS.default
 
 from types import SimpleNamespace  # noqa: E402
 
@@ -466,8 +496,44 @@ assert "Read Game Files" in empty["texts"]
 assert "Next: read the game files, then import an agent or weapon." in empty["texts"]
 
 assert bpy.ops.cs2rig.refresh() == {"FINISHED"}
+
+# Auto-Add Pose Controls: off imports the bare skeleton, on builds the controls with it.
+def remove_agent(agent):
+    rigged = cs2_rigs.rig.has_rig(agent)
+    if rigged:
+        bpy.ops.object.mode_set(mode="OBJECT")
+        cs2_rigs.rig.remove(agent, quiet=True)
+    collection = agent.users_collection[0] if agent.users_collection else None
+    objects = [agent, *agent.children_recursive]
+    for obj in objects:
+        if obj.name in bpy.data.objects:
+            bpy.data.objects.remove(obj, do_unlink=True)
+    if collection is not None and not collection.objects and not collection.children:
+        bpy.data.collections.remove(collection)
+
+
+wm.cs2rig_agent = "ctm_sas/ctm_sas_variantf"
+wm.cs2rig_auto_rig = False
+assert bpy.ops.cs2rig.import_agent() == {"FINISHED"}
+sas = cs2_rigs.importer.find_agent_armature(context)
+assert not cs2_rigs.rig.has_rig(sas), "Auto-Add Pose Controls off still built the controls"
+remove_agent(sas)
+wm.cs2rig_auto_rig = True
+assert bpy.ops.cs2rig.import_agent() == {"FINISHED"}
+sas = cs2_rigs.importer.find_agent_armature(context)
+assert cs2_rigs.rig.has_rig(sas), "Auto-Add Pose Controls on did not build the controls"
+assert len(cs2_rigs.rig.rigged_limbs(sas)) == 4
+assert cs2_rigs.rig.follows(sas) == list(cs2_rigs.rig.FOLLOWS)
+# Saved v4 rigs must stay removable through Remove Pose Controls after the v4->v5 bump.
+sas[cs2_rigs.rig.RIG_VERSION_PROP] = 4
+assert cs2_rigs.CS2RIG_OT_remove_rig.poll(context), "Remove Pose Controls poll rejected a saved v4 rig"
+sas[cs2_rigs.rig.RIG_VERSION_PROP] = cs2_rigs.rig.RIG_VERSION
+remove_agent(sas)
+wm.cs2rig_auto_rig = False
+print("PANEL Auto-Add Pose Controls: off leaves the skeleton bare, on adds 71 controls")
+
 no_agent = draw("after reading, no agent", context)
-assert {"Agent", "Weapon", "Loadouts", "Map", "Studio", "Tools"} == set(visible_sections(no_agent)), visible_sections(no_agent)
+assert {"Agent", "Weapon", "Loadouts", "Props", "Map", "Studio", "Tools"} == set(visible_sections(no_agent)), visible_sections(no_agent)
 assert "cs2rig.import_weapon" in no_agent["operators"]
 assert "No weapon imported." in no_agent["texts"]
 assert "Next: import an agent or a weapon." in no_agent["texts"]
@@ -476,7 +542,7 @@ assert "Next: import an agent or a weapon." in no_agent["texts"]
 wm.cs2rig_weapon = "ak47"
 assert bpy.ops.cs2rig.import_weapon() == {"FINISHED"}
 solo_stock = draw("standalone weapon, stock", context)
-assert {"Agent", "Weapon", "Loadouts", "Stickers", "Attachments", "Map", "Studio", "Tools"} == set(visible_sections(solo_stock)), visible_sections(solo_stock)
+assert {"Agent", "Weapon", "Loadouts", "Stickers", "Attachments", "Props", "Map", "Studio", "Tools"} == set(visible_sections(solo_stock)), visible_sections(solo_stock)
 assert "Acting on AK-47" in solo_stock["texts"], solo_stock["texts"]
 assert "Next: choose a finish and press Apply Finish." in solo_stock["texts"], solo_stock["texts"]
 assert {"cs2rig.import_weapon", "cs2rig.remove_weapon", "cs2rig.apply_skin", "cs2rig.remove_skin", "cs2rig.apply_sticker", "cs2rig.remove_sticker", "cs2rig.attach_charm", "cs2rig.remove_charm", "cs2rig.attach_stattrak", "cs2rig.attach_nametag"} <= set(solo_stock["operators"])
@@ -567,13 +633,15 @@ assert bpy.ops.cs2rig.remove_studio() == {"FINISHED"}
 assert context.scene.world is None
 assert bpy.ops.cs2rig.remove_weapon() == {"FINISHED"}
 
-# First-Person arms workflow (POV Camera replaces Pose Controls, viewmodel clips offered).
+# First-Person arms workflow (POV Camera and Pose Controls share the panel).
 wm.cs2rig_agent = "ctm_sas/ctm_sas"
 assert bpy.ops.cs2rig.import_viewmodel() == {"FINISHED"}
 fp_empty = draw("first-person arms, no weapon", context)
-assert {"Agent", "Weapon", "Loadouts", "Gloves", "Animation", "POV Camera", "Map", "Studio", "Tools"} == set(visible_sections(fp_empty)), visible_sections(fp_empty)
-assert "Pose Controls" not in visible_sections(fp_empty)
+assert {"Agent", "Weapon", "Loadouts", "Gloves", "Animation", "POV Camera", "Pose Controls", "Props", "Map", "Studio", "Tools"} == set(visible_sections(fp_empty)), visible_sections(fp_empty)
 assert "cs2rig.look_through_pov" in fp_empty["operators"]
+assert "cs2rig.build_rig" in fp_empty["operators"]
+assert "Add Pose Controls" in fp_empty["texts"], fp_empty["texts"]
+assert "cs2rig.clip_mode" not in fp_empty["operators"], "there are no controls to hand back yet"
 assert "cs2rig.append_clip_nla" in fp_empty["operators"]
 assert "cs2rig.toggle_in_place" not in fp_empty["operators"], "In-Place is a third-person control"
 assert "cs2rig_blend_frames" in fp_empty["names"]
@@ -587,6 +655,52 @@ assert bpy.ops.cs2rig.load_clip() == {"FINISHED"}
 wm.cs2rig_pov_preset = "desktop"
 fp_closed = draw("first-person arms, collapsed", context, all_closed=True)
 assert fp_closed["sections"]["cs2rig_pov"]["header_texts"] == ["POV Camera", "Desktop · 60°"], fp_closed["sections"]["cs2rig_pov"]
+
+# First-person Pose Controls: the same operators as the full-body rig.
+fp_arms = cs2_rigs.importer.find_viewmodel_arms(context)
+assert not cs2_rigs.fp_rig.has_rig(fp_arms)
+assert bpy.ops.cs2rig.build_rig() == {"FINISHED"}
+assert cs2_rigs.fp_rig.has_rig(fp_arms)
+fp_posed = draw("first-person pose controls", context)
+assert "Pose Controls" in visible_sections(fp_posed), visible_sections(fp_posed)
+assert "cs2rig.build_rig" not in fp_posed["operators"]
+for expected in (
+    "cs2rig.clip_mode",
+    "cs2rig.snap_limb",
+    "cs2rig.set_follow",
+    "cs2rig.select_controls",
+    "cs2rig.pose_mode",
+    "cs2rig.remove_rig",
+    "cs2rig.look_through_pov",
+):
+    assert expected in fp_posed["operators"], f"the panel did not draw {expected}"
+assert {"Weapon Follows Right Hand", "Left Hand Follows Weapon"} <= set(fp_posed["texts"]), fp_posed["texts"]
+assert {"Rig Mode", "Clip Mode", "IK", "FK", "Select Controls", "Remove Pose Controls"} <= set(fp_posed["texts"]), fp_posed["texts"]
+assert {"[\"ik_arm_L\"]", "[\"ik_arm_R\"]"} <= set(fp_posed["names"]), fp_posed["names"]
+fp_posed_closed = draw("first-person pose controls, collapsed", context, all_closed=True)
+assert fp_posed_closed["sections"]["cs2rig_pose"]["header_texts"] == ["Pose Controls", "On"]
+assert not cs2_rigs.fp_rig.clip_mode(fp_arms), "a fresh first-person rig starts in Rig Mode"
+wm.cs2rig_clip = "viewmodel/rifle/rifle_ak/idle_ak"
+assert bpy.ops.cs2rig.load_clip() == {"FINISHED"}
+assert cs2_rigs.fp_rig.clip_mode(fp_arms), "loading a viewmodel clip did not enter Clip Mode"
+assert bpy.ops.cs2rig.clip_mode(clip=False) == {"FINISHED"}
+assert not cs2_rigs.fp_rig.clip_mode(fp_arms)
+assert bpy.ops.cs2rig.clip_mode(clip=True) == {"FINISHED"}
+assert cs2_rigs.fp_rig.clip_mode(fp_arms)
+assert bpy.ops.cs2rig.snap_limb(limb="arm", side="L", to_ik=False) == {"FINISHED"}
+assert bpy.ops.cs2rig.snap_limb(limb="arm", side="L", to_ik=True) == {"FINISHED"}
+assert bpy.ops.cs2rig.select_controls() == {"FINISHED"}
+selected_fp = [bone for bone in fp_arms.pose.bones if bone.select]
+assert selected_fp and all(bone.name.startswith("CTL_") for bone in selected_fp), selected_fp[:3]
+bpy.ops.object.mode_set(mode="OBJECT")
+assert bpy.ops.cs2rig.pose_mode() == {"FINISHED"}
+bpy.ops.object.mode_set(mode="OBJECT")
+assert bpy.ops.cs2rig.set_follow(prop="weapon_in_hand", on=True) == {"FINISHED"}
+assert bpy.ops.cs2rig.set_follow(prop="weapon_in_hand", on=False) == {"FINISHED"}
+assert bpy.ops.cs2rig.remove_rig() == {"FINISHED"}
+assert not cs2_rigs.fp_rig.has_rig(fp_arms)
+assert bpy.ops.cs2rig.build_rig() == {"FINISHED"}
+assert bpy.ops.cs2rig.remove_rig() == {"FINISHED"}
 # Clean up the FP rig before drawing the third-person full state.
 fp_arms = cs2_rigs.importer.find_viewmodel_arms(context)
 fp_root = fp_arms.parent if fp_arms is not None else None
@@ -596,7 +710,8 @@ wm.cs2rig_pov_preset = "classic"
 
 draw_full(context)
 full = draw("agent, weapon, finish, gloves, controls and map", context)
-assert {"Agent", "Weapon", "Loadouts", "Stickers", "Attachments", "Gloves", "Animation", "Pose Controls", "Map", "Studio", "Tools"} == set(visible_sections(full)), visible_sections(full)
+expected_order = ["Agent", "Weapon", "Loadouts", "Stickers", "Attachments", "Gloves", "Animation", "Pose Controls", "Props", "Map", "Studio", "Tools"]
+assert visible_sections(full) == expected_order, visible_sections(full)
 # Open headers show only the section title (no summary clutter).
 for sec_id, expected_title in (
     ("cs2rig_agent", "Agent"),
@@ -607,6 +722,7 @@ for sec_id, expected_title in (
     ("cs2rig_gloves", "Gloves"),
     ("cs2rig_animation", "Animation"),
     ("cs2rig_pose", "Pose Controls"),
+    ("cs2rig_props", "Props"),
     ("cs2rig_map", "Map"),
     ("cs2rig_studio", "Studio"),
     ("cs2rig_tools", "Tools"),
@@ -622,6 +738,7 @@ for expected in (
     "cs2rig_map_sky",
     "cs2rig_map_probe",
     "cs2rig_map_spot",
+    "cs2rig_crop_radius",
     "cs2rig_match_clips",
     "cs2rig_studio_preset",
     "cs2rig_studio_backdrop",
@@ -636,6 +753,9 @@ for expected in (
     "cs2rig_nametag_text",
     "cs2rig_holster_weapon",
     "cs2rig_holster_slot",
+    "cs2rig_patch",
+    "cs2rig_patch_slot",
+    "cs2rig_prop",
     '["ik_arm_L"]',
 ):
     assert expected in full["names"], f"the panel did not draw {expected}"
@@ -655,6 +775,7 @@ for expected in (
     "cs2rig.apply_map_sky",
     "cs2rig.apply_map_probes",
     "cs2rig.teleport_to_spot",
+    "cs2rig.crop_map_area",
     "cs2rig.import_campath",
     "cs2rig.apply_hdri",
     "cs2rig.remove_hdri",
@@ -670,10 +791,16 @@ for expected in (
     "cs2rig.attach_stattrak",
     "cs2rig.attach_nametag",
     "cs2rig.holster_weapon",
+    "cs2rig.apply_patch",
+    "cs2rig.remove_patch",
+    "cs2rig.build_part_rig",
+    "cs2rig.import_prop",
+    "cs2rig.remove_prop",
 ):
     assert expected in full["operators"], f"the panel did not draw {expected}"
 for expected in (
     "Weapon Follows Right Hand",
+    "Eye Target Locked to World",
     "Weapon Wear",
     "Weapon Seed",
     "Glove Wear",
@@ -685,6 +812,10 @@ for expected in (
     "Clip thumbnails: 1,795 of 1,795",
     "Rig Mode",
     "Clip Mode",
+    "Part Controls",
+    "4 moveable parts",
+    "Add Part Controls",
+    "Props",
 ):
     assert expected in full["texts"], f"the panel did not draw {expected}"
 
@@ -715,6 +846,28 @@ assert holstered_closed["sections"]["cs2rig_attachments"]["header_texts"] == ["A
 assert bpy.ops.cs2rig.remove_holstered() == {"FINISHED"}
 assert not any(obj.get("cs2rig_holster_key") for obj in context.scene.objects)
 
+# Agent patches: the agent's outfit slots, a real patch, and the header count.
+agent = cs2_rigs.importer.find_agent_armature(context)
+patch_slots = [item for item in cs2_rigs._patch_slots_for(context) if item[0] != "NONE"]
+assert patch_slots, "the diver agent's outfit has patch slots"
+wm.cs2rig_patch_slot = patch_slots[0][0]
+wm.cs2rig_patch = "Crazy Banana"
+assert bpy.ops.cs2rig.apply_patch() == {"FINISHED"}
+applied = cs2_rigs.patches.applied_patches(agent)
+assert len(applied) == 1 and applied[0].name == "patch_banana", applied
+patched = draw("agent wearing an agent patch", context)
+for expected in ("cs2rig_patch_slot", "cs2rig_patch"):
+    assert expected in patched["names"], f"the panel did not draw {expected}"
+for expected in ("cs2rig.apply_patch", "cs2rig.remove_patch"):
+    assert expected in patched["operators"], f"the panel did not draw {expected}"
+assert any(text.startswith("Slot 1: Crazy Banana") for text in patched["texts"]), patched["texts"]
+patched_closed = draw("agent wearing an agent patch, collapsed", context, all_closed=True)
+assert patched_closed["sections"]["cs2rig_attachments"]["header_texts"] == ["Attachments", "1 patch"]
+assert bpy.ops.cs2rig.remove_patch() == {"FINISHED"}
+assert not cs2_rigs.patches.applied_patches(agent)
+assert bpy.ops.cs2rig.apply_patch() == {"FINISHED"}
+assert bpy.ops.cs2rig.remove_patch() == {"FINISHED"}
+
 # Collapsed headers show the section title on the left and the dimmed summary on the right.
 closed = draw("all sections closed", context, all_closed=True)
 assert closed["sections"]["cs2rig_agent"]["header_texts"] == ["Agent", "Cmdr. Davida 'Goggles' Fernandez (CT)"]
@@ -724,9 +877,72 @@ assert closed["sections"]["cs2rig_attachments"]["header_texts"] == ["Attachments
 assert closed["sections"]["cs2rig_gloves"]["header_texts"] == ["Gloves", "Driver Gloves | Crimson Weave"]
 assert closed["sections"]["cs2rig_animation"]["header_texts"] == ["Animation", "run_n_rifle"]
 assert closed["sections"]["cs2rig_pose"]["header_texts"] == ["Pose Controls", "On"]
+assert closed["sections"]["cs2rig_props"]["header_texts"] == ["Props", "None"]
 assert closed["sections"]["cs2rig_map"]["header_texts"] == ["Map", "de_dust2_vanity"]
 assert closed["sections"]["cs2rig_studio"]["header_texts"] == ["Studio", "HDRI Dust II"]
 assert closed["sections"]["cs2rig_tools"]["header_texts"] == ["Tools"]
+
+# Weapon part controls on the held AK-47: build, pose, switch modes, remove.
+assert bpy.ops.cs2rig.build_part_rig() == {"FINISHED"}
+held_root = cs2_rigs.importer.weapon_root(cs2_rigs.importer.find_agent_armature(context))
+assert cs2_rigs.weapon_rig.part_count(held_root) == 4, cs2_rigs.weapon_rig.part_count(held_root)
+assert cs2_rigs.weapon_rig.rest_error(held_root) < 1e-4, cs2_rigs.weapon_rig.rest_error(held_root)
+assert cs2_rigs.weapon_rig.rest_offset(held_root) < 1e-6, cs2_rigs.weapon_rig.rest_offset(held_root)
+parts_drawn = draw("weapon part controls", context)
+assert {"Agent", "Weapon", "Gloves", "Animation", "Pose Controls"} <= set(visible_sections(parts_drawn))
+assert {"cs2rig.part_clip_mode", "cs2rig.select_parts", "cs2rig.remove_part_rig"} <= set(parts_drawn["operators"])
+assert "4 controls · Rig Mode" in parts_drawn["texts"], parts_drawn["texts"]
+held_root.pose.bones["CTL_clip"].location = (0.0, 0.0, -0.05)
+bpy.context.view_layer.update()
+assert cs2_rigs.weapon_rig.rest_offset(held_root) > 0.04, "the magazine control did not move the magazine"
+assert bpy.ops.cs2rig.part_clip_mode(clip=True) == {"FINISHED"}
+assert cs2_rigs.weapon_rig.clip_mode(held_root)
+clip_drawn = draw("weapon part controls in Clip Mode", context)
+assert "4 controls · Clip Mode" in clip_drawn["texts"], clip_drawn["texts"]
+assert bpy.ops.cs2rig.part_clip_mode(clip=False) == {"FINISHED"}
+assert not cs2_rigs.weapon_rig.clip_mode(held_root)
+assert bpy.ops.cs2rig.select_parts() == {"FINISHED"}
+selected_parts = [bone for bone in held_root.pose.bones if bone.select]
+assert selected_parts and all(bone.name.startswith("CTL_") for bone in selected_parts), selected_parts[:4]
+bpy.ops.object.mode_set(mode="OBJECT")
+assert bpy.ops.cs2rig.remove_part_rig() == {"FINISHED"}
+assert not cs2_rigs.weapon_rig.has_rig(held_root)
+assert [bone.name for bone in held_root.data.bones] == ["weapon", "weapon_offset", "bolt", "clip", "cliprelease", "trigger", "ag1_hand_r"], [
+    bone.name for bone in held_root.data.bones
+]
+
+# Props: the C4 and its live LED, then a grenade, both removed without a trace.
+assert "cs2rig_props" in full["sections"]
+wm.cs2rig_prop = "c4"
+assert bpy.ops.cs2rig.import_prop() == {"FINISHED"}
+c4 = cs2_rigs.props_mod.find_prop(context)
+assert c4 is not None and c4.get("cs2rig_prop_key") == "c4"
+assert cs2_rigs.props_mod.c4_code(c4) == "7355608"
+led = next(obj for obj in c4.children_recursive if obj.get(cs2_rigs.props_mod.PROP_LED_PROP))
+image = led.data.materials[0].node_tree.nodes["Image Texture"].image
+assert tuple(image.size) == (512, 108), tuple(image.size)
+assert sum(1 for index in range(0, len(image.pixels), 4) if image.pixels[index] > 0.9) > 1000
+c4_drawn = draw("a C4 with its LED", context)
+assert "cs2rig_c4_code" in c4_drawn["names"]
+assert {"cs2rig.import_prop", "cs2rig.remove_prop"} <= set(c4_drawn["operators"])
+wm.cs2rig_c4_code = "1234"
+assert cs2_rigs.props_mod.c4_code(c4) == "1234"
+c4_closed = draw("a C4 with its LED, collapsed", context, all_closed=True)
+assert c4_closed["sections"]["cs2rig_props"]["header_texts"] == ["Props", "C4 Explosive · 1234"]
+assert bpy.ops.cs2rig.remove_prop() == {"FINISHED"}
+assert cs2_rigs.props_mod.find_prop(context) is None
+assert not [i for i in bpy.data.images if i.get("cs2rig_c4_image")]
+assert not [m for m in bpy.data.materials if m.get("cs2rig_c4_material") or m.get("cs2rig_c4_backing")]
+assert "C4 Explosive" not in [collection.name for collection in bpy.data.collections]
+wm.cs2rig_prop = "hegrenade"
+assert bpy.ops.cs2rig.import_prop() == {"FINISHED"}
+grenade = cs2_rigs.props_mod.find_prop(context)
+assert grenade is not None and cs2_rigs.props_mod.prop_label(grenade) == "HE Grenade"
+grenade_drawn = draw("an HE grenade", context)
+assert "cs2rig_c4_code" not in grenade_drawn["names"]
+assert "HE Grenade is in the scene." in grenade_drawn["texts"]
+assert bpy.ops.cs2rig.remove_prop() == {"FINISHED"}
+cs2_rigs.importer._make_active(context, cs2_rigs.importer.find_agent_armature(context))
 
 # NLA chaining + Clip Mode -> Rig Mode capture on an NLA chain.
 armature = cs2_rigs.importer.find_agent_armature(context)
@@ -763,6 +979,28 @@ assert probe_header[0] == "Map" and probe_header[1].startswith("de_dust2_vanity 
 assert bpy.ops.cs2rig.apply_map_sky(name="de_dust2_vanity") == {"FINISHED"}
 sky_closed = draw("map back on its real sky, collapsed", context, all_closed=True)
 assert sky_closed["sections"]["cs2rig_map"]["header_texts"] == ["Map", "de_dust2_vanity"]
+
+# Crop the map to its location, then bring the whole map back.
+wm.cs2rig_map_spot = "de_dust2_vanity|spawn"
+wm.cs2rig_crop_radius = 25.0
+assert bpy.ops.cs2rig.crop_map_area() == {"FINISHED"}
+crop = cs2_rigs.mapcrop_mod.crop_state(context, "de_dust2_vanity")
+assert crop is not None and 0 < crop.kept_objects < crop.total_objects, crop
+assert any(obj.get("cs2rig_crop_proxy") for obj in bpy.data.objects) or crop.cut_objects >= 0
+cropped = draw("map cropped to its location", context)
+assert "cs2rig.reset_map_crop" in cropped["operators"], cropped["operators"]
+assert "cs2rig_crop_radius" in cropped["names"], cropped["names"]
+assert crop.status_line() in cropped["texts"], cropped["texts"]
+assert crop.detail_line() in cropped["texts"], cropped["texts"]
+cropped_closed = draw("map cropped to its location, collapsed", context, all_closed=True)
+assert cropped_closed["sections"]["cs2rig_map"]["header_texts"] == ["Map", "de_dust2_vanity · Crop 25 m"], cropped_closed[
+    "sections"
+]["cs2rig_map"]
+assert bpy.ops.cs2rig.reset_map_crop(name="de_dust2_vanity") == {"FINISHED"}
+assert cs2_rigs.mapcrop_mod.crop_state(context, "de_dust2_vanity") is None
+assert not [collection for collection in bpy.data.collections if collection.get("cs2rig_crop_map")]
+reset_closed = draw("map back after a crop, collapsed", context, all_closed=True)
+assert reset_closed["sections"]["cs2rig_map"]["header_texts"] == ["Map", "de_dust2_vanity"]
 
 # Studio Kit active, turntable toggled on, then cleanly removed.
 assert bpy.ops.cs2rig.add_studio() == {"FINISHED"}

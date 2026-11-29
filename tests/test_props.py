@@ -1,0 +1,258 @@
+"""Unit tests for cs2_rigs.core.props (Blender-free)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from core import props as pr
+from core.converter import PackageEntry
+
+# The real model paths in CS2 1.41.9.6, with the near-misses the listing also holds.
+REAL_MODELS = [
+    "weapons/models/c4/weapon_c4.vmdl_c",
+    "weapons/models/c4/defuse_multimeter.vmdl_c",
+    "weapons/models/grenade/decoy/weapon_decoy.vmdl_c",
+    "weapons/models/grenade/flashbang/weapon_flashbang.vmdl_c",
+    "weapons/models/grenade/hegrenade/weapon_hegrenade.vmdl_c",
+    "weapons/models/grenade/incendiary/weapon_incendiarygrenade.vmdl_c",
+    "weapons/models/grenade/molotov/weapon_molotov.vmdl_c",
+    "weapons/models/grenade/molotov/weapon_molotov_broken_glass.vmdl_c",
+    "weapons/models/grenade/smokegrenade/weapon_smokegrenade.vmdl_c",
+    "weapons/models/defuser/defuser.vmdl_c",
+    "weapons/models/taser/weapon_pist_taser.vmdl_c",
+    "weapons/models/taser/weapon_pist_taser_mag.vmdl_c",
+    "models/chicken/chicken.vmdl_c",
+    "models/chicken/chicken_polish.vmdl_c",
+    "models/chicken/egg_pristine.vmdl_c",
+    "models/props/cs_italy/dead_chicken.vmdl_c",
+    "weapons/models/c4/materials/weapon_c4.vmat_c",
+    "weapons/models/c4/materials/c4_digits_psd_f79d8a5b.vtex_c",
+]
+BELLS = [
+    "weapons/models/ak47/weapon_rif_ak47.vmdl_c",
+    "weapons/models/shared/stattrak/stattrak_module.vmdl_c",
+]
+
+
+def entries(paths=None):
+    return [PackageEntry(path=path, size=1024) for path in (paths or REAL_MODELS + BELLS)]
+
+
+def models(**paths):
+    return {prop.key: prop.model for prop in pr.resolve_props(entries())}
+
+
+def test_every_utility_the_panel_offers_is_specified():
+    assert pr.PROP_KEYS == (
+        "c4",
+        "hegrenade",
+        "flashbang",
+        "smokegrenade",
+        "molotov",
+        "incendiarygrenade",
+        "decoy",
+        "defuser",
+        "taser",
+        "chicken",
+    )
+
+
+def test_the_real_package_paths_are_found():
+    assert models() == {
+        "c4": "weapons/models/c4/weapon_c4.vmdl_c",
+        "hegrenade": "weapons/models/grenade/hegrenade/weapon_hegrenade.vmdl_c",
+        "flashbang": "weapons/models/grenade/flashbang/weapon_flashbang.vmdl_c",
+        "smokegrenade": "weapons/models/grenade/smokegrenade/weapon_smokegrenade.vmdl_c",
+        "molotov": "weapons/models/grenade/molotov/weapon_molotov.vmdl_c",
+        "incendiarygrenade": "weapons/models/grenade/incendiary/weapon_incendiarygrenade.vmdl_c",
+        "decoy": "weapons/models/grenade/decoy/weapon_decoy.vmdl_c",
+        "defuser": "weapons/models/defuser/defuser.vmdl_c",
+        "taser": "weapons/models/taser/weapon_pist_taser.vmdl_c",
+        "chicken": "models/chicken/chicken.vmdl_c",
+    }
+
+
+def test_a_model_that_moved_folder_is_still_found():
+    shifted = [path.replace("weapons/models/c4/", "weapons/models/explosives/c4_v2/") for path in REAL_MODELS]
+    found = {prop.key: prop.model for prop in pr.resolve_props(entries(shifted))}
+    assert found["c4"] == "weapons/models/explosives/c4_v2/weapon_c4.vmdl_c"
+    assert found["defuser"] == "weapons/models/defuser/defuser.vmdl_c"
+
+
+def test_a_prop_the_game_lacks_is_left_out():
+    listing = [path for path in REAL_MODELS if "weapon_decoy" not in path]
+    found = {prop.key for prop in pr.resolve_props(entries(listing))}
+    assert "decoy" not in found
+    assert "hegrenade" in found
+
+
+def test_materials_are_never_taken_for_models():
+    listing = ["weapons/models/grenade/hegrenade/materials/weapon_hegrenade.vmdl_c"]
+    assert pr.resolve_props(entries(listing)) == []
+
+
+def test_the_known_folder_wins_over_a_copy_elsewhere():
+    listing = REAL_MODELS + [
+        "models/props/workshop/weapon_hegrenade.vmdl_c",
+        "weapons/models/grenade/hegrenade/weapon_hegrenade.vmdl_c",
+    ]
+    found = {prop.key: prop.model for prop in pr.resolve_props(entries(listing))}
+    assert found["hegrenade"] == "weapons/models/grenade/hegrenade/weapon_hegrenade.vmdl_c"
+
+
+def test_a_moved_model_is_picked_over_a_deeper_namesake():
+    listing = [
+        "models/props/random/deep/folder/weapon_flashbang.vmdl_c",
+        "weapons/models/grenade/flashbang/weapon_flashbang.vmdl_c",
+    ]
+    found = {prop.key: prop.model for prop in pr.resolve_props(entries(listing))}
+    assert found["flashbang"] == "weapons/models/grenade/flashbang/weapon_flashbang.vmdl_c"
+
+
+def test_similar_names_are_not_confused():
+    found = models()
+    assert found["molotov"].endswith("/weapon_molotov.vmdl_c")
+    assert not found["molotov"].endswith("broken_glass.vmdl_c")
+    assert found["taser"].endswith("/weapon_pist_taser.vmdl_c")
+    assert found["chicken"] == "models/chicken/chicken.vmdl_c"
+
+
+def test_prop_metadata():
+    prop = next(prop for prop in pr.resolve_props(entries()) if prop.key == "c4")
+    assert prop.is_c4
+    assert prop.stem == "weapon_c4"
+    assert not next(p for p in pr.resolve_props(entries()) if p.key == "defuser").is_c4
+
+
+def test_the_c4_code_is_digits_only_and_never_blank():
+    assert pr.format_c4_code("") == "7355608"
+    assert pr.format_c4_code(None) == "7355608"
+    assert pr.format_c4_code("7355608") == "7355608"
+    assert pr.format_c4_code(" 12-34 ") == "1234"
+    assert pr.format_c4_code("123456789") == "12345678"
+    assert pr.format_c4_code("hello") == "7355608"
+    assert pr.format_c4_code(7355608) == "7355608"
+
+
+def test_the_led_bitmap_writes_seven_rows_with_a_gap_between_digits():
+    rows = pr.c4_led_rows("7355608")
+    assert len(rows) == 7
+    assert all(len(row) == 41 for row in rows)
+    assert set("".join(rows)) <= {"0", "1"}
+    assert rows[0].startswith("11111")  # the top bar of the 7
+    assert pr.c4_led_rows("") == pr.c4_led_rows(pr.DEFAULT_C4_CODE)
+    single = pr.c4_led_rows("1")
+    assert single == list(pr.DIGITS["1"])
+
+
+def test_the_led_image_is_red_where_a_digit_is_and_dark_elsewhere():
+    width, height = 100, 70
+    pixels = pr.c4_led_pixels("1", width, height)
+    assert len(pixels) == width * height * 4
+    # The middle column of the 1's foot is lit; the top-left corner is not.
+    assert pixels[(9 * width + 40) * 4:(9 * width + 40) * 4 + 4] == list(pr.C4_LED_COLOR)
+    assert pixels[0:4] == list(pr.C4_LED_OFF)
+    bright = sum(1 for index in range(0, len(pixels), 4) if pixels[index] > 0.9)
+    assert bright > 100
+    assert pr.c4_led_pixels("8", width, height) != pixels
+
+
+def test_a_tiny_led_image_still_builds():
+    pixels = pr.c4_led_pixels("7355608", 8, 8)
+    assert len(pixels) == 8 * 8 * 4
+
+
+def test_prop_state_round_trips():
+    prop = next(prop for prop in pr.resolve_props(entries()) if prop.key == "c4")
+    state = pr.state_for(prop, "12-34")
+    assert state.code == "1234"
+    restored = pr.deserialize_state(pr.serialize_state(state))
+    assert restored == pr.PropState(key="c4", label="C4 Explosive", model=prop.model, code="1234")
+
+
+def test_a_blank_c4_code_is_stored_as_the_game_code():
+    prop = next(prop for prop in pr.resolve_props(entries()) if prop.key == "c4")
+    state = pr.state_for(prop)
+    assert state.code == "7355608"
+    assert json.loads(pr.serialize_state(state))["code"] == "7355608"
+
+
+def test_other_props_carry_no_code():
+    prop = next(prop for prop in pr.resolve_props(entries()) if prop.key == "hegrenade")
+    assert pr.state_for(prop, "1234").code == ""
+    assert pr.deserialize_state('{"key": "hegrenade", "label": "HE", "model": "x.vmdl_c", "code": "1234"}').code == ""
+
+
+def test_broken_metadata_is_ignored():
+    assert pr.deserialize_state("") is None
+    assert pr.deserialize_state("not json") is None
+    assert pr.deserialize_state("[]") is None
+    assert pr.deserialize_state('{"key": "c4"}') is None
+
+
+class FakeConverter:
+    def __init__(self, listing):
+        self.listing = listing
+        self.calls = 0
+
+    def list_package(self, package):
+        self.calls += 1
+        return self.listing
+
+
+def test_the_prop_list_is_cached(tmp_path):
+    converter = FakeConverter(entries())
+    cache_file = tmp_path / "props.json"
+    first = pr.load_or_build_props(converter, Path("pak01_dir.vpk"), cache_file)
+    assert converter.calls == 1
+    assert cache_file.is_file()
+    second = pr.load_or_build_props(converter, Path("pak01_dir.vpk"), cache_file)
+    assert converter.calls == 1
+    assert first == second
+
+
+def test_a_new_catalogue_version_rebuilds_the_cache(tmp_path):
+    converter = FakeConverter(entries())
+    cache_file = tmp_path / "props.json"
+    pr.load_or_build_props(converter, Path("pak01_dir.vpk"), cache_file)
+    cache_file.write_text(json.dumps({"version": 0, "props": []}), encoding="utf-8")
+    rebuilt = pr.load_or_build_props(converter, Path("pak01_dir.vpk"), cache_file)
+    assert converter.calls == 2
+    assert rebuilt
+
+
+def test_an_existing_listing_is_used_instead_of_running_the_converter(tmp_path):
+    converter = FakeConverter([])
+    listing = entries()
+    props = pr.load_or_build_props(converter, Path("pak01_dir.vpk"), tmp_path / "props.json", listing)
+    assert converter.calls == 0
+    assert {prop.key for prop in props} >= {"c4", "chicken"}
+
+
+def test_a_lazy_listing_is_only_read_when_the_cache_misses(tmp_path):
+    calls = []
+
+    def listing():
+        calls.append(1)
+        return entries()
+
+    cache_file = tmp_path / "props.json"
+    pr.load_or_build_props(FakeConverter([]), Path("x.vpk"), cache_file, listing)
+    pr.load_or_build_props(FakeConverter([]), Path("x.vpk"), cache_file, listing)
+    assert len(calls) == 1
+
+
+def test_a_broken_cache_file_is_rebuilt(tmp_path):
+    converter = FakeConverter(entries())
+    cache_file = tmp_path / "props.json"
+    cache_file.write_text("not json", encoding="utf-8")
+    assert pr.load_or_build_props(converter, Path("x.vpk"), cache_file)
+    assert converter.calls == 1
+
+
+def test_unknown_specs_have_no_lookups():
+    assert pr.spec_for("nope") is None
+    assert pr.spec_for("c4").label == "C4 Explosive"

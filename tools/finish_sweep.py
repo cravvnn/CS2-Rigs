@@ -26,6 +26,7 @@ bpy.ops.wm.read_factory_settings(use_empty=True)
 cs2_rigs.register()
 context = bpy.context
 wm = context.window_manager
+wm.cs2rig_auto_rig = False  # these checks drive the skeleton themselves
 assert bpy.ops.cs2rig.refresh() == {"FINISHED"}
 current = session.get()
 kits = list(cs2_rigs._kits.values())

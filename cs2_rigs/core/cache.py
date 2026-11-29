@@ -56,6 +56,15 @@ class Cache:
         return self.version_dir / "charms.json"
 
     @property
+    def props_file(self) -> Path:
+        """The utility models the game ships: C4, grenades, the defuse kit and the chicken."""
+        return self.version_dir / "props.json"
+
+    @property
+    def patches_file(self) -> Path:
+        return self.version_dir / "patches.json"
+
+    @property
     def defindexes_file(self) -> Path:
         """The item defindex table !gen codes use, read from items_game.txt."""
         return self.version_dir / "defindexes.json"

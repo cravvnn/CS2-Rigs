@@ -34,6 +34,13 @@ STICKER_OFFSET_LIMIT = 1.0
 STICKER_SCALE_LIMIT = 100.0
 STICKER_ROTATION_LIMIT = 3600.0
 PRESET_NAME_LIMIT = 80
+MAX_PATCH_SLOTS = 3
+NAME_TAG_LIMIT = 20
+MAX_KILLS = 999999
+HOLSTER_SLOTS = ("primary", "pistol", "knife")
+CHARM_OFFSET_LIMIT = 5.0
+CHARM_SCALE_MIN = 0.2
+CHARM_SCALE_MAX = 5.0
 
 _INT = re.compile(r"[+-]?\d+\Z")
 
@@ -504,6 +511,70 @@ class PresetSticker:
 
 
 @dataclass(frozen=True)
+class PresetCharm:
+    """A charm and the placement the user gave it on the weapon."""
+
+    name: str
+    offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    scale: float = 1.0
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "offset": [float(value) for value in self.offset], "scale": float(self.scale)}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "PresetCharm":
+        offset = data.get("offset")
+        triple = (0.0, 0.0, 0.0)
+        if isinstance(offset, (list, tuple)) and len(offset) >= 3:
+            try:
+                triple = (
+                    max(-CHARM_OFFSET_LIMIT, min(CHARM_OFFSET_LIMIT, float(offset[0]))),
+                    max(-CHARM_OFFSET_LIMIT, min(CHARM_OFFSET_LIMIT, float(offset[1]))),
+                    max(-CHARM_OFFSET_LIMIT, min(CHARM_OFFSET_LIMIT, float(offset[2]))),
+                )
+            except (TypeError, ValueError):
+                triple = (0.0, 0.0, 0.0)
+        try:
+            scale = max(CHARM_SCALE_MIN, min(CHARM_SCALE_MAX, float(data.get("scale", 1.0))))
+        except (TypeError, ValueError):
+            scale = 1.0
+        return cls(name=str(data.get("name", "")), offset=triple, scale=scale)
+
+
+@dataclass(frozen=True)
+class PresetHolstered:
+    key: str
+    slot: str = "primary"
+
+    def to_dict(self) -> dict:
+        return {"key": self.key, "slot": self.slot}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "PresetHolstered":
+        return cls(key=str(data.get("key", "")), slot=str(data.get("slot", "primary")))
+
+
+@dataclass(frozen=True)
+class PresetPatch:
+    """An agent patch in a slot, remembering which outfit material the slot is on."""
+
+    slot: int
+    name: str
+    material: str = ""
+
+    def to_dict(self) -> dict:
+        return {"slot": int(self.slot), "name": self.name, "material": self.material}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "PresetPatch":
+        return cls(
+            slot=int(data.get("slot", 0)),
+            name=str(data.get("name", "")),
+            material=str(data.get("material", "")),
+        )
+
+
+@dataclass(frozen=True)
 class LoadoutPreset:
     name: str
     agent: str = ""
@@ -515,6 +586,11 @@ class LoadoutPreset:
     glove_wear: float = 0.0
     glove_seed: int = 0
     stickers: tuple[PresetSticker | None, ...] = ()
+    charm: PresetCharm | None = None
+    stattrak: int | None = None
+    nametag: str | None = None
+    holstered: tuple[PresetHolstered, ...] = ()
+    patches: tuple[PresetPatch, ...] = ()
 
     def __post_init__(self) -> None:
         name = self.name.strip()
@@ -534,6 +610,29 @@ class LoadoutPreset:
         slots += [None] * (MAX_STICKERS - len(slots))
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "stickers", tuple(slots))
+        if self.charm is not None and not self.charm.name:
+            object.__setattr__(self, "charm", None)
+        if self.charm is not None:
+            values = list(self.charm.offset[:3]) + [0.0, 0.0, 0.0]
+            offset = tuple(
+                max(-CHARM_OFFSET_LIMIT, min(CHARM_OFFSET_LIMIT, float(values[index]))) for index in range(3)
+            )
+            scale = max(CHARM_SCALE_MIN, min(CHARM_SCALE_MAX, float(self.charm.scale)))
+            object.__setattr__(self, "charm", PresetCharm(name=self.charm.name, offset=offset, scale=scale))
+        if self.stattrak is not None:
+            object.__setattr__(self, "stattrak", max(0, min(MAX_KILLS, int(self.stattrak))))
+        if self.nametag is not None:
+            object.__setattr__(self, "nametag", str(self.nametag)[:NAME_TAG_LIMIT])
+        object.__setattr__(
+            self,
+            "holstered",
+            tuple(item for item in self.holstered if item.key and item.slot in HOLSTER_SLOTS),
+        )
+        object.__setattr__(
+            self,
+            "patches",
+            tuple(item for item in self.patches if item.name and 0 <= int(item.slot) < MAX_PATCH_SLOTS),
+        )
 
     def to_dict(self) -> dict:
         return {
@@ -544,6 +643,11 @@ class LoadoutPreset:
             "seed": self.seed,
             "gloves": {"kit": self.glove_kit, "wear": self.glove_wear, "seed": self.glove_seed},
             "stickers": [sticker.to_dict() if sticker is not None else None for sticker in self.stickers],
+            "charm": self.charm.to_dict() if self.charm is not None else None,
+            "stattrak": self.stattrak,
+            "nametag": self.nametag,
+            "holstered": [item.to_dict() for item in self.holstered],
+            "patches": [item.to_dict() for item in self.patches],
         }
 
     @classmethod
@@ -553,6 +657,31 @@ class LoadoutPreset:
         stickers = []
         for row in rows[:MAX_STICKERS]:
             stickers.append(PresetSticker.from_dict(row) if isinstance(row, dict) and row.get("kit") else None)
+        charm_row = data.get("charm")
+        charm = PresetCharm.from_dict(charm_row) if isinstance(charm_row, dict) and charm_row.get("name") else None
+        stattrak_row = data.get("stattrak")
+        try:
+            stattrak = int(stattrak_row) if stattrak_row is not None else None
+        except (TypeError, ValueError):
+            stattrak = None
+        nametag_row = data.get("nametag")
+        nametag = str(nametag_row) if nametag_row is not None else None
+        holstered_rows = data.get("holstered") if isinstance(data.get("holstered"), list) else []
+        holstered = [
+            PresetHolstered.from_dict(row) for row in holstered_rows if isinstance(row, dict) and row.get("key")
+        ]
+        patch_rows = data.get("patches") if isinstance(data.get("patches"), list) else []
+        patches = []
+        for row in patch_rows:
+            if not isinstance(row, dict) or not row.get("name"):
+                continue
+            try:
+                patch = PresetPatch.from_dict(row)
+            except (TypeError, ValueError):
+                continue
+            if patch.slot < 0 or patch.slot >= MAX_PATCH_SLOTS:
+                continue
+            patches.append(patch)
         return cls(
             name=name,
             agent=str(data.get("agent", "")),
@@ -564,6 +693,11 @@ class LoadoutPreset:
             glove_wear=float(gloves.get("wear", 0.0)),
             glove_seed=int(gloves.get("seed", 0)),
             stickers=tuple(stickers),
+            charm=charm,
+            stattrak=stattrak,
+            nametag=nametag,
+            holstered=tuple(holstered),
+            patches=tuple(patches),
         )
 
 

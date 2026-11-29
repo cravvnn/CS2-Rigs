@@ -294,6 +294,8 @@ def _shape_for(name: str) -> tuple[str, float]:
         return "target", 0.045
     if name == rigdata.CTL + "root_motion":
         return "compass", 0.10
+    if name == rigdata.CTL + "wpn":
+        return "box", 0.06
     if name == rigdata.CTL + "pelvis":
         return "pad", 0.07
     if name == rigdata.CTL + rigdata.EYE_TARGET:

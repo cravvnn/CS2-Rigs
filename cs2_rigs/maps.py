@@ -331,6 +331,9 @@ def remove_map(scene: bpy.types.Scene, name: str) -> None:
     top = maps_in_scene(scene).get(name)
     if top is None:
         return
+    from . import mapcrop as mapcrop_mod
+
+    mapcrop_mod.forget_map(scene, name)
     map_world = scene.world if scene.world is not None and scene.world.get(MAP_NAME_PROP) == name else None
     if map_world is not None:
         scene.world = None
@@ -366,6 +369,10 @@ def show_map_lights(collection: bpy.types.Collection, on: bool) -> bool:
         return False
     lights.hide_viewport = not on
     lights.hide_render = not on
+    # A cropped map keeps its lights in a local collection of their own.
+    from . import mapcrop as mapcrop_mod
+
+    mapcrop_mod.set_lights_visible(collection[MAP_NAME_PROP], on, collection)
     return True
 
 

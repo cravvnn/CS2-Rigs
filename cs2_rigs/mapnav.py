@@ -112,12 +112,16 @@ def floor_z(context: bpy.types.Context, map_name: str, x: float, y: float, start
     collection = map_collections(context.scene).get(map_name)
     if collection is None:
         return None
+    from . import mapcrop as mapcrop_mod
+
+    # A cropped map shows only part of its own collection, and cuts the big
+    # boundary meshes into local copies, so both are cast against.
+    candidates = [obj for obj in collection.all_objects if obj.type == "MESH" and not obj.hide_viewport and obj.visible_get()]
+    candidates.extend(mapcrop_mod.crop_proxies(context.scene, map_name))
     direction = Vector((0.0, 0.0, -1.0))
     origin = Vector((x, y, start_z + FLOOR_ABOVE))
     best = None
-    for obj in collection.all_objects:
-        if obj.type != "MESH" or obj.hide_viewport:
-            continue
+    for obj in candidates:
         try:
             inverse = obj.matrix_world.inverted()
         except ValueError:

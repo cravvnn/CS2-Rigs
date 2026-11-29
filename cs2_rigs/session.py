@@ -17,6 +17,7 @@ from .core import finish as finish_mod
 from .core import glb as glb_mod
 from .core import gloves as gloves_mod
 from .core import loadouts as loadouts_mod
+from .core import patches as patches_mod
 from .core import skins as skins_mod
 from .core import stickers as stickers_mod
 from .core import viewmodel as viewmodel_mod
@@ -46,6 +47,7 @@ class Session:
     _skins: list | None = None
     _stickers: list | None = None
     _charms: list | None = None
+    _patches: list | None = None
     _finishes: dict | None = None
     _materials: dict = field(default_factory=dict)
     _sticker_markup: dict = field(default_factory=dict)
@@ -66,6 +68,7 @@ class Session:
             and self._skins is not None
             and self._stickers is not None
             and self._charms is not None
+            and self._patches is not None
         ):
             self._listing = None  # the lists are built; the listing is large
 
@@ -103,6 +106,15 @@ class Session:
             )
             self._done_with_listing()
         return self._charms
+
+    def patches(self) -> list[patches_mod.PatchKit]:
+        """Every CS2 agent patch the game can put on an outfit."""
+        if self._patches is None:
+            self._patches = patches_mod.load_or_build_catalogue(
+                self.converter, self.install.main_package, self.cache.patches_file, self.entries
+            )
+            self._done_with_listing()
+        return self._patches
 
     def defindexes(self) -> loadouts_mod.DefindexTable:
         """The item defindex table !gen codes use, read from items_game.txt and cached."""
@@ -156,6 +168,7 @@ class Session:
             (self.cache.skins_file, skins_mod.CATALOGUE_VERSION),
             (self.cache.stickers_file, stickers_mod.CATALOGUE_VERSION),
             (self.cache.charms_file, attachments_mod.CATALOGUE_VERSION),
+            (self.cache.patches_file, patches_mod.CATALOGUE_VERSION),
             (self.cache.finishes_file, finish_mod.LIBRARY_VERSION),
         )
         return all(_stored_version(path) == version for path, version in stored)
@@ -200,9 +213,11 @@ class Session:
         if recipe is None:
             raise SetupError(f"{gloves_mod.label(kit)} cannot be shown yet: the game has no recipe for it.")
         try:
-            return finish_mod.resolve(self.finishes(), recipe, {}, {}, seed, wear, gloves_mod.attributes(left))
+            values = finish_mod.resolve(self.finishes(), recipe, {}, {}, seed, wear, gloves_mod.attributes(left))
         except KeyError as exc:
             raise SetupError(f"{gloves_mod.label(kit)} cannot be shown yet: {exc}") from exc
+        # Cloth and anisotropy live on the textile material each layer is made of.
+        return gloves_mod.apply_layer_materials(values, self.finishes()["materials"])
 
     def texture(self, path: str, raw: bool = False) -> Path:
         """Convert one texture named by a material (a '.vtex' path); returns the image file."""

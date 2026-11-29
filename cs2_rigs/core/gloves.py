@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import math
 import os
+from dataclasses import dataclass
 
 import numpy as np
 
 from . import composite
 from .composite import fit, linear_to_srgb, luma, mix, sample, saturate, smoothstep, srgb_to_linear
 
-VERSION = 3  # raise when results change, so textures composed earlier are not reused
+VERSION = 4  # raise when results change, so textures composed earlier are not reused
 SEPARATOR = " | "
 RECIPE_FOLDER = "gloves/paints/"
 LAYERS = 4
@@ -169,6 +170,116 @@ def raw_texture_names(values: dict) -> set[str]:
     if generation(values) != 2:
         return set()
     return {f"g_t{kind}{i}" for i in range(1, LAYERS + 1) for kind in ("SurfaceNormal", "SubstrateNormal") if values.get(f"g_t{kind}{i}")}
+
+
+CLOTH_PROPERTIES = ("g_fDetailCloth", "g_fDamageCloth")
+ANISOTROPY_PROPERTIES = ("g_fDetailAnisotropyScalar", "g_fDamageBevelAnisotropy")
+LAYER_MATERIAL_KEY = "layer_name_{index}"
+
+
+def layer_materials(values: dict) -> dict[int, str]:
+    """The textile material behind each of a glove finish's four layers.
+
+    A paint material names the textile it was composed from in `layer_name_1`
+    .. `layer_name_4` string attributes; those materials carry the cloth and
+    anisotropy switches the layer is shaded with.
+    """
+    found: dict[int, str] = {}
+    for index in range(1, LAYERS + 1):
+        path = values.get(LAYER_MATERIAL_KEY.format(index=index))
+        if isinstance(path, str) and path:
+            found[index] = path.replace("\\", "/").removesuffix("_c")
+    return found
+
+
+def _layer_number(material: dict, base: str) -> float | None:
+    """One property from a textile material: the layer it feeds is always layer 1 there."""
+    for suffix in (1, ""):
+        value = material.get(f"{base}{suffix}")
+        if value is not None:
+            try:
+                return float(value[0] if isinstance(value, (tuple, list)) else value)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def apply_layer_materials(values: dict, materials: dict) -> dict:
+    """Fold each layer's textile cloth and anisotropy into a resolved glove finish.
+
+    The paint material stores its own layer values, but cloth is authored on the
+    textile material and Valve's composed paints leave the paint copy at zero.
+    A textile that says a layer is cloth therefore supplies the value when the
+    paint does not already ask for cloth; an explicit non-zero paint value wins.
+    """
+    out = dict(values)
+    for index, path in layer_materials(values).items():
+        material = materials.get(path)
+        if not isinstance(material, dict):
+            continue
+        for base in CLOTH_PROPERTIES:
+            key = f"{base}{index}"
+            source = _layer_number(material, base)
+            if source is not None and source > 0.0 and float(out.get(key, 0.0) or 0.0) <= 0.0:
+                out[key] = source
+        for base in ANISOTROPY_PROPERTIES:
+            key = f"{base}{index}"
+            if key not in out:
+                source = _layer_number(material, base)
+                if source is not None:
+                    out[key] = source
+        if material.get("F_ANISOTROPIC_GLOSS"):
+            out["F_ANISOTROPIC_GLOSS"] = 1
+        if "g_flSheenScale" not in out:
+            source = _layer_number(material, "g_flSheenScale")
+            if source is not None:
+                out["g_flSheenScale"] = source
+    return out
+
+
+@dataclass(frozen=True)
+class Sheen:
+    """The soft cloth lobe a glove finish asks for, from its own material values."""
+
+    enabled: bool
+    cloth_mode: bool
+    sheen_scale: float
+    weight: float
+    coat: float
+    anisotropy: float
+
+    @property
+    def coat_roughness(self) -> float:
+        return 0.42 if self.enabled else 0.0
+
+
+def shader_sheen(values: dict) -> Sheen:
+    """Read a glove finish's sheen, coat and anisotropy strengths.
+
+    `g_flSheenScale` is the same scale the game multiplies the sheen colour by
+    (`sqrt(albedo) * g_flSheenScale`). Its usual range is 0.292-2.5, so a scale
+    of about 2 fills the sheen lobe. Coat is only added where the finish is
+    drawn with cloth shading, and anisotropy only where the finish or one of
+    its textiles enables `F_ANISOTROPIC_GLOSS` or authors a layer anisotropy.
+    """
+    cloth_mode = bool(values.get("F_CLOTH_SHADING"))
+    scale = max(0.0, _number(values, "g_flSheenScale", SHEEN_SCALE))
+    weight = min(1.0, scale / 2.0) if cloth_mode else 0.0
+    coat = min(0.08, max(0.0, (scale - 1.0) * 0.06)) if cloth_mode else 0.0
+    scalars = [abs(_number(values, f"{base}{index}", 0.0)) for base in ANISOTROPY_PROPERTIES for index in range(1, LAYERS + 1)]
+    strongest = min(1.0, max(scalars, default=0.0))
+    if values.get("F_ANISOTROPIC_GLOSS"):
+        anisotropy = 0.55 + 0.45 * strongest
+    else:
+        anisotropy = 0.45 * strongest
+    return Sheen(
+        enabled=cloth_mode and weight > 0.0,
+        cloth_mode=cloth_mode,
+        sheen_scale=round(scale, 4),
+        weight=round(weight, 4),
+        coat=round(coat, 4),
+        anisotropy=round(min(0.9, anisotropy), 4),
+    )
 
 
 def _number(params, name, default=0.0) -> float:

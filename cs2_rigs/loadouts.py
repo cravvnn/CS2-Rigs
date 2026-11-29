@@ -7,7 +7,7 @@ from pathlib import Path
 
 import bpy
 
-from . import gloves, importer, paint, stickers
+from . import attachments, gloves, importer, paint, patches, stickers
 from .core import catalog as catalog_mod
 from .core import gloves as gloves_mod
 from .core import loadouts as loadouts_mod
@@ -29,6 +29,8 @@ class AppliedLoadout:
     finish: str = ""
     gloves: str = ""
     stickers: int = 0
+    attachments: int = 0
+    patches: int = 0
     warnings: list[str] = field(default_factory=list)
 
 
@@ -46,6 +48,14 @@ def _sticker_by_name(session: Session, name: str) -> stickers.StickerKit | None:
 
 def _sticker_by_material(session: Session, material: str) -> stickers.StickerKit | None:
     return next((kit for kit in session.stickers() if kit.material == material), None)
+
+
+def _charm_by_name(session: Session, name: str) -> attachments.Charm | None:
+    return next((charm for charm in session.charms() if charm.name == name), None)
+
+
+def _patch_by_name(session: Session, name: str) -> patches.PatchKit | None:
+    return next((patch for patch in session.patches() if patch.name == name), None)
 
 
 def _resolve(
@@ -227,7 +237,7 @@ def copy_code(context: bpy.types.Context, session: Session, target: bpy.types.Ob
 
 
 def capture_preset(context: bpy.types.Context, session: Session, name: str) -> loadouts_mod.LoadoutPreset:
-    """Read the scene's agent, weapon, finish, gloves and five sticker slots into a preset."""
+    """Read the scene's agent, weapon, finish, gloves, stickers, attachments and patches into a preset."""
     rig = importer.find_character_rig(context)
     target = importer.find_weapon_target(context)
     agent = str(rig.get(importer.AGENT_KEY_PROP, "")) if rig is not None else ""
@@ -261,6 +271,13 @@ def capture_preset(context: bpy.types.Context, session: Session, name: str) -> l
                 rotation=applied.rotation_deg,
             )
 
+    charm = attachments.charm_state(target)
+    stat = attachments.stat_trak_state(target)
+    name_tag = attachments.name_tag_state(target)
+    is_agent = rig is not None and not importer.is_viewmodel_arms(rig)
+    holstered = attachments.holstered_weapons(rig) if is_agent else []
+    patch_items = patches.applied_patches(rig) if is_agent else []
+
     return loadouts_mod.LoadoutPreset(
         name=name,
         agent=agent,
@@ -272,6 +289,17 @@ def capture_preset(context: bpy.types.Context, session: Session, name: str) -> l
         glove_wear=glove_wear,
         glove_seed=glove_seed,
         stickers=tuple(slots),
+        charm=(
+            loadouts_mod.PresetCharm(name=charm.name, offset=charm.offset, scale=charm.scale)
+            if charm is not None
+            else None
+        ),
+        stattrak=stat.kills if stat is not None else None,
+        nametag=name_tag.text if name_tag is not None else None,
+        holstered=tuple(loadouts_mod.PresetHolstered(key=item.key, slot=item.slot) for item in holstered),
+        patches=tuple(
+            loadouts_mod.PresetPatch(slot=item.slot, name=item.name, material=item.material) for item in patch_items
+        ),
     )
 
 
@@ -350,6 +378,18 @@ def apply_preset(context: bpy.types.Context, session: Session, preset: loadouts_
     elif preset.glove_kit:
         warnings.append("The preset has gloves, but the scene has no agent or first-person rig.")
 
+    is_agent = rig is not None and not importer.is_viewmodel_arms(rig)
+    attachments_done = _apply_preset_attachments(session, context, target, preset, warnings)
+    if is_agent:
+        _apply_preset_holstered(session, context, rig, preset, warnings)
+        patch_count = _apply_preset_patches(session, context, rig, preset, warnings)
+    else:
+        patch_count = 0
+        if preset.patches:
+            warnings.append("The preset has agent patches, but the scene has no third-person agent.")
+        if preset.holstered:
+            warnings.append("The preset has holstered weapons, but the scene has no third-person agent.")
+
     if target is None:
         summary = "No weapon in the preset"
     else:
@@ -363,5 +403,123 @@ def apply_preset(context: bpy.types.Context, session: Session, preset: loadouts_
         finish=finish.name if finish is not None else "",
         gloves=gloves_kit.name if gloves_kit is not None else "",
         stickers=sum(1 for row in preset.stickers if row is not None),
+        attachments=attachments_done,
+        patches=patch_count,
         warnings=warnings,
     )
+
+
+def _apply_preset_attachments(
+    session: Session,
+    context: bpy.types.Context,
+    target: bpy.types.Object | None,
+    preset: loadouts_mod.LoadoutPreset,
+    warnings: list[str],
+) -> int:
+    """Replace the weapon's charm, StatTrak and name tag with the preset's; count what went on."""
+    if target is None:
+        if preset.charm is not None or preset.stattrak is not None or preset.nametag is not None:
+            warnings.append("The preset has weapon attachments, but the scene has no weapon.")
+        return 0
+    attachments.remove_charm(target)
+    attachments.remove_stat_trak(target)
+    attachments.remove_name_tag(target)
+    count = 0
+    if preset.charm is not None:
+        charm = _charm_by_name(session, preset.charm.name)
+        if charm is None:
+            warnings.append(f"The preset's charm '{preset.charm.name}' is not in the installed game.")
+        else:
+            try:
+                attachments.attach_charm(
+                    session,
+                    context,
+                    target,
+                    charm,
+                    offset=preset.charm.offset,
+                    scale=preset.charm.scale,
+                )
+                count += 1
+            except RuntimeError as exc:
+                warnings.append(str(exc))
+    if preset.stattrak is not None:
+        try:
+            attachments.attach_stat_trak(session, context, target, preset.stattrak)
+            count += 1
+        except RuntimeError as exc:
+            warnings.append(str(exc))
+    if preset.nametag is not None:
+        try:
+            attachments.attach_name_tag(session, context, target, preset.nametag)
+            count += 1
+        except RuntimeError as exc:
+            warnings.append(str(exc))
+    return count
+
+
+def _apply_preset_holstered(
+    session: Session,
+    context: bpy.types.Context,
+    rig: bpy.types.Object,
+    preset: loadouts_mod.LoadoutPreset,
+    warnings: list[str],
+) -> int:
+    """Replace the agent's holstered weapons with the preset's; return how many went on."""
+    attachments.remove_holstered(rig)
+    count = 0
+    for row in preset.holstered:
+        weapon = _weapon_by_key(session, row.key)
+        if weapon is None:
+            warnings.append(f"The preset's holstered weapon '{row.key}' is not in the installed game.")
+            continue
+        try:
+            attachments.holster_weapon(session, context, rig, weapon, row.slot)
+            count += 1
+        except RuntimeError as exc:
+            warnings.append(str(exc))
+    return count
+
+
+def _apply_preset_patches(
+    session: Session,
+    context: bpy.types.Context,
+    rig: bpy.types.Object,
+    preset: loadouts_mod.LoadoutPreset,
+    warnings: list[str],
+) -> int:
+    """Replace every patch on the agent with the preset's; return how many went on."""
+    patches.clear_patches(rig)
+    if not preset.patches:
+        return 0
+    refs = patches.available_slots(session, rig)
+    if not refs:
+        warnings.append("The preset has agent patches, but this agent's outfit has no patch slots.")
+        return 0
+    count = 0
+    for row in preset.patches:
+        kit = _patch_by_name(session, row.name)
+        if kit is None:
+            warnings.append(f"The preset's patch '{row.name}' is not in the installed game.")
+            continue
+        chosen = next(
+            (ref for ref in refs if ref.slot == row.slot and (not row.material or ref.material == row.material)),
+            None,
+        )
+        if chosen is None:
+            chosen = next((ref for ref in refs if ref.slot == row.slot), None)
+        if chosen is None:
+            warnings.append(f"The agent has no patch slot {row.slot + 1}.")
+            continue
+        try:
+            patches.apply_patch(
+                session,
+                context,
+                rig,
+                kit,
+                slot=chosen.slot,
+                material=chosen.material,
+            )
+            count += 1
+        except RuntimeError as exc:
+            warnings.append(str(exc))
+    return count

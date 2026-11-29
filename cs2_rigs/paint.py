@@ -2,7 +2,9 @@
 
 The finish's colour and surface textures are composed from the game's own
 inputs, as the game does it, for a chosen wear and pattern seed. Effects the
-game adds at render time (pearlescence, glitter, iridescence) are not shown.
+game adds at render time are rebuilt too: a pearlescent finish gets a view-angle
+hue shift and a thin-film coat from its own `g_flPearlescentScale`,
+`g_tPearlescenceMask` and wear.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from .core import composite
 from .core import finish as finish_mod
 from .core import png
 from .core import proc
+from .core import shaders
 from .core import skins as skins_mod
 from .core import targets
 from .session import Session, SetupError
@@ -29,6 +32,12 @@ WEAR_PROP = "cs2rig_skin_wear"
 SEED_PROP = "cs2rig_skin_seed"
 BASE_MATERIAL_PROP = "cs2rig_base_material"  # on a painted material: the material it stands in for
 VMAT_PROP = "vmat"  # the game material an imported material came from
+PEARL_GROUP = "CS2 Pearlescent"
+PEARL_MASK_NODE = "CS2Rig Pearl Mask"
+PEARL_UV_NODE = "CS2Rig Pearl UV"
+PEARL_SPLIT_NODE = "CS2Rig Pearl Split"
+PEARL_SCALE_PROP = "cs2rig_pearlescent_scale"
+PEARL_STRENGTH_PROP = "cs2rig_pearlescent_strength"
 TEXTURE_SIZE = 2048
 EXPORT_WORKERS = 4  # textures converted at once; the converter's staging is per process and thread
 LEGACY_MARK, CURRENT_MARK = targets.LEGACY_MARK, targets.CURRENT_MARK
@@ -250,6 +259,245 @@ def _base_material(material: bpy.types.Material | None) -> bpy.types.Material | 
     return base if isinstance(base, bpy.types.Material) and base != material else None
 
 
+def _linked_socket(shader, name: str):
+    """The socket feeding one Principled input, or None when it holds a constant."""
+    if name not in shader.inputs:
+        return None
+    socket = shader.inputs[name]
+    return socket.links[0].from_socket if socket.links else None
+
+
+def _pearl_group() -> bpy.types.ShaderNodeTree:
+    """The shared CS2 Pearlescent node group, built once per file.
+
+    The group turns the finish's `g_flPearlescentScale` into a hue cycle across
+    the view angle (Layer Weight's facing), mixes that spectrum into the base
+    colour, and returns the coat and thin-film values that make the sheen catch
+    light like the game's pearl layer.
+    """
+    existing = bpy.data.node_groups.get(PEARL_GROUP)
+    if existing is not None:
+        return existing
+    ng = bpy.data.node_groups.new(PEARL_GROUP, "ShaderNodeTree")
+    iface = ng.interface
+    iface.new_socket("Base Color", in_out="INPUT", socket_type="NodeSocketColor")
+    iface.new_socket("Base Metallic", in_out="INPUT", socket_type="NodeSocketFloat")
+    iface.new_socket("Mask", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 1.0
+    iface.new_socket("Hue Cycles", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 20.0
+    iface.new_socket("Direction", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 1.0
+    iface.new_socket("Strength", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 1.0
+    iface.new_socket("Metallic Only", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 0.0
+    iface.new_socket("Saturation", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 0.65
+    iface.new_socket("Phase", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 0.0
+    iface.new_socket("Color", in_out="OUTPUT", socket_type="NodeSocketColor")
+    iface.new_socket("Coat Weight", in_out="OUTPUT", socket_type="NodeSocketFloat")
+    iface.new_socket("Coat Tint", in_out="OUTPUT", socket_type="NodeSocketColor")
+    iface.new_socket("Thin Film Thickness", in_out="OUTPUT", socket_type="NodeSocketFloat")
+
+    nodes, links = ng.nodes, ng.links
+    gin, gout = nodes.new("NodeGroupInput"), nodes.new("NodeGroupOutput")
+    gin.location, gout.location = (-900, 0), (900, 0)
+
+    def math_node(op: str, a=None, b=None, clamp: bool = False):
+        node = nodes.new("ShaderNodeMath")
+        node.operation = op
+        node.use_clamp = clamp
+        for index, value in enumerate((a, b)):
+            if value is None:
+                continue
+            if isinstance(value, (int, float)):
+                node.inputs[index].default_value = float(value)
+            else:
+                links.new(value, node.inputs[index])
+        return node.outputs[0]
+
+    def madd(value, multiplier, addend):
+        node = nodes.new("ShaderNodeMath")
+        node.operation = "MULTIPLY_ADD"
+        for index, item in enumerate((value, multiplier, addend)):
+            if isinstance(item, (int, float)):
+                node.inputs[index].default_value = float(item)
+            else:
+                links.new(item, node.inputs[index])
+        return node.outputs[0]
+
+    weight = nodes.new("ShaderNodeLayerWeight")
+    weight.inputs["Blend"].default_value = 0.5
+    weight.location = (-700, 240)
+    facing = weight.outputs["Facing"]
+    square = math_node("POWER", facing, 1.2)
+    curve = madd(square, 0.65, 0.35)
+    angle = math_node("MULTIPLY", facing, gin.outputs["Hue Cycles"])
+    directed = math_node("MULTIPLY", angle, gin.outputs["Direction"])
+    phase = math_node("ADD", directed, gin.outputs["Phase"])
+    hue = math_node("FRACT", phase)
+
+    # A colour ramp gives the pearl a full, saturated spectrum; Hue/Saturation
+    # cannot add saturation to a white input, which would leave the sheen grey.
+    ramp = nodes.new("ShaderNodeValToRGB")
+    ramp.location = (160, 300)
+    ramp.color_ramp.interpolation = "EASE"
+    stops = (
+        (0.0, (1.0, 0.04, 0.02, 1.0)),
+        (0.167, (1.0, 0.48, 0.02, 1.0)),
+        (0.334, (0.72, 1.0, 0.04, 1.0)),
+        (0.501, (0.04, 0.92, 0.82, 1.0)),
+        (0.668, (0.04, 0.32, 1.0, 1.0)),
+        (0.835, (0.55, 0.04, 1.0, 1.0)),
+        (1.0, (1.0, 0.04, 0.02, 1.0)),
+    )
+    while len(ramp.color_ramp.elements) < len(stops):
+        ramp.color_ramp.elements.new(0.5)
+    for element, (position, colour) in zip(ramp.color_ramp.elements, stops):
+        element.position = position
+        element.color = colour
+    links.new(hue, ramp.inputs["Fac"])
+    spectrum = nodes.new("ShaderNodeMix")
+    spectrum.data_type = "RGBA"
+    spectrum.blend_type = "MIX"
+    spectrum.clamp_factor = True
+    spectrum.location = (380, 300)
+    spectrum.inputs["A"].default_value = (1.0, 1.0, 1.0, 1.0)
+    links.new(ramp.outputs["Color"], spectrum.inputs["B"])
+    links.new(gin.outputs["Saturation"], spectrum.inputs["Factor"])
+
+    inverse_metal = math_node("SUBTRACT", 1.0, gin.outputs["Base Metallic"])
+    gate = madd(inverse_metal, math_node("MULTIPLY", gin.outputs["Metallic Only"], -1.0), 1.0)
+    masked = math_node("MULTIPLY", gin.outputs["Mask"], gate, clamp=True)
+    effect = math_node("MULTIPLY", math_node("MULTIPLY", gin.outputs["Strength"], masked), curve, clamp=True)
+
+    luma = nodes.new("ShaderNodeRGBToBW")
+    luma.location = (180, 40)
+    links.new(gin.outputs["Base Color"], luma.inputs["Color"])
+    luma_weight = math_node("POWER", math_node("MAXIMUM", luma.outputs["Val"], 0.0), 0.75, clamp=True)
+    color_factor = math_node("MULTIPLY", math_node("MULTIPLY", effect, luma_weight, clamp=True), 0.38, clamp=True)
+    tinted = nodes.new("ShaderNodeMix")
+    tinted.data_type = "RGBA"
+    tinted.blend_type = "MIX"
+    tinted.clamp_factor = True
+    tinted.location = (420, 120)
+    links.new(color_factor, tinted.inputs["Factor"])
+    links.new(gin.outputs["Base Color"], tinted.inputs["A"])
+    links.new(spectrum.outputs["Result"], tinted.inputs["B"])
+
+    coat = math_node("MULTIPLY", effect, 0.85, clamp=True)
+    thickness = madd(hue, 520.0, 180.0)
+    thickness = math_node("MULTIPLY", thickness, math_node("MULTIPLY", gin.outputs["Strength"], masked))
+    thickness = math_node("MULTIPLY", thickness, curve)
+
+    links.new(tinted.outputs["Result"], gout.inputs["Color"])
+    links.new(coat, gout.inputs["Coat Weight"])
+    links.new(spectrum.outputs["Result"], gout.inputs["Coat Tint"])
+    links.new(thickness, gout.inputs["Thin Film Thickness"])
+    return ng
+
+
+def _drop_pearlescence(material: bpy.types.Material) -> None:
+    """Take a material back to its base colour, coat and thin film."""
+    tree = material.node_tree
+    shader = _principled(material)
+    if tree is None or shader is None:
+        return
+    for node in [n for n in tree.nodes if n.type == "GROUP" and n.node_tree is not None and n.node_tree.name == PEARL_GROUP]:
+        base = node.inputs.get("Base Color")
+        if base is not None and base.links:
+            source = base.links[0].from_socket
+            for link in list(shader.inputs["Base Color"].links):
+                tree.links.remove(link)
+            tree.links.new(source, shader.inputs["Base Color"])
+        tree.nodes.remove(node)
+    for name in ("Coat Weight", "Coat Tint", "Thin Film Thickness"):
+        if name in shader.inputs:
+            for link in list(shader.inputs[name].links):
+                tree.links.remove(link)
+    if "Coat Weight" in shader.inputs:
+        shader.inputs["Coat Weight"].default_value = 0.0
+    if "Thin Film Thickness" in shader.inputs:
+        shader.inputs["Thin Film Thickness"].default_value = 0.0
+    for name in (PEARL_MASK_NODE, PEARL_UV_NODE, PEARL_SPLIT_NODE):
+        node = tree.nodes.get(name)
+        if node is not None:
+            tree.nodes.remove(node)
+    for prop in (PEARL_SCALE_PROP, PEARL_STRENGTH_PROP):
+        if prop in material.keys():
+            del material[prop]
+
+
+def _apply_pearlescence(
+    material: bpy.types.Material,
+    spec: shaders.Pearlescent,
+    mask_image: bpy.types.Image | None = None,
+    uv_map: str = "UVMap",
+) -> bool:
+    """Wire a finish's real pearlescence into its Principled shader. False when it has none."""
+    shader = _principled(material)
+    tree = material.node_tree
+    if shader is None or tree is None:
+        return False
+    _drop_pearlescence(material)
+    if not spec.enabled:
+        return False
+    material[PEARL_SCALE_PROP] = float(spec.scale)
+    material[PEARL_STRENGTH_PROP] = float(spec.effective_strength)
+
+    group = tree.nodes.new("ShaderNodeGroup")
+    group.node_tree = _pearl_group()
+    group.name = group.label = PEARL_GROUP
+    group.location = (shader.location.x - 380, shader.location.y + 120)
+    base_color = _linked_socket(shader, "Base Color")
+    if base_color is not None:
+        tree.links.new(base_color, group.inputs["Base Color"])
+    else:
+        group.inputs["Base Color"].default_value = tuple(shader.inputs["Base Color"].default_value)
+    base_metal = _linked_socket(shader, "Metallic")
+    if base_metal is not None:
+        tree.links.new(base_metal, group.inputs["Base Metallic"])
+    else:
+        group.inputs["Base Metallic"].default_value = float(shader.inputs["Metallic"].default_value)
+
+    if mask_image is not None and spec.masked:
+        uv = tree.nodes.new("ShaderNodeUVMap")
+        uv.name = uv.label = PEARL_UV_NODE
+        uv.uv_map = uv_map
+        uv.location = (group.location.x - 620, group.location.y - 260)
+        mask = tree.nodes.new("ShaderNodeTexImage")
+        mask.name = mask.label = PEARL_MASK_NODE
+        mask.image = mask_image
+        mask.location = (group.location.x - 380, group.location.y - 260)
+        tree.links.new(uv.outputs["UV"], mask.inputs["Vector"])
+        split = tree.nodes.new("ShaderNodeSeparateColor")
+        split.name = split.label = PEARL_SPLIT_NODE
+        split.location = (group.location.x - 160, group.location.y - 260)
+        tree.links.new(mask.outputs["Color"], split.inputs["Color"])
+        tree.links.new(split.outputs["Red"], group.inputs["Mask"])
+    else:
+        group.inputs["Mask"].default_value = 1.0
+
+    group.inputs["Hue Cycles"].default_value = float(spec.hue_cycles)
+    group.inputs["Direction"].default_value = float(spec.direction)
+    group.inputs["Strength"].default_value = float(spec.effective_strength)
+    group.inputs["Metallic Only"].default_value = 1.0 if spec.metallic_only else 0.0
+    # Anodized coats (Doppler, Marble Fade) keep more of their base colour than
+    # the Printstream's white pearl, so their spectrum is mixed in a little softer.
+    group.inputs["Saturation"].default_value = 0.68 if spec.style in (composite.ANODIZED, composite.ANODIZED_MULTI, composite.ANODIZED_AIR) else 0.78
+
+    for name, socket in (
+        ("Base Color", group.outputs["Color"]),
+        ("Coat Weight", group.outputs["Coat Weight"]),
+        ("Coat Tint", group.outputs["Coat Tint"]),
+        ("Thin Film Thickness", group.outputs["Thin Film Thickness"]),
+    ):
+        if name not in shader.inputs:
+            continue
+        for link in list(shader.inputs[name].links):
+            tree.links.remove(link)
+        tree.links.new(socket, shader.inputs[name])
+    shader.inputs["Coat Roughness"].default_value = 0.08
+    if "Thin Film IOR" in shader.inputs:
+        shader.inputs["Thin Film IOR"].default_value = 1.45
+    return True
+
+
 def set_images(material: bpy.types.Material, files: dict) -> None:
     """Point a material's colour, surface and (when given) normal textures at the finish's images."""
     tree = material.node_tree
@@ -362,10 +610,12 @@ class FinishJob:
         self._paths: dict[str, Path] = {}
         self._textures: dict = {}
         self._normal: Path | None = None
+        self._pearl_mask: Path | None = None
         self._files = _cached_finish(self.out_dir)
         if self._files is not None:
             self.missing = _stored_missing(self.out_dir)
-            self._phase, self.stage = "apply", "Applying the finish"
+            self._phase, self.stage = "pearl", "Loading shader effects"
+            self._run(self._prepare_pearl)
         else:
             self._run(self._prepare)
 
@@ -408,10 +658,21 @@ class FinishJob:
         _store_missing(self.out_dir, self.missing)
         jobs = _texture_jobs(values)
         normal_path = values.get("g_tNormal")
-        exported = _export_textures(self.session, [values[shader] for shader in jobs.values()] + ([normal_path] if normal_path else []))
+        spec = shaders.pearlescent(values)
+        pearl_mask_path = spec.mask if spec.enabled and spec.masked and spec.mask else ""
+        extra = ([normal_path] if normal_path else []) + ([pearl_mask_path] if pearl_mask_path else [])
+        exported = _export_textures(self.session, [values[shader] for shader in jobs.values()] + extra)
         self._values = values
         self._paths = {name: exported[values[shader]] for name, shader in jobs.items()}
         self._normal = exported[str(normal_path)] if normal_path else None
+        self._pearl_mask = exported[str(pearl_mask_path)] if pearl_mask_path else None
+
+    def _prepare_pearl(self) -> None:
+        """Resolve shader values and any pearlescence mask off the main thread for a cached finish."""
+        values = self.session.finish_values(self.kit, self.body_material, self.seed, self.paint_wear)
+        spec = shaders.pearlescent(values)
+        self._values = values
+        self._pearl_mask = self.session.texture(spec.mask) if spec.enabled and spec.masked and spec.mask else None
 
     def _read_textures(self) -> None:
         self._textures = {name: _pixels(path) for name, path in self._paths.items()}
@@ -443,6 +704,16 @@ class FinishJob:
         painted[BASE_MATERIAL_PROP] = base
         slot.material = painted
         set_images(painted, self._files)
+        # Pearlescence is a render-time layer on top of the composed colour and
+        # surface maps, so it goes on after the images are in place.
+        values = self._values or self.session.finish_values(self.kit, self.body_material, self.seed, self.paint_wear)
+        spec = shaders.pearlescent(values)
+        mask_path = self._pearl_mask
+        if mask_path is None and spec.enabled and spec.masked and spec.mask:
+            mask_path = self.session.texture(spec.mask)
+        mask = _load(mask_path, colour=False) if mask_path is not None else None
+        uv_map = body.data.uv_layers[0].name if body.data.uv_layers else "UVMap"
+        _apply_pearlescence(painted, spec, mask, uv_map)
 
         legacy, current = _bodies(target)
         _show_only(body, legacy if body is current else current)

@@ -23,6 +23,7 @@ out_dir.mkdir(parents=True, exist_ok=True)
 bpy.ops.wm.read_factory_settings(use_empty=True)
 cs2_rigs.register()
 wm = bpy.context.window_manager
+wm.cs2rig_auto_rig = False  # these checks drive the skeleton themselves
 
 assert bpy.ops.cs2rig.refresh() == {"FINISHED"}
 print("SMOKE agents:", len(cs2_rigs._agent_items), "clips:", len(wm.cs2rig_clips))

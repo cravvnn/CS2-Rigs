@@ -26,6 +26,7 @@ out_dir.mkdir(parents=True, exist_ok=True)
 bpy.ops.wm.read_factory_settings(use_empty=True)
 cs2_rigs.register()
 wm = bpy.context.window_manager
+wm.cs2rig_auto_rig = False  # this check builds and removes the rig itself
 context = bpy.context
 scene = context.scene
 
@@ -309,6 +310,68 @@ for eye in ("eyeball_l", "eyeball_r"):
 print("RIG eye tracking error: %.3f deg" % max(track))
 assert max(track) < 0.5
 
+# 9b. Eye world-lock: unlocked follows head yaw, locked stays pinned through head yaw/pitch/pelvis/root.
+reset_controls()
+eye_target = armature.pose.bones["CTL_eye_target"]
+head = armature.pose.bones["CTL_head_0"]
+pelvis = armature.pose.bones["CTL_pelvis"]
+locked_at = eye_target.matrix.translation.copy()
+# Prove unlocked eye target actually rides head Y yaw (left/right turn).
+head.rotation_mode = "XYZ"
+head.rotation_euler = (0.0, math.radians(20.0), 0.0)
+context.view_layer.update()
+unlocked_move = (eye_target.matrix.translation - locked_at).length
+assert unlocked_move > 0.5, f"unlocked eye target barely moved on 20 deg head yaw: {unlocked_move:.4f} m"
+head.rotation_euler = (0.0, 0.0, 0.0)
+context.view_layer.update()
+assert (eye_target.matrix.translation - locked_at).length < 0.0001
+
+assert bpy.ops.cs2rig.set_follow(prop="eye_world_lock", on=True) == {"FINISHED"}
+context.view_layer.update()
+toggle_pop = (eye_target.matrix.translation - locked_at).length
+assert toggle_pop < 0.0001, toggle_pop
+worst_drift = 0.0
+worst_gaze = 0.0
+for euler in (
+    (0.0, math.radians(20.0), 0.0),
+    (0.0, math.radians(-20.0), 0.0),
+    (math.radians(15.0), 0.0, 0.0),
+    (math.radians(-15.0), 0.0, 0.0),
+    (0.0, 0.0, math.radians(20.0)),
+):
+    head.rotation_euler = euler
+    context.view_layer.update()
+    worst_drift = max(worst_drift, (eye_target.matrix.translation - locked_at).length)
+    for eye in ("eyeball_l", "eyeball_r"):
+        pose_bone = armature.pose.bones[eye]
+        gaze = (pose_bone.matrix.to_3x3() @ rest_gaze[eye]).normalized()
+        to_target = (armature.pose.bones["eye_target"].head - pose_bone.head).normalized()
+        worst_gaze = max(worst_gaze, math.degrees(gaze.angle(to_target)))
+pelvis.location = (0.3, 0.2, 0.1)
+context.view_layer.update()
+worst_drift = max(worst_drift, (eye_target.matrix.translation - locked_at).length)
+pelvis.location = (0.0, 0.0, 0.0)
+head.rotation_euler = (0.0, 0.0, 0.0)
+context.view_layer.update()
+# Non-zero armature world position must also toggle on/off without popping.
+saved_loc = armature.location.copy()
+armature.location = Vector((69.76, -20.12, 2.44))
+context.view_layer.update()
+assert bpy.ops.cs2rig.set_follow(prop="eye_world_lock", on=False) == {"FINISHED"}
+context.view_layer.update()
+unlock_pop = (eye_target.matrix.translation - locked_at).length
+assert bpy.ops.cs2rig.set_follow(prop="eye_world_lock", on=True) == {"FINISHED"}
+context.view_layer.update()
+relock_pop = (eye_target.matrix.translation - locked_at).length
+assert bpy.ops.cs2rig.set_follow(prop="eye_world_lock", on=False) == {"FINISHED"}
+armature.location = saved_loc
+context.view_layer.update()
+print(
+    "RIG eye world-lock: unlocked yaw %.3f m, toggle %.4f mm, head/pelvis drift %.4f mm, gaze %.3f deg, unlock %.4f mm, relock %.4f mm"
+    % (unlocked_move, toggle_pop * 1000, worst_drift * 1000, worst_gaze, unlock_pop * 1000, relock_pop * 1000)
+)
+assert toggle_pop < 0.0001 and worst_drift < 0.0001 and worst_gaze < 0.5 and unlock_pop < 0.0001 and relock_pop < 0.0001
+
 # 10. Clip Mode plays the clip raw; Rig Mode takes the pose back without moving it.
 scene.frame_set((scene.frame_start + scene.frame_end) // 2)
 rig.set_clip_mode(armature, True)
@@ -334,14 +397,29 @@ rig.enter_rig_mode(armature)
 # 11. Weapon follow switches move nothing when toggled and carry the follower.
 assert rig.follows(armature) == list(rig.FOLLOWS)
 for prop, (owner_name, leader_name, _label) in rig.FOLLOWS.items():
-    if owner_name.startswith(rig.CTL) and armature[rig.switch_prop("arm", owner_name[-1])] < 0.5:
+    if owner_name == f"{rig.CTL}hand_ik_L" and armature[rig.switch_prop("arm", "L")] < 0.5:
         # the hand control is stale until its arm is under IK; snap first, then measure the toggle
-        rig.snap_ik_to_fk(context, armature, "arm", owner_name[-1])
-    owner, leader = armature.pose.bones[owner_name], armature.pose.bones[leader_name]
+        rig.snap_ik_to_fk(context, armature, "arm", "L")
+    owner = armature.pose.bones[owner_name]
     before = owner.matrix.copy()
     assert bpy.ops.cs2rig.set_follow(prop=prop, on=True) == {"FINISHED"}
     context.view_layer.update()
     shift = (owner.matrix.translation - before.translation).length + rotation_error(owner.matrix, before)
+    if prop == rig.EYE_LOCK_PROP:
+        # The eye lock releases CTL_eye_target from CTL_head_0: no head, pelvis or root control motion may move it.
+        ctl_root = armature.pose.bones["CTL_root_motion"]
+        saved_root = ctl_root.matrix.copy()
+        ctl_root.matrix = ctl_root.matrix @ Matrix.Rotation(math.radians(35), 4, "Y") @ Matrix.Translation((0.1, 0.05, 0.03))
+        context.view_layer.update()
+        drift = (owner.matrix.translation - before.translation).length
+        ctl_root.matrix = saved_root
+        context.view_layer.update()
+        assert bpy.ops.cs2rig.set_follow(prop=prop, on=False) == {"FINISHED"}
+        context.view_layer.update()
+        print("RIG follow %s: shift %.3f, bone drift %.3f mm" % (prop, shift, drift * 1000))
+        assert shift < 0.002 and drift < 0.0001
+        continue
+    leader = armature.pose.bones[leader_name]
     gap = leader.matrix.inverted() @ owner.matrix
     leader.matrix = leader.matrix @ Matrix.Rotation(math.radians(35), 4, "Z") @ Matrix.Translation((0.05, 0.02, 0.0))
     context.view_layer.update()
@@ -350,6 +428,10 @@ for prop, (owner_name, leader_name, _label) in rig.FOLLOWS.items():
     context.view_layer.update()
     print("RIG follow %s: shift %.3f, slip %.3f mm" % (prop, shift, carried.length * 1000))
     assert shift < 0.002 and carried.length < 0.002
+
+# Put the root back after the weapon follow checks moved it.
+armature.pose.bones["root_motion"].matrix_basis.identity()
+context.view_layer.update()
 
 # 12. Duplicate safety: removing the rig from one agent keeps the other's widgets.
 bpy.ops.object.mode_set(mode="OBJECT")

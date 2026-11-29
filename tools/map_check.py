@@ -25,6 +25,7 @@ cs2_rigs.register()
 context = bpy.context
 scene = context.scene
 wm = context.window_manager
+wm.cs2rig_auto_rig = False  # these checks drive the skeleton themselves
 
 assert bpy.ops.cs2rig.refresh() == {"FINISHED"}
 print("MAP maps:", [item[0] for item in cs2_rigs._map_items])

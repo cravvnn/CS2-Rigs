@@ -380,3 +380,152 @@ def test_default_presets_path_uses_localappdata(monkeypatch, tmp_path: Path):
         pytest.skip("LOCALAPPDATA is Windows-only")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     assert lo.default_presets_path() == tmp_path / "cs2-rigs" / "presets.json"
+
+
+def complete_preset(name: str = "Full Phantom") -> lo.LoadoutPreset:
+    return lo.LoadoutPreset(
+        name=name,
+        agent="ctm_fbi/ctm_fbi_variantf",
+        weapon="ak47",
+        finish="gs_ak47_bloodsport",
+        wear=0.15,
+        seed=42,
+        glove_kit="sporty_purple",
+        glove_wear=0.2,
+        glove_seed=7,
+        stickers=(
+            lo.PresetSticker(kit="std_crown_foil", wear=0.1, offset=(-0.12, -0.33), scale=12.5, rotation=15.0),
+            None,
+            None,
+            None,
+            None,
+        ),
+        charm=lo.PresetCharm(name="kc_missinglink_banana", offset=(0.5, -0.25, 1.75), scale=1.35),
+        stattrak=1337,
+        nametag="PHANTOM",
+        holstered=(lo.PresetHolstered(key="awp", slot="primary"),),
+        patches=(
+            lo.PresetPatch(slot=0, name="patch_banana", material="characters/models/ctm_fbi/materials/ctm_fbi_v2_body_variantf.vmat"),
+        ),
+    )
+
+
+def test_preset_roundtrip_complete_loadout(tmp_path: Path):
+    store = lo.PresetStore(tmp_path / "presets.json")
+    preset = complete_preset()
+    store.save(preset)
+    loaded = store.get("Full Phantom")
+    assert loaded == preset
+    assert loaded.charm == lo.PresetCharm(name="kc_missinglink_banana", offset=(0.5, -0.25, 1.75), scale=1.35)
+    assert loaded.stattrak == 1337
+    assert loaded.nametag == "PHANTOM"
+    assert loaded.holstered == (lo.PresetHolstered(key="awp", slot="primary"),)
+    assert loaded.patches == preset.patches
+
+
+def test_preset_writes_the_complete_loadout_keys(tmp_path: Path):
+    store = lo.PresetStore(tmp_path / "presets.json")
+    store.save(complete_preset())
+    data = json.loads((tmp_path / "presets.json").read_text(encoding="utf-8"))["presets"]["Full Phantom"]
+    assert data["charm"] == {"name": "kc_missinglink_banana", "offset": [0.5, -0.25, 1.75], "scale": 1.35}
+    assert data["stattrak"] == 1337
+    assert data["nametag"] == "PHANTOM"
+    assert data["holstered"] == [{"key": "awp", "slot": "primary"}]
+    assert data["patches"] == [
+        {
+            "slot": 0,
+            "name": "patch_banana",
+            "material": "characters/models/ctm_fbi/materials/ctm_fbi_v2_body_variantf.vmat",
+        }
+    ]
+    # The 0.5.0 keys are untouched, so an older build reads the file the same way.
+    assert data["stickers"][0]["kit"] == "std_crown_foil"
+    assert data["gloves"] == {"kit": "sporty_purple", "wear": 0.2, "seed": 7}
+
+
+def test_preset_reads_a_v050_file_without_new_fields(tmp_path: Path):
+    path = tmp_path / "presets.json"
+    old = {
+        "version": 1,
+        "presets": {
+            "Old Bloodsport": {
+                "agent": "ctm_sas/ctm_sas",
+                "weapon": "ak47",
+                "finish": "gs_ak47_bloodsport",
+                "wear": 0.15,
+                "seed": 42,
+                "gloves": {"kit": "sporty_purple", "wear": 0.2, "seed": 7},
+                "stickers": [
+                    {"kit": "std_crown_foil", "wear": 0.1, "offset": [-0.12, -0.33], "scale": 12.5, "rotation": 15.0},
+                    None,
+                    None,
+                    None,
+                    None,
+                ],
+            }
+        },
+    }
+    path.write_text(json.dumps(old), encoding="utf-8")
+    preset = lo.PresetStore(path).get("Old Bloodsport")
+    assert preset is not None
+    assert preset.weapon == "ak47" and preset.wear == 0.15
+    assert preset.charm is None and preset.stattrak is None and preset.nametag is None
+    assert preset.holstered == () and preset.patches == ()
+
+
+def test_preset_from_dict_tolerates_bad_complete_fields():
+    preset = lo.LoadoutPreset.from_dict(
+        "Bad rows",
+        {
+            "charm": "not a dict",
+            "stattrak": "many",
+            "nametag": 123,
+            "holstered": [{"key": ""}, {"slot": "primary"}, {"key": "awp", "slot": "primary"}],
+            "patches": [
+                {"name": "patch_banana", "slot": "zero"},
+                {"name": "patch_banana", "slot": 9},
+                {"name": "", "slot": 0},
+                {"name": "patch_boss", "slot": 1},
+            ],
+        },
+    )
+    assert preset.charm is None
+    assert preset.stattrak is None
+    assert preset.nametag == "123"
+    assert preset.holstered == (lo.PresetHolstered(key="awp", slot="primary"),)
+    assert preset.patches == (lo.PresetPatch(slot=1, name="patch_boss"),)
+
+
+def test_preset_clamps_complete_fields():
+    preset = lo.LoadoutPreset(
+        name="Loud",
+        stattrak=10_000_000,
+        nametag="a name tag longer than twenty characters",
+        holstered=(lo.PresetHolstered(key="awp", slot="back"),),
+        patches=(
+            lo.PresetPatch(slot=-1, name="patch_banana"),
+            lo.PresetPatch(slot=3, name="patch_banana"),
+            lo.PresetPatch(slot=0, name=""),
+            lo.PresetPatch(slot=2, name="patch_boss"),
+        ),
+    )
+    assert preset.stattrak == lo.MAX_KILLS
+    assert preset.nametag == "a name tag longer th"
+    assert preset.holstered == ()
+    assert preset.patches == (lo.PresetPatch(slot=2, name="patch_boss"),)
+
+
+def test_charm_and_patch_helpers_ignore_partial_rows():
+    assert lo.PresetCharm.from_dict({"name": "kc", "offset": [1, 2]}) == lo.PresetCharm(name="kc")
+    assert lo.PresetPatch.from_dict({"slot": "1", "name": "patch_boss"}) == lo.PresetPatch(slot=1, name="patch_boss")
+
+
+def test_preset_clamps_charm_placement():
+    preset = lo.LoadoutPreset(
+        name="Loud charm",
+        charm=lo.PresetCharm(name="kc", offset=(9.0, -9.0, 2.0), scale=99.0),
+    )
+    assert preset.charm == lo.PresetCharm(name="kc", offset=(5.0, -5.0, 2.0), scale=5.0)
+    assert lo.PresetCharm.from_dict({"name": "kc", "offset": [1, 2, 3], "scale": "x"}) == lo.PresetCharm(
+        name="kc", offset=(1.0, 2.0, 3.0), scale=1.0
+    )

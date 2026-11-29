@@ -6,7 +6,7 @@ The rig itself (``cs2_rigs/rig.py``) builds these names onto a real skeleton.
 
 from __future__ import annotations
 
-RIG_VERSION = 4
+RIG_VERSION = 5
 RIG_VERSION_PROP = "cs2rig_rig_version"
 CLIP_PROP = "cs2rig_clip"  # must match core.targets.CLIP_KEY_PROP
 PROP_IK = "ik_fk"
@@ -76,7 +76,12 @@ for _side in SIDES:
 FOLLOWS = {
     "weapon_in_hand": ("wpn", "hand_R", "Weapon Follows Right Hand"),
     "hand_L_on_weapon": (f"{CTL}hand_ik_L", "wpn", "Left Hand Follows Weapon"),
+    # The eye target's lock is to the armature object itself: an empty target bone,
+    # so the lock holds however the head or root bone moves.
+    "eye_world_lock": (f"{CTL}eye_target", "", "Eye Target Locked to World"),
 }
+
+EYE_LOCK_PROP = "eye_world_lock"
 
 # (twist bone, bone whose twist it shares, share of that twist). A negative
 # share undoes part of the parent's own twist. The game's weights are not in

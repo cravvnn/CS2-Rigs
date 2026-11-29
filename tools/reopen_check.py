@@ -56,6 +56,7 @@ if old_file is not None:
 bpy.ops.wm.read_factory_settings(use_empty=True)
 start()
 wm = bpy.context.window_manager
+wm.cs2rig_auto_rig = False  # these checks drive the skeleton themselves
 wm.cs2rig_agent = "ctm_sas/ctm_sas"
 assert bpy.ops.cs2rig.import_agent() == {"FINISHED"}
 wm.cs2rig_weapon = "ak47"

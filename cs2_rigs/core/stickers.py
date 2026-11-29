@@ -29,6 +29,11 @@ SCRATCHES_VTEX = "materials/default/stickers/sticker_default_scratches_psd_a9ad1
 DEFAULT_HOLO_SPECTRUM = "materials/default/stickers/default_holospectrum_tga_e12c79bd.vtex"
 DEFAULT_HOLO_MASK = "materials/default/stickers/default_holomask_tga_daef1ed1.vtex"
 DEFAULT_NORMAL_ROUGHNESS = "materials/default/default_normal_tga_4c6e7391.vtex"
+DEFAULT_GLITTER_NORMAL = "materials/default/stickers/squares_glitter_normal_tga_25145674.vtex"
+GLITTER_SCALE_MIN = 0.05
+GLITTER_SCALE_MAX = 8.0
+SFX_BOOST_MIN = 0.0
+SFX_BOOST_MAX = 4.0
 
 _GRAFFITI_MARKERS = ("spray_", "_graffiti")
 _KEYVALUE_TEXT_RE = re.compile(r'm_keyValueText\s*=\s*"""(.*?)"""', re.S)
@@ -431,25 +436,88 @@ def remap_stickers_for_body(
     return remapped
 
 
-def sticker_material_spec(vmat_values: dict) -> dict:
-    """Normalize a sticker .vmat_c value dict into explicit texture paths, flags, and scalars."""
+def _sticker_flag(values: dict, name: str, default: bool = False) -> bool:
+    value = values.get(name)
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "off", "no")
+    try:
+        return bool(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _sticker_number(values: dict, name: str, default: float) -> float:
+    value = values.get(name, default)
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def sticker_finish_kind(spec: dict) -> str:
+    """The sticker kind a parsed material behaves as.
+
+    The game stores no dedicated lenticular switch: every lenticular sticker is
+    a holographic one whose material path (or catalogue label) names it. Gold
+    and foil both use the metallic path; the label tells them apart.
+    """
+    if spec.get("is_gold"):
+        return "Gold"
+    if spec.get("is_glitter"):
+        return "Glitter"
+    if spec.get("is_lenticular"):
+        return "Lenticular"
+    if spec.get("is_holo"):
+        return "Holo"
+    if spec.get("is_metallic"):
+        return "Foil"
+    return "Paper"
+
+
+def sticker_material_spec(vmat_values: dict, material: str = "", label: str = "") -> dict:
+    """Normalize a sticker .vmat_c value dict into explicit texture paths, flags, and scalars.
+
+    `material` and `label` are the sticker's catalogue paths, used only for the
+    lenticular and gold kinds, which the material itself does not flag.
+    """
     tint = vmat_values.get("g_vColorTintSticker0", (1.0, 1.0, 1.0))
     if not isinstance(tint, (list, tuple)) or len(tint) < 3:
         tint = (1.0, 1.0, 1.0)
     wear_bias = _pair(vmat_values.get("g_vWearBiasSticker0"), (1.0, 1.0))
+    low_material = material.lower()
+    low_label = label.lower()
+    is_glitter = _sticker_flag(vmat_values, "g_bGlitterSticker0")
+    is_holo = _sticker_flag(vmat_values, "g_bHolographicSticker0")
+    is_metallic = _sticker_flag(vmat_values, "g_bMetallicSticker0")
+    is_lenticular = "lenticular" in low_material or "(lenticular)" in low_label
+    is_gold = (not is_lenticular) and ("(gold)" in low_label or low_material.endswith("_gold"))
     return {
         "albedo": str(vmat_values.get("g_tSticker0", "")),
         "normal_roughness": str(vmat_values.get("g_tNormalRoughnessSticker0") or DEFAULT_NORMAL_ROUGHNESS),
         "sfx_mask": str(vmat_values.get("g_tSfxMaskSticker0") or DEFAULT_HOLO_MASK),
         "holo_spectrum": str(vmat_values.get("g_tHoloSpectrumSticker0") or DEFAULT_HOLO_SPECTRUM),
-        "is_metallic": bool(vmat_values.get("g_bMetallicSticker0", 0)),
-        "is_holo": bool(vmat_values.get("g_bHolographicSticker0", 0)),
-        "is_glitter": bool(vmat_values.get("g_bGlitterSticker0", 0)),
-        "paper_backing": bool(vmat_values.get("g_bPaperBackingSticker0", 0)),
-        "preserve_roughness": bool(vmat_values.get("g_bPreserveRoughnessSticker0", 0)),
-        "clamp_spectrum_v": bool(vmat_values.get("g_bClampSpectrumVSticker0", 1)),
+        "glitter_normal": str(vmat_values.get("g_tGlitterNormalSticker0") or DEFAULT_GLITTER_NORMAL),
+        "is_metallic": is_metallic,
+        "is_holo": is_holo,
+        "is_glitter": is_glitter,
+        "is_lenticular": is_lenticular,
+        "is_gold": is_gold,
+        "paper_backing": _sticker_flag(vmat_values, "g_bPaperBackingSticker0"),
+        "preserve_roughness": _sticker_flag(vmat_values, "g_bPreserveRoughnessSticker0"),
+        "clamp_spectrum_v": _sticker_flag(vmat_values, "g_bClampSpectrumVSticker0", True),
+        "automatic_pbr": _sticker_flag(vmat_values, "g_bAutomaticPBRColorFittingSticker0"),
+        "legacy_tint_multiply": _sticker_flag(vmat_values, "g_bLegacyTintMultiplySticker0"),
+        "foil_uses_glitter_mask": _sticker_flag(vmat_values, "g_bFoilUsingGlitterMaskSticker0"),
+        "self_illum": _sticker_flag(vmat_values, "g_bSelfIllumSticker0"),
         "color_tint": (float(tint[0]), float(tint[1]), float(tint[2])),
-        "color_boost": float(vmat_values.get("g_flColorBoostSticker0", 1.0)),
+        "color_boost": _sticker_number(vmat_values, "g_flColorBoostSticker0", 1.0),
+        "sfx_color_boost": min(max(_sticker_number(vmat_values, "g_flSfxColorBoostSticker0", 1.0), SFX_BOOST_MIN), SFX_BOOST_MAX),
+        "tint_saturate": min(max(_sticker_number(vmat_values, "g_flTintSaturateSticker0", 1.0), 0.0), 2.0),
+        "glitter_scale": min(max(_sticker_number(vmat_values, "g_flGlitterScaleSticker0", 1.0), GLITTER_SCALE_MIN), GLITTER_SCALE_MAX),
         "wear_bias": wear_bias,
         "wear_scratches": float(vmat_values.get("g_fWearScratchesSticker0", 1.0)),
     }

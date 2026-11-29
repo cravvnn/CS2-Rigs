@@ -22,6 +22,7 @@ wear = float(args[5]) if len(args) > 5 else 0.0
 bpy.ops.wm.read_factory_settings(use_empty=True)
 cs2_rigs.register()
 wm = bpy.context.window_manager
+wm.cs2rig_auto_rig = False  # these checks drive the skeleton themselves
 scene = bpy.context.scene
 
 assert bpy.ops.cs2rig.refresh() == {"FINISHED"}

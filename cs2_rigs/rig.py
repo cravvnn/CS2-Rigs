@@ -64,6 +64,7 @@ FOLLOWS = rigdata.FOLLOWS
 TWISTS = rigdata.TWISTS
 LIMBS = rigdata.LIMBS
 EYE_TARGET = rigdata.EYE_TARGET
+EYE_LOCK_PROP = rigdata.EYE_LOCK_PROP
 BLINK_KEY = rigdata.BLINK_KEY
 switch_prop = rigdata.switch_prop
 limb_bones = rigdata.limb_bones
@@ -467,7 +468,10 @@ def build(ob, ik_default=True, make_widgets=True):
 
     # --- eyes -------------------------------------------------------------- #
     if EYE_TARGET in heads:
-        ctl(f"CTL_{EYE_TARGET}", heads[EYE_TARGET], heads[EYE_TARGET] + FORWARD * 0.10, CTL + "head_0")
+        # Unparented at rest; a CHILD_OF(CTL_head_0) constraint driven by
+        # (1 - eye_world_lock) makes it follow the head normally and stay locked
+        # in place with zero drift when eye_world_lock is switched on.
+        ctl(f"CTL_{EYE_TARGET}", heads[EYE_TARGET], heads[EYE_TARGET] + FORWARD * 0.10, None)
 
     for eye_side in rigdata.EYES:
         eye = f"eyeball_{eye_side}"
@@ -609,8 +613,24 @@ def build(ob, ik_default=True, make_widgets=True):
         except Exception as exc:  # pragma: no cover
             print(f"[cs2rig] mirror driver failed on {control_name}: {exc}")
 
+    eye_follow_constraint = None
     for prop, (owner_name, target_name, label) in FOLLOWS.items():
-        if owner_name not in pose_bones or target_name not in pose_bones:
+        if owner_name not in pose_bones:
+            continue
+        if prop == EYE_LOCK_PROP:
+            head_ctl = CTL + "head_0"
+            if head_ctl not in pose_bones:
+                continue
+            _switch_ui(ob, prop, label, 0.0)
+            constraint = pose_bones[owner_name].constraints.new("CHILD_OF")
+            constraint.name = PARENT_CONSTRAINT
+            constraint.target = ob
+            constraint.subtarget = head_ctl
+            path = f'pose.bones["{owner_name}"].constraints["{PARENT_CONSTRAINT}"].influence'
+            _drive(ob, path, prop, "1.0 - ik")
+            eye_follow_constraint = (constraint, head_ctl)
+            continue
+        if target_name not in pose_bones:
             continue
         _switch_ui(ob, prop, label, 0.0)
         constraint = pose_bones[owner_name].constraints.new("CHILD_OF")
@@ -622,6 +642,11 @@ def build(ob, ik_default=True, make_widgets=True):
 
     ob.update_tag()
     bpy.context.view_layer.update()
+    if eye_follow_constraint is not None:
+        constraint, head_ctl = eye_follow_constraint
+        constraint.inverse_matrix = pose_bones[head_ctl].matrix.inverted()
+        ob.update_tag()
+        bpy.context.view_layer.update()
 
     # --- twist distribution ------------------------------------------------- #
     _add_twists(ob)
@@ -697,6 +722,8 @@ def _solve_poles(ob, ik_chain):
 
         coarse = min(range(-180, 180, 10), key=error)
         fine = min((coarse + i * 0.25 for i in range(-40, 41)), key=error)
+        # A second, narrow pass takes the grid quantisation out of the rest pose.
+        fine = min((fine + i * 0.03 for i in range(-7, 8)), key=error)
         solver.pole_angle = math.radians(fine)
         target.matrix = saved
         view_layer.update()
@@ -903,16 +930,39 @@ def clip_mode(ob) -> bool:
     return bool(ob and ob.get(PROP_CLIP, False))
 
 
+def _refresh_follows(ob) -> None:
+    """Keep every switched-on follow where it is after the constraints come back."""
+    pose_bones = ob.pose.bones
+    for prop, (owner_name, target_name, _label) in FOLLOWS.items():
+        if prop == EYE_LOCK_PROP:
+            # CTL_eye_target's head-follow constraint already rides CTL_head_0
+            # from its own offset; overwriting its inverse after capture_pose
+            # would pull the rest gaze off-axis whenever the head is reset.
+            continue
+        if ob.get(prop, 0.0) < 0.5:
+            continue
+        if owner_name not in pose_bones or target_name not in pose_bones:
+            continue
+        constraint = pose_bones[owner_name].constraints.get(PARENT_CONSTRAINT)
+        if constraint is not None:
+            constraint.inverse_matrix = pose_bones[target_name].matrix.inverted()
+
+
 def set_clip_mode(ob, clip) -> None:
     """Mute every rig constraint so imported game clips play untouched.
 
     Also hands the eye-look morphs back to the game: in rig mode they are
     muted because the eyeball bones drive the gaze, in clip mode they are live
-    again so the clip's own eye animation shows.
+    again so the clip's own eye animation shows. The follow switches are muted
+    too: a weapon or hand that is still following a control would otherwise be
+    pulled away from the clip's own pose. Their state is kept, so Rig Mode
+    hands them back exactly as they were.
     """
+    if not clip:
+        _refresh_follows(ob)
     for pose_bone in ob.pose.bones:
         for constraint in pose_bone.constraints:
-            if constraint.name.startswith(RIG_CON):
+            if constraint.name.startswith(RIG_CON) or constraint.name == PARENT_CONSTRAINT:
                 constraint.mute = bool(clip)
     set_eye_look_keys(ob, not clip)
     ob[PROP_CLIP] = bool(clip)
@@ -929,7 +979,7 @@ def _depth(pose_bone) -> int:
     return len(pose_bone.parent_recursive)
 
 
-def _has_active_clip(ob) -> bool:
+def has_active_clip(ob) -> bool:
     """True when the armature has a live CS2 game clip on its action or NLA tracks."""
     animation = ob.animation_data
     if animation is None:
@@ -944,6 +994,9 @@ def _has_active_clip(ob) -> bool:
             if not strip.mute and strip.action is not None and strip.action.get(rigdata.CLIP_PROP):
                 return True
     return False
+
+
+_has_active_clip = has_active_clip  # the 0.5.0 internal name
 
 
 def capture_pose(ob) -> int:
@@ -1069,6 +1122,24 @@ def set_follow(context, armature, prop, on) -> None:
     """Make one bone follow another, or let it go, without moving it."""
     owner_name, target_name, _label = FOLLOWS[prop]
     pose_bones = armature.pose.bones
+    if prop == EYE_LOCK_PROP:
+        # CTL_eye_target is unparented and follows CTL_head_0 via CHILD_OF when
+        # eye_world_lock == 0.0 (influence = 1 - ik). Turning lock ON sets
+        # influence = 0.0 so no head, spine, pelvis or root bone motion moves it.
+        head_ctl = CTL + "head_0"
+        owner, target = pose_bones[owner_name], pose_bones[head_ctl]
+        kept = owner.matrix.copy()
+        constraint = owner.constraints.get(PARENT_CONSTRAINT)
+        if constraint is None:
+            raise RuntimeError(f"{owner_name} has no world lock constraint")
+        if not on:
+            constraint.inverse_matrix = target.matrix.inverted()
+        armature[prop] = 1.0 if on else 0.0
+        armature.update_tag()
+        context.view_layer.update()
+        owner.matrix = kept
+        context.view_layer.update()
+        return
     owner, target = pose_bones[owner_name], pose_bones[target_name]
     if on and owner_name == f"{CTL}hand_ik_L":
         # The hand control only matters under IK; bring it onto the hand first.
@@ -1080,13 +1151,30 @@ def set_follow(context, armature, prop, on) -> None:
         raise RuntimeError(f"{owner_name} has no follow constraint")
     if on:
         # Start following from where both bones are now.
-        constraint.inverse_matrix = (armature.matrix_world @ target.matrix).inverted()
+        constraint.inverse_matrix = target.matrix.inverted()
     armature[prop] = 1.0 if on else 0.0
     armature.update_tag()
     context.view_layer.update()
     if not on:
         owner.matrix = kept
         context.view_layer.update()
+
+
+def eye_world_lock(armature) -> bool:
+    """True when the eye target is pinned in place instead of riding the head."""
+    return bool(armature.get(EYE_LOCK_PROP, 0.0) >= 0.5)
+
+
+def set_eye_world_lock(context, armature, on) -> None:
+    """Pin the eye target where it is while the head turns, or hand it back to the head.
+
+    Turning it on releases the head constraint while preserving the target's
+    position, so nothing moves; turning it off re-attaches the target to the
+    head from where both bones are now, so nothing moves either.
+    """
+    if EYE_LOCK_PROP not in armature.keys():
+        raise RuntimeError(f"{armature.name} has no eye target to lock.")
+    set_follow(context, armature, EYE_LOCK_PROP, on)
 
 
 # --------------------------------------------------------------------------- #

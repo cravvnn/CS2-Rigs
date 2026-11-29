@@ -56,8 +56,13 @@ def test_follow_switches_use_bones_the_rig_has():
     assert rigdata.FOLLOWS["weapon_in_hand"][1] == "hand_R"
     assert rigdata.FOLLOWS["hand_L_on_weapon"][0] == "CTL_hand_ik_L"
     assert rigdata.FOLLOWS["hand_L_on_weapon"][1] == "wpn"
-    for _prop, (owner, target, label) in rigdata.FOLLOWS.items():
-        assert owner and target and label
+    assert rigdata.FOLLOWS["eye_world_lock"][0] == "CTL_eye_target"
+    assert rigdata.FOLLOWS["eye_world_lock"][1] == ""
+    assert rigdata.FOLLOWS["eye_world_lock"][2] == "Eye Target Locked to World"
+    for prop, (owner, target, label) in rigdata.FOLLOWS.items():
+        assert owner and label
+        if prop != rigdata.EYE_LOCK_PROP:
+            assert target
 
 
 def test_chains_reference_game_bones_only():
@@ -91,7 +96,8 @@ def test_clip_property_matches_the_importer():
 
 
 def test_version_and_switch_constants():
-    assert rigdata.RIG_VERSION == 4
+    assert rigdata.RIG_VERSION == 5
     assert rigdata.RIG_VERSION_PROP == "cs2rig_rig_version"
     assert rigdata.SWITCHES == ("ik_arm_L", "ik_arm_R", "ik_leg_L", "ik_leg_R")
     assert "hand_L_on_weapon" in rigdata.FOLLOWS
+    assert rigdata.EYE_LOCK_PROP == "eye_world_lock"

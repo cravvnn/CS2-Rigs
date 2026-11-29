@@ -12,6 +12,7 @@ import bpy
 from mathutils import Matrix
 
 from . import eyes
+from . import fp_rig
 from . import rig
 from .core import catalog as catalog_mod
 from .core import clipdata
@@ -132,7 +133,9 @@ def _assign_action(armature: bpy.types.Object, action: bpy.types.Action) -> None
 
 def _enter_clip_mode(armature: bpy.types.Object) -> None:
     """Let a game clip play on the raw skeleton instead of fighting the control rig."""
-    if rig.has_rig(armature):
+    if fp_rig.has_rig(armature):
+        fp_rig.set_clip_mode(armature, True)
+    elif rig.has_rig(armature):
         rig.set_clip_mode(armature, True)
 
 
@@ -536,24 +539,30 @@ def load_weapon_clip(context: bpy.types.Context, session: Session, armature: bpy
     """Play the agent's clip on the held weapon's own bones: slides, bolts, magazines, knife blades.
 
     The weapon's previous clip comes off first, so a clip with no tracks for this
-    weapon leaves it in its rest pose rather than in the last clip's.
+    weapon leaves it in its rest pose rather than in the last clip's. A weapon
+    with part controls goes to Clip Mode while its clip plays, so the clip owns
+    every part; without an active clip or NLA strip the controls stay live.
     """
+    from . import weapon_rig
+
     root = held_weapon_root(armature)
     if root is None or root.type != "ARMATURE":
         return None
     if root.animation_data:
         root.animation_data.action = None
-    for bone in root.pose.bones:
-        bone.matrix_basis.identity()
     agent_action = armature.animation_data.action if armature.animation_data else None
     clip = agent_action.get(CLIP_KEY_PROP) if agent_action else None
     weapon = next((w for w in catalog_mod.catalog_weapons(session.catalog()) if w.key == root[WEAPON_KEY_PROP]), None)
-    if not clip or weapon is None:
-        return None
-    action = _weapon_clip_action(context, session, weapon, clip)
+    action = _weapon_clip_action(context, session, weapon, clip) if (clip and weapon is not None) else None
+    has_clip = action is not None or weapon_rig._has_active_clip(root)
+    for bone in root.pose.bones:
+        if not has_clip and (bone.name.startswith(weapon_rig.CTL) or bone.name.startswith(weapon_rig.MCH)):
+            continue
+        bone.matrix_basis.identity()
     if action is not None:
         # A weapon track may hold one key for the whole clip; keep the clip's length.
         action.use_frame_range = True
         action.frame_start, action.frame_end = agent_action.frame_range
         _assign_action(root, action)
+    weapon_rig.set_clip_mode(root, has_clip)
     return action

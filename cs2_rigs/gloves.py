@@ -3,7 +3,8 @@
 Every agent carries its default gloves as part of its model. A glove finish
 belongs to a glove model, so applying one hides the default gloves and puts the
 glove model's mesh on the agent's own skeleton. The finish's colour and surface
-textures are composed from the game's glove shader inputs, once for each hand.
+textures are composed from the game's glove shader inputs, once for each hand,
+and the cloth parts get the sheen, coat and anisotropy their materials ask for.
 """
 
 from __future__ import annotations
@@ -309,17 +310,39 @@ class GloveJob:
         return True
 
 
-def _set_sheen(material: bpy.types.Material, path) -> None:
-    """Give the cloth parts of a glove the game's sheen.
+def _set_anisotropy(material: bpy.types.Material, spec: gloves_mod.Sheen, uv_map: str = "UVMap") -> None:
+    """Wire anisotropic gloss and its UV tangent on any glove finish that asks for it."""
+    if spec.anisotropy <= 0.01:
+        return
+    tree = material.node_tree
+    shader = paint._principled(material)
+    if shader is None or tree is None or "Anisotropic" not in shader.inputs:
+        return
+    shader.inputs["Anisotropic"].default_value = float(spec.anisotropy)
+    tangent = tree.nodes.new("ShaderNodeTangent")
+    tangent.direction_type = "UV_MAP"
+    tangent.uv_map = uv_map
+    tangent.location = (shader.location.x - 300, shader.location.y - 350)
+    tree.links.new(tangent.outputs["Tangent"], shader.inputs["Tangent"])
+
+
+def _set_sheen(material: bpy.types.Material, path, spec: gloves_mod.Sheen, uv_map: str = "UVMap") -> None:
+    """Give the cloth parts of a glove the game's sheen, coat and anisotropy.
 
     The game's cloth shading swaps the usual specular for a soft sheen where the
     cloth mask is set. Principled BSDF's sheen is the same kind of lobe, so the
-    mask drives its weight and turns the usual specular down to match.
+    mask drives its weight and turns the usual specular down to match. The same
+    mask carries the finish's subtle coat, and its real `F_ANISOTROPIC_GLOSS` /
+    layer anisotropy values drive a soft directional highlight on the textile
+    without touching leather or rubber.
     """
     tree = material.node_tree
     shader = paint._principled(material)
-    if shader is None:
+    if shader is None or tree is None:
         return
+    old = tree.nodes.get(SHEEN_NODE)
+    if old is not None:
+        tree.nodes.remove(old)
     image = bpy.data.images.load(str(path), check_existing=True)
     image.colorspace_settings.name = "Non-Color"
     image.alpha_mode = "CHANNEL_PACKED"
@@ -333,23 +356,47 @@ def _set_sheen(material: bpy.types.Material, path) -> None:
     if colour is not None:
         for link in colour.inputs["Vector"].links:
             tree.links.new(link.from_socket, node.inputs["Vector"])
+
+    def math_node(op: str, x, y=None):
+        maths = tree.nodes.new("ShaderNodeMath")
+        maths.operation = op
+        maths.location = (node.location.x + 300, node.location.y + 150)
+        for index, value in enumerate((x, y)):
+            if value is None:
+                continue
+            if isinstance(value, (int, float)):
+                maths.inputs[index].default_value = float(value)
+            else:
+                tree.links.new(value, maths.inputs[index])
+        return maths.outputs[0]
+
     tree.links.new(node.outputs["Color"], shader.inputs["Sheen Tint"])
-    tree.links.new(node.outputs["Alpha"], shader.inputs["Sheen Weight"])
+    weight = node.outputs["Alpha"] if spec.weight >= 0.999 else math_node("MULTIPLY", node.outputs["Alpha"], spec.weight)
+    tree.links.new(weight, shader.inputs["Sheen Weight"])
     for link in shader.inputs["Roughness"].links:
         # The game's sheen uses roughness squared, as Blender's sheen roughness does.
         squared = tree.nodes.new("ShaderNodeMath")
         squared.operation = "MULTIPLY"
-        squared.location = (node.location.x + 300, node.location.y + 150)
+        squared.location = (node.location.x + 300, node.location.y + 300)
         tree.links.new(link.from_socket, squared.inputs[0])
         tree.links.new(link.from_socket, squared.inputs[1])
         tree.links.new(squared.outputs["Value"], shader.inputs["Sheen Roughness"])
+    # (1 - cloth) * level: the usual specular fades out on cloth.
     specular = tree.nodes.new("ShaderNodeMath")
-    specular.operation = "MULTIPLY_ADD"  # (1 - cloth) * level: the usual specular fades out on cloth
+    specular.operation = "MULTIPLY_ADD"
     specular.location = (node.location.x + 300, node.location.y - 150)
     specular.inputs[1].default_value = -shader.inputs["Specular IOR Level"].default_value
     specular.inputs[2].default_value = shader.inputs["Specular IOR Level"].default_value
     tree.links.new(node.outputs["Alpha"], specular.inputs[0])
     tree.links.new(specular.outputs["Value"], shader.inputs["Specular IOR Level"])
+
+    _set_anisotropy(material, spec, uv_map)
+
+    if spec.coat > 0.0005 and "Coat Weight" in shader.inputs:
+        coat = math_node("MULTIPLY", node.outputs["Alpha"], spec.coat)
+        tree.links.new(coat, shader.inputs["Coat Weight"])
+        shader.inputs["Coat Roughness"].default_value = float(spec.coat_roughness)
+        tree.links.new(node.outputs["Color"], shader.inputs["Coat Tint"])
 
 
 def _put_on(context: bpy.types.Context, session: Session, armature: bpy.types.Object, kit: skins_mod.PaintKit, glb: Path, wear: float, seed: int) -> None:
@@ -366,11 +413,16 @@ def _put_on(context: bpy.types.Context, session: Session, armature: bpy.types.Ob
             for slot in mesh.material_slots
             if slot.material is not None and (name := paint._game_material(slot.material)).endswith(("_left.vmat", "_right.vmat"))
         }
+        uv_map = mesh.data.uv_layers[0].name if mesh.data.uv_layers else "UVMap"
         for material, left in hands.items():
             files, sheen = _hand_files(session, kit, left, wear, seed)
             paint.set_images(material, files)
+            values = session.glove_values(kit, left, seed, round(wear, 3))
+            spec = gloves_mod.shader_sheen(values)
             if sheen.is_file():
-                _set_sheen(material, sheen)
+                _set_sheen(material, sheen, spec, uv_map)
+            elif spec.anisotropy > 0.01:
+                _set_anisotropy(material, spec, uv_map)
             material.name = f"{material.name}.{kit.name}"
         if importer.is_viewmodel_arms(armature):
             from . import viewmodel

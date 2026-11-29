@@ -16,7 +16,7 @@ from bpy_extras.io_utils import ImportHelper
 
 from . import attachments as attachment_mod
 from . import campath as campath_mod
-from . import clip_browser, clip_previews, eyes, gloves, hdri, importer, loadouts, mapnav, maps, nla, paint, rig, session, stickers, studio, updater, viewmodel
+from . import clip_browser, clip_previews, eyes, fp_rig, gloves, hdri, importer, loadouts, mapcrop as mapcrop_mod, mapnav, maps, nla, paint, patches, props as props_mod, rig, session, stickers, studio, updater, viewmodel, weapon_rig
 from .core import attachments as attachments_core
 from .core import cache as cache_mod
 from .core import campath as campath_core
@@ -25,8 +25,11 @@ from .core import hdri as hdri_core
 from .core import log as log_mod
 from .core import catalog as catalog_mod
 from .core import gloves as gloves_mod
+from .core import mapcrop as crop_core
 from .core import nla as nla_core
+from .core import patches as patches_core
 from .core import proc
+from .core import props as props_core
 from .core import skins as skins_mod
 from .core import stickers as stickers_mod
 from .core import studio as studio_core
@@ -52,8 +55,16 @@ _stickers_by_material: dict[str, stickers_mod.StickerKit] = {}
 _sticker_search_by_material: dict[str, str] = {}
 _charms_by_search: dict[str, attachments_core.Charm] = {}
 _charms: list[attachments_core.Charm] = []
+_patches_by_search: dict[str, patches_core.PatchKit] = {}
+_patches: list[patches_core.PatchKit] = []
+_patch_slot_items: list[tuple[str, str, str]] = []
+_patch_slot_cache: dict[tuple[str, tuple[str, ...]], list[tuple[str, str, str]]] = {}
+_NO_PATCH_SLOTS: list[tuple[str, str, str]] = [
+    ("NONE", "No patch slots", "The selected agent's outfit has no patch slots")
+]
 _hdri_items: list[tuple[str, str, str]] = []
 _hdri_skies: dict[str, hdri_core.Skybox] = {}
+_prop_items: list[tuple[str, str, str]] = []
 _map_job: maps.BuildJob | None = None
 _preview_job: clip_previews.PreviewJob | None = None
 _glove_job: gloves.GloveJob | None = None
@@ -64,6 +75,7 @@ _syncing_pov = False
 _syncing_sticker = False
 _syncing_attachment = False
 _syncing_hdri = False
+_syncing_prop = False
 _sticker_slot_items: list[tuple[str, str, str]] = [
     (str(i), f"Slot {i + 1}", f"Weapon sticker slot {i + 1}")
     for i in range(stickers_mod.MAX_SLOTS)
@@ -123,6 +135,80 @@ def _fill_charms(context: bpy.types.Context, charm_list: list[attachments_core.C
         display = f"{charm.label} [{charm.id}]" if label_counts[charm.label] > 1 else charm.label
         _charms_by_search[display] = charm
         coll.add().name = display
+
+
+def _fill_patches(context: bpy.types.Context, patch_list: list[patches_core.PatchKit]) -> None:
+    """Populate the searchable agent patch collection for prop_search."""
+    wm = context.window_manager
+    coll = wm.cs2rig_patches
+    coll.clear()
+    _patches_by_search.clear()
+    _patches[:] = patch_list
+    label_counts: dict[str, int] = {}
+    for patch in patch_list:
+        label_counts[patch.label] = label_counts.get(patch.label, 0) + 1
+    for patch in patch_list:
+        display = f"{patch.label} [{patch.id}]" if label_counts[patch.label] > 1 else patch.label
+        _patches_by_search[display] = patch
+        coll.add().name = display
+
+
+def _patch_search_name(name: str) -> str:
+    for search, candidate in _patches_by_search.items():
+        if candidate.name == name:
+            return search
+    return name
+
+
+def _agent_material_signature(agent: bpy.types.Object) -> tuple[str, ...]:
+    paths: list[str] = []
+    for obj in [agent, *agent.children_recursive]:
+        if obj.type != "MESH" or obj.data is None:
+            continue
+        for slot in obj.material_slots:
+            mat = slot.material
+            if mat is None:
+                continue
+            vmat = mat.get("vmat") or mat.name
+            paths.append(str(vmat))
+    return tuple(paths)
+
+
+def _patch_slots_for(context: bpy.types.Context) -> list[tuple[str, str, str]]:
+    """The active agent's own patch slots, cached and kept alive for Blender's RNA."""
+    if context is None:
+        return []
+    try:
+        agent = importer.find_agent_armature(context)
+        if agent is None:
+            return []
+        key = (importer.instance_id(agent) or agent.name, _agent_material_signature(agent))
+        cached = _patch_slot_cache.get(key)
+        if cached is None:
+            cached = list(patches.slot_items(session.get(), agent))
+            _patch_slot_cache[key] = cached
+        _patch_slot_items[:] = cached
+        return _patch_slot_items
+    except Exception:
+        return []
+
+
+def _patch_slot_enum(self, context):
+    return _patch_slots_for(context) or _NO_PATCH_SLOTS
+
+
+def _on_patch_slot_changed(self, context) -> None:
+    """Point the patch field at the patch already in the chosen slot."""
+    global _syncing_attachment
+    if _syncing_attachment or context is None:
+        return
+    agent = importer.find_agent_armature(context)
+    material, slot = patches_core.split_slot_key(self.cs2rig_patch_slot)
+    if agent is None or slot < 0:
+        return
+    applied = patches.slot_patch(agent, slot, material)
+    if applied is not None:
+        self.cs2rig_patch = _patch_search_name(applied.name)
 
 
 def _sync_sticker_controls(context) -> None:
@@ -236,6 +322,13 @@ def _sync_attachment_controls(context) -> None:
                 if any(item[0] == holstered[-1].key for item in _weapon_items):
                     wm.cs2rig_holster_weapon = holstered[-1].key
                 wm.cs2rig_holster_slot = holstered[-1].slot
+            applied = patches.applied_patches(agent)
+            if applied:
+                items = _patch_slots_for(context)
+                key = patches_core.slot_key(applied[0].material, applied[0].slot)
+                if key in {item[0] for item in items}:
+                    wm.cs2rig_patch_slot = key
+                wm.cs2rig_patch = _patch_search_name(applied[0].name)
     finally:
         _syncing_attachment = False
 
@@ -272,6 +365,34 @@ def _on_nametag_text_changed(self, context) -> None:
     target = importer.find_weapon_target(context)
     if target is not None:
         attachment_mod.update_name_tag(target, self.cs2rig_nametag_text)
+
+
+def _on_c4_code_changed(self, context) -> None:
+    """Rewrite the C4's LED as the code is typed."""
+    if _syncing_prop or context is None:
+        return
+    root = props_mod.find_prop(context)
+    if root is not None:
+        props_mod.update_c4_code(root, self.cs2rig_c4_code)
+
+
+def _sync_prop_controls(context) -> None:
+    """Point the Props dropdown and C4 code at the prop being acted on."""
+    global _syncing_prop
+    if context is None:
+        return
+    wm = context.window_manager
+    root = props_mod.find_prop(context)
+    _syncing_prop = True
+    try:
+        if root is None:
+            return
+        key = props_mod.prop_key(root)
+        _choose(wm, "cs2rig_prop", key, _prop_items)
+        if key == "c4":
+            wm.cs2rig_c4_code = props_mod.c4_code(root)
+    finally:
+        _syncing_prop = False
 
 
 def _on_pov_preset_changed(self, context) -> None:
@@ -485,7 +606,12 @@ def _fill_clips(context: bpy.types.Context) -> None:
 
 def _fill_lists(context: bpy.types.Context, current: session.Session) -> None:
     """Read the agent, weapon, finish, glove, clip and map lists. Instant once the game files have been read."""
+    _patch_slot_cache.clear()
+    _patch_slot_items.clear()
     data = current.catalog()
+    # The props are read while the package listing is still in memory, so the first
+    # refresh does not read the whole package a second time.
+    _fill_props(context, current)
     agents = catalog_mod.catalog_agents(data)
     _agents.clear()
     _agents.update({agent.key: agent for agent in agents})
@@ -522,6 +648,7 @@ def _fill_lists(context: bpy.types.Context, current: session.Session) -> None:
     ]
     _fill_stickers(context, current.stickers())
     _fill_charms(context, current.charms())
+    _fill_patches(context, current.patches())
     _fill_hdri(current)
     _fill_clips(context)
     try:
@@ -543,6 +670,18 @@ def _fill_hdri(current: session.Session) -> None:
         (sky.key, sky.label, sky.material + (f", the sky {sky.map} uses" if sky.map else ""))
         for sky in skies
     ]
+
+
+def _fill_props(context: bpy.types.Context, current: session.Session) -> None:
+    """List the utility models the game ships: C4, grenades, defuse kit, Zeus x27 and the chicken."""
+    try:
+        found = props_mod.available_props(current)
+    except (RuntimeError, OSError) as exc:  # the rest of the panel still works without props
+        log_mod.logger.warning("listing the CS2 utility props failed: %s", exc)
+        return
+    _prop_items[:] = [(prop.key, prop.label, prop.model) for prop in found]
+    if context is not None:
+        _choose(context.window_manager, "cs2rig_prop", "c4", _prop_items)
 
 
 def _fill_stickers(context: bpy.types.Context, sticker_list: list[stickers_mod.StickerKit]) -> None:
@@ -659,11 +798,17 @@ def _sync_to_scene(context: bpy.types.Context) -> None:
             wm.cs2rig_wear, wm.cs2rig_seed = skin[1], skin[2]
         _sync_sticker_controls(context)
         _sync_attachment_controls(context)
+    elif armature is not None:
+        _sync_attachment_controls(context)
+    if props_mod.find_prop(context) is not None:
+        _sync_prop_controls(context)
 
 
 @bpy.app.handlers.persistent
 def _on_file_loaded(*_args) -> None:
     """After a file opens, relink maps and fill the lists from the cache when it is already there."""
+    _patch_slot_cache.clear()
+    _patch_slot_items.clear()
     context = bpy.context
     try:
         relinked = maps.relink_linked_maps(session.cache_root() / "maps")
@@ -747,6 +892,10 @@ class CS2RIG_StickerName(bpy.types.PropertyGroup):
 
 class CS2RIG_CharmName(bpy.types.PropertyGroup):
     pass  # the charm search label is stored in the built-in `name`
+
+
+class CS2RIG_PatchName(bpy.types.PropertyGroup):
+    pass  # the patch search label is stored in the built-in `name`
 
 
 class CS2RIG_OT_download_converter(bpy.types.Operator):
@@ -937,8 +1086,11 @@ class CS2RIG_OT_import_agent(bpy.types.Operator):
     @_reports_errors
     def execute(self, context):
         current = session.get()
-        agent = current.agent(context.window_manager.cs2rig_agent)
-        importer.import_agent(context, current, agent)
+        wm = context.window_manager
+        agent = current.agent(wm.cs2rig_agent)
+        armature = importer.import_agent(context, current, agent)
+        if wm.cs2rig_auto_rig:
+            rig.build(armature)
         _fill_clips(context)
         self.report({"INFO"}, f"Imported {agent.label}.")
         return {"FINISHED"}
@@ -1753,6 +1905,29 @@ def _chosen_charm():
     return charm
 
 
+def _chosen_patch():
+    wm = bpy.context.window_manager
+    chosen = wm.cs2rig_patch.strip()
+    patch = _patches_by_search.get(chosen)
+    if patch is None and chosen:
+        hits = patches_core.search_patches(list(_patches_by_search.values()), chosen, limit=1)
+        patch = hits[0] if hits else None
+    return patch
+
+
+def _chosen_patch_slot(context) -> tuple[str, int]:
+    """(material, slot) the patch controls point at, falling back to the first real slot."""
+    wm = context.window_manager
+    material, slot = patches_core.split_slot_key(wm.cs2rig_patch_slot)
+    if slot < 0:
+        for key, _label, _description in _patch_slots_for(context):
+            material, slot = patches_core.split_slot_key(key)
+            if slot >= 0:
+                return material, slot
+        return "", -1
+    return material, slot
+
+
 class CS2RIG_OT_attach_charm(bpy.types.Operator):
     bl_idname = "cs2rig.attach_charm"
     bl_label = "Attach Charm"
@@ -1933,6 +2108,104 @@ class CS2RIG_OT_remove_holstered(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class CS2RIG_OT_apply_patch(bpy.types.Operator):
+    bl_idname = "cs2rig.apply_patch"
+    bl_label = "Attach Patch"
+    bl_description = "Put the chosen CS2 agent patch in the selected patch slot on the agent's own outfit"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return importer.find_agent_armature(context) is not None and bool(_patches_by_search)
+
+    @_reports_errors
+    def execute(self, context):
+        if not _patches_by_search:
+            _report_error(self, context, _NEEDS_REFRESH)
+            return {"CANCELLED"}
+        patch = _chosen_patch()
+        if patch is None:
+            _report_error(self, context, "Choose a patch first.")
+            return {"CANCELLED"}
+        agent = importer.find_agent_armature(context)
+        material, slot = _chosen_patch_slot(context)
+        if slot < 0:
+            _report_error(self, context, "This agent's outfit has no patch slots.")
+            return {"CANCELLED"}
+        patches.apply_patch(session.get(), context, agent, patch, slot=slot, material=material)
+        _sync_attachment_controls(context)
+        self.report({"INFO"}, f"Attached {patch.label} to slot {slot + 1}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_remove_patch(bpy.types.Operator):
+    bl_idname = "cs2rig.remove_patch"
+    bl_label = "Remove Patch"
+    bl_description = "Take the agent patch out of the selected patch slot"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        agent = importer.find_agent_armature(context)
+        return agent is not None and bool(patches.applied_patches(agent))
+
+    @_reports_errors
+    def execute(self, context):
+        agent = importer.find_agent_armature(context)
+        material, slot = _chosen_patch_slot(context)
+        if agent is None or slot < 0:
+            _report_error(self, context, "This agent's outfit has no patch slots.")
+            return {"CANCELLED"}
+        if not patches.remove_patch(agent, slot, material, session=session.get()):
+            self.report({"WARNING"}, f"No patch in slot {slot + 1}.")
+            return {"CANCELLED"}
+        _sync_attachment_controls(context)
+        self.report({"INFO"}, f"Removed the patch from slot {slot + 1}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_import_prop(bpy.types.Operator):
+    bl_idname = "cs2rig.import_prop"
+    bl_label = "Import Prop"
+    bl_description = (
+        "Import the chosen CS2 utility model: upright, standing on the floor in a collection of its own. "
+        "The C4 gets a glowing LED showing its bomb code"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(_prop_items) and context.window_manager.cs2rig_prop not in ("", "NONE")
+
+    @_reports_errors
+    def execute(self, context):
+        root = props_mod.import_prop(context, session.get(), context.window_manager.cs2rig_prop)
+        _sync_prop_controls(context)
+        self.report({"INFO"}, f"Imported {props_mod.prop_label(root)}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_remove_prop(bpy.types.Operator):
+    bl_idname = "cs2rig.remove_prop"
+    bl_label = "Remove Prop"
+    bl_description = "Remove the active prop, its LED readout and its collection"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return props_mod.find_prop(context) is not None
+
+    @_reports_errors
+    def execute(self, context):
+        root = props_mod.find_prop(context)
+        label = props_mod.prop_label(root)
+        if not props_mod.remove_prop(root):
+            self.report({"WARNING"}, "There is no prop to remove.")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Removed {label}.")
+        return {"FINISHED"}
+
+
 class CS2RIG_OT_apply_gloves(_CharacterOperator):
     bl_idname = "cs2rig.apply_gloves"
     bl_label = "Apply Gloves"
@@ -2076,59 +2349,63 @@ class CS2RIG_OT_remove_gloves(_CharacterOperator):
         return {"FINISHED"}
 
 
-class CS2RIG_OT_build_rig(_AgentOperator):
+class CS2RIG_OT_build_rig(_CharacterOperator):
     bl_idname = "cs2rig.build_rig"
     bl_label = "Add Pose Controls"
     bl_description = (
-        "Add the full-body control rig: IK arms and legs with calibrated poles, "
-        "spine, neck, head, per-finger curl and eye tracking. Game clips keep working"
+        "Add the control rig: IK arms with calibrated poles and per-finger curl; full-body agents "
+        "also get legs, spine, head and eye tracking. Game clips keep working"
     )
 
     @classmethod
     def poll(cls, context):
-        armature = importer.find_agent_armature(context)
-        return armature is not None and not rig.has_rig(armature)
+        armature = importer.find_character_rig(context)
+        return armature is not None and not (rig.has_rig(armature) or fp_rig.has_rig(armature))
 
     @_reports_errors
     def execute(self, context):
-        armature = importer.find_agent_armature(context)
+        armature = importer.find_character_rig(context)
         importer.require_visible(armature)
-        limbs = rig.build_rig(context, armature)
+        module = _pose_rig(armature)
+        limbs = module.build_rig(context, armature)
         self.report({"INFO"}, f"Added controls to {len(limbs)} limbs.")
         return {"FINISHED"}
 
 
-class CS2RIG_OT_remove_rig(_AgentOperator):
+class CS2RIG_OT_remove_rig(_CharacterOperator):
     bl_idname = "cs2rig.remove_rig"
     bl_label = "Remove Pose Controls"
-    bl_description = "Remove the pose controls from the selected agent. Limbs under IK go back to the game clip"
+    bl_description = "Remove the pose controls from the selected agent or first-person arms. Limbs under IK go back to the game clip"
 
     @classmethod
     def poll(cls, context):
-        armature = importer.find_agent_armature(context)
-        return armature is not None and rig.RIG_VERSION_PROP in armature.keys()
+        armature = importer.find_character_rig(context)
+        return armature is not None and (
+            rig.RIG_VERSION_PROP in armature.keys() or fp_rig.FP_RIG_VERSION_PROP in armature.keys()
+        )
 
     @_reports_errors
     def execute(self, context):
-        armature = importer.find_agent_armature(context)
+        armature = importer.find_character_rig(context)
         importer.require_visible(armature)
-        rig.remove_rig(context, armature)
+        module = _pose_rig(armature)
+        module.remove_rig(context, armature)
         return {"FINISHED"}
 
 
 class CS2RIG_OT_pose_mode(bpy.types.Operator):
     bl_idname = "cs2rig.pose_mode"
     bl_label = "Switch to Pose Mode"
-    bl_description = "Show the agent's pose controls, where they can be moved"
+    bl_description = "Show the rig's pose controls, where they can be moved"
 
     @classmethod
     def poll(cls, context):
-        armature = importer.find_agent_armature(context)
-        return armature is not None and rig.has_rig(armature) and context.mode != "POSE"
+        armature = importer.find_character_rig(context)
+        return armature is not None and _pose_rig(armature).has_rig(armature) and context.mode != "POSE"
 
     @_reports_errors
     def execute(self, context):
-        armature = importer.find_agent_armature(context)
+        armature = importer.find_character_rig(context)
         importer.require_visible(armature)
         importer._make_active(context, armature)
         bpy.ops.object.mode_set(mode="POSE")
@@ -2139,7 +2416,7 @@ def _limb_name(limb: str, side: str) -> str:
     return f"{'left' if side == 'L' else 'right'} {limb}"
 
 
-class CS2RIG_OT_clip_mode(_AgentOperator):
+class CS2RIG_OT_clip_mode(_CharacterOperator):
     bl_idname = "cs2rig.clip_mode"
     bl_label = "Clip Mode"
     bl_description = (
@@ -2151,32 +2428,33 @@ class CS2RIG_OT_clip_mode(_AgentOperator):
 
     @classmethod
     def poll(cls, context):
-        armature = importer.find_agent_armature(context)
-        return armature is not None and rig.has_rig(armature)
+        armature = importer.find_character_rig(context)
+        return armature is not None and _pose_rig(armature).has_rig(armature)
 
     @_reports_errors
     def execute(self, context):
-        armature = importer.find_agent_armature(context)
+        armature = importer.find_character_rig(context)
+        module = _pose_rig(armature)
         if self.clip:
-            rig.set_clip_mode(armature, True)
+            module.set_clip_mode(armature, True)
         else:
-            rig.enter_rig_mode(armature)
+            module.enter_rig_mode(armature)
         return {"FINISHED"}
 
 
-class CS2RIG_OT_select_controls(_AgentOperator):
+class CS2RIG_OT_select_controls(_CharacterOperator):
     bl_idname = "cs2rig.select_controls"
     bl_label = "Select Controls"
     bl_description = "Select every control bone, so they can be moved together"
 
     @classmethod
     def poll(cls, context):
-        armature = importer.find_agent_armature(context)
-        return armature is not None and rig.has_rig(armature)
+        armature = importer.find_character_rig(context)
+        return armature is not None and _pose_rig(armature).has_rig(armature)
 
     @_reports_errors
     def execute(self, context):
-        armature = importer.find_agent_armature(context)
+        armature = importer.find_character_rig(context)
         importer.require_visible(armature)
         importer._make_active(context, armature)
         if context.mode != "POSE":
@@ -2186,7 +2464,7 @@ class CS2RIG_OT_select_controls(_AgentOperator):
         return {"FINISHED"}
 
 
-class CS2RIG_OT_snap_limb(_AgentOperator):
+class CS2RIG_OT_snap_limb(_CharacterOperator):
     bl_idname = "cs2rig.snap_limb"
     bl_label = "Switch Limb"
     bl_description = "Switch this limb between the game pose (FK) and its IK control without moving it"
@@ -2204,21 +2482,22 @@ class CS2RIG_OT_snap_limb(_AgentOperator):
 
     @classmethod
     def poll(cls, context):
-        armature = importer.find_agent_armature(context)
-        return armature is not None and rig.has_rig(armature)
+        armature = importer.find_character_rig(context)
+        return armature is not None and _pose_rig(armature).has_rig(armature)
 
     @_reports_errors
     def execute(self, context):
-        armature = importer.find_agent_armature(context)
-        if (self.limb, self.side) not in rig.rigged_limbs(armature):
+        armature = importer.find_character_rig(context)
+        module = _pose_rig(armature)
+        if (self.limb, self.side) not in module.rigged_limbs(armature):
             _report_error(self, context, "This limb has no IK controls.")
             return {"CANCELLED"}
-        snap = rig.snap_ik_to_fk if self.to_ik else rig.snap_fk_to_ik
+        snap = module.snap_ik_to_fk if self.to_ik else module.snap_fk_to_ik
         snap(context, armature, self.limb, self.side)
         return {"FINISHED"}
 
 
-class CS2RIG_OT_set_follow(_AgentOperator):
+class CS2RIG_OT_set_follow(_CharacterOperator):
     bl_idname = "cs2rig.set_follow"
     bl_label = "Follow"
     bl_description = "Make the weapon follow the right hand, or the left hand follow the weapon, without moving anything"
@@ -2228,16 +2507,103 @@ class CS2RIG_OT_set_follow(_AgentOperator):
 
     @classmethod
     def poll(cls, context):
-        armature = importer.find_agent_armature(context)
-        return armature is not None and rig.has_rig(armature)
+        armature = importer.find_character_rig(context)
+        return armature is not None and _pose_rig(armature).has_rig(armature)
 
     @_reports_errors
     def execute(self, context):
-        armature = importer.find_agent_armature(context)
-        if self.prop not in rig.follows(armature):
-            _report_error(self, context, "This agent has no such control.")
+        armature = importer.find_character_rig(context)
+        module = _pose_rig(armature)
+        if self.prop not in module.follows(armature):
+            _report_error(self, context, "This rig has no such control.")
             return {"CANCELLED"}
-        rig.set_follow(context, armature, self.prop, self.on)
+        module.set_follow(context, armature, self.prop, self.on)
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_build_part_rig(bpy.types.Operator):
+    bl_idname = "cs2rig.build_part_rig"
+    bl_label = "Add Part Controls"
+    bl_description = (
+        "Add a control to every moving part of the selected weapon - magazine, bolt, slide, trigger, "
+        "suppressor, blade and the rest - without touching the game's own bones"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        return target is not None and not weapon_rig.has_rig(target) and bool(weapon_rig.parts(target))
+
+    @_reports_errors
+    def execute(self, context):
+        root = importer.weapon_root(importer.find_weapon_target(context))
+        importer.require_visible(root)
+        bones = weapon_rig.build(root)
+        self.report({"INFO"}, f"Added {len(bones)} part controls.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_remove_part_rig(bpy.types.Operator):
+    bl_idname = "cs2rig.remove_part_rig"
+    bl_label = "Remove Part Controls"
+    bl_description = "Remove the weapon's part controls, leaving the weapon exactly as it was imported"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        return target is not None and weapon_rig.has_rig(target)
+
+    @_reports_errors
+    def execute(self, context):
+        root = importer.weapon_root(importer.find_weapon_target(context))
+        importer.require_visible(root)
+        weapon_rig.remove(root)
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_part_clip_mode(bpy.types.Operator):
+    bl_idname = "cs2rig.part_clip_mode"
+    bl_label = "Part Clip Mode"
+    bl_description = (
+        "Play the weapon's clip on its raw bones (Clip Mode), or hand it back to the part controls "
+        "(Rig Mode). Switching back keeps the pose the clip is showing"
+    )
+
+    clip: BoolProperty()
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        return target is not None and weapon_rig.has_rig(target)
+
+    @_reports_errors
+    def execute(self, context):
+        target = importer.find_weapon_target(context)
+        if not weapon_rig.set_clip_mode(target, self.clip):
+            _report_error(self, context, "This weapon has no part controls.")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_select_parts(bpy.types.Operator):
+    bl_idname = "cs2rig.select_parts"
+    bl_label = "Select Parts"
+    bl_description = "Show the weapon's Pose Mode and select every part control, so they can be moved together"
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        return target is not None and weapon_rig.has_rig(target)
+
+    @_reports_errors
+    def execute(self, context):
+        target = importer.find_weapon_target(context)
+        count = weapon_rig.select_controls(context, target)
+        if not count:
+            _report_error(self, context, "This weapon has no part controls.")
+            return {"CANCELLED"}
         return {"FINISHED"}
 
 
@@ -2269,6 +2635,9 @@ class CS2RIG_OT_add_map(bpy.types.Operator):
 
     def _add(self, context, library, game_map):
         if self.rebuild and game_map.name in maps.maps_in_scene(context.scene):
+            if mapcrop_mod.crop_state(context, game_map.name) is not None:
+                # The crop links objects from the library that is about to reload.
+                mapcrop_mod.reset_crop(context, game_map.name)
             if not maps.reload_map(game_map.name):
                 self.report({"WARNING"}, f"Rebuilt {game_map.name}. The copy in this scene is unchanged.")
                 return {"FINISHED"}
@@ -2488,6 +2857,61 @@ class CS2RIG_OT_map_camera_view(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class CS2RIG_OT_crop_map_area(bpy.types.Operator):
+    bl_idname = "cs2rig.crop_map_area"
+    bl_label = "Crop to Location"
+    bl_description = (
+        "Keep only the map geometry, interior lights and sun within the crop radius of this "
+        "location, so the viewport and renders only evaluate the area being composed on. "
+        "The map's real HDR sky stays"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return _chosen_spot(context) is not None
+
+    @_reports_errors
+    def execute(self, context):
+        chosen = _chosen_spot(context)
+        if chosen is None:
+            _report_error(self, context, "Choose a map location first. Add a map to read its locations.")
+            return {"CANCELLED"}
+        map_name, spot = chosen
+        radius = context.window_manager.cs2rig_crop_radius
+        state = mapcrop_mod.crop_map(context, map_name, spot, radius)
+        self.report(
+            {"INFO"},
+            f"Cropped {map_name} to {spot.label}: {state.kept_objects:,} of {state.total_objects:,} objects.",
+        )
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_reset_map_crop(bpy.types.Operator):
+    bl_idname = "cs2rig.reset_map_crop"
+    bl_label = "Reset Crop"
+    bl_description = "Bring the whole map back, with every object, face and light the crop hid"
+    bl_options = {"REGISTER", "UNDO"}
+
+    name: StringProperty()
+
+    @classmethod
+    def poll(cls, context):
+        return bool(mapcrop_mod.cropped_maps(context))
+
+    @_reports_errors
+    def execute(self, context):
+        name = self.name or _crop_map_name(context)
+        if not name:
+            _report_error(self, context, "No map in this scene is cropped.")
+            return {"CANCELLED"}
+        if not mapcrop_mod.reset_crop(context, name):
+            _report_error(self, context, f"{name} is not cropped.")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"The whole of {name} is back.")
+        return {"FINISHED"}
+
+
 class CS2RIG_OT_import_campath(bpy.types.Operator, ImportHelper):
     bl_idname = "cs2rig.import_campath"
     bl_label = "Import Camera Path"
@@ -2704,6 +3128,8 @@ def _next_hint(context, armature: bpy.types.Object | None, standalone: bpy.types
         if action is None or not action.get(importer.CLIP_KEY_PROP):
             return "Next: choose a clip and press Load Clip."
     if importer.is_viewmodel_arms(armature):
+        if not fp_rig.has_rig(armature):
+            return "Next: add pose controls, or adjust the POV Camera."
         return "Next: adjust POV Camera, or add a map."
     if not rig.has_rig(armature):
         return "Next: add pose controls, or add a map."
@@ -2732,6 +3158,19 @@ def _wearing_line(armature: bpy.types.Object) -> str:
     kit = _kits.get(settings[0])
     label = gloves_mod.label(kit) if kit is not None else settings[0]
     return f"Wearing: {label} · wear {_wear_text(settings[1])} · seed {settings[2]}"
+
+
+def _parts_summary(target: bpy.types.Object | None) -> str:
+    """The dim line under the Weapon section's part controls."""
+    root = importer.weapon_root(target) if target is not None else None
+    if root is None or root.type != "ARMATURE":
+        return ""
+    found = weapon_rig.parts(root)
+    if not found:
+        return ""
+    if not weapon_rig.has_rig(root):
+        return f"{len(found)} moveable parts"
+    return f"{len(found)} controls · {'Clip' if weapon_rig.clip_mode(root) else 'Rig'} Mode"
 
 
 def _weapon_header(target: bpy.types.Object | None) -> str:
@@ -2780,7 +3219,20 @@ def _map_header(context: bpy.types.Context) -> str:
     if world is not None and world.get(WORLD_KIND_PROP) == "probe" and world.get(MAP_NAME_PROP) in names:
         label = str(world.get(PROBE_LABEL_PROP) or f"Cubemap {int(world.get(PROBE_INDEX_PROP, 0))}")
         return f"{world.get(MAP_NAME_PROP)} · {label}"
+    if len(names) == 1:
+        state = mapcrop_mod.crop_state(context, names[0])
+        if state is not None:
+            return f"{names[0]} · {state.header_summary()}"
     return ", ".join(names) if names else "None"
+
+
+def _crop_map_name(context: bpy.types.Context) -> str:
+    """The map a Reset Crop button acts on: the chosen location's map, or the only cropped one."""
+    chosen = _chosen_spot(context)
+    if chosen is not None and mapcrop_mod.crop_state(context, chosen[0]) is not None:
+        return chosen[0]
+    cropped = list(mapcrop_mod.cropped_maps(context))
+    return cropped[0] if len(cropped) == 1 else ""
 
 
 def _chosen_probe(context: bpy.types.Context, name: str) -> int:
@@ -2911,11 +3363,40 @@ def _draw_agent(layout, context, armature: bpy.types.Object | None) -> None:
     body.use_property_split = True
     body.prop(context.window_manager, "cs2rig_agent")
     body.operator("cs2rig.import_agent", icon="ARMATURE_DATA")
+    body.prop(context.window_manager, "cs2rig_auto_rig")
     body.operator("cs2rig.import_viewmodel", icon="VIEW_CAMERA")
     if not _agent_items:
         body.label(text="Read the game files first.", icon="INFO")
     elif armature is None:
         body.label(text="Select an imported agent.", icon="INFO")
+
+
+def _draw_parts(body, context, target: bpy.types.Object | None) -> None:
+    """The compact part controls block inside Weapon: add/remove, modes, select."""
+    root = importer.weapon_root(target) if target is not None else None
+    if root is None or root.type != "ARMATURE":
+        return
+    found = weapon_rig.parts(root)
+    added = weapon_rig.has_rig(root)
+    if not found and not added:
+        return
+    body.separator()
+    body.label(text="Part Controls", icon="BONE_DATA")
+    if not added:
+        body.operator("cs2rig.build_part_rig", icon="CON_KINEMATIC")
+        body.label(text=_parts_summary(target), icon="INFO")
+        return
+    clip = weapon_rig.clip_mode(root)
+    row = body.row(align=True)
+    op = row.operator("cs2rig.part_clip_mode", text="Rig Mode", depress=not clip, icon="ARMATURE_DATA")
+    op.clip = False
+    op = row.operator("cs2rig.part_clip_mode", text="Clip Mode", depress=clip, icon="ACTION")
+    op.clip = True
+    body.operator("cs2rig.select_parts", icon="BONE_DATA")
+    body.operator("cs2rig.remove_part_rig", icon="X")
+    body.label(text=_parts_summary(target), icon="INFO")
+    if context.mode != "POSE":
+        body.label(text="Pose Mode shows the part controls.", icon="INFO")
 
 
 def _draw_weapon(
@@ -2959,6 +3440,7 @@ def _draw_weapon(
     applied = _applied_line(target)
     if applied:
         body.label(text=applied, icon="CHECKMARK")
+    _draw_parts(body, context, target)
 
 
 def _draw_loadouts(layout, context) -> None:
@@ -3021,6 +3503,10 @@ def _attachments_header(target: bpy.types.Object | None, armature: bpy.types.Obj
     holstered = attachment_mod.holstered_weapons(armature) if armature is not None and not importer.is_viewmodel_arms(armature) else []
     if holstered:
         parts.append("1 holstered" if len(holstered) == 1 else f"{len(holstered)} holstered")
+    if armature is not None and not importer.is_viewmodel_arms(armature):
+        applied = patches.applied_patches(armature)
+        if applied:
+            parts.append("1 patch" if len(applied) == 1 else f"{len(applied)} patches")
     return " · ".join(parts) or "None"
 
 
@@ -3059,14 +3545,28 @@ def _draw_attachments(layout, context, target: bpy.types.Object | None, armature
     else:
         body.label(text="Hold or import a weapon to use charms, StatTrak and name tags.", icon="INFO")
 
-    if armature is not None and not importer.is_viewmodel_arms(armature) and _weapons:
-        body.label(text="Holstered Weapon", icon="ARMATURE_DATA")
-        row = body.row(align=True)
-        row.prop(wm, "cs2rig_holster_weapon", text="")
-        row.prop(wm, "cs2rig_holster_slot", text="")
-        row = body.row(align=True)
-        row.operator("cs2rig.holster_weapon", icon="ADD")
-        row.operator("cs2rig.remove_holstered", text="", icon="X")
+    if armature is not None and not importer.is_viewmodel_arms(armature):
+        if _weapons:
+            body.label(text="Holstered Weapon", icon="ARMATURE_DATA")
+            row = body.row(align=True)
+            row.prop(wm, "cs2rig_holster_weapon", text="")
+            row.prop(wm, "cs2rig_holster_slot", text="")
+            row = body.row(align=True)
+            row.operator("cs2rig.holster_weapon", icon="ADD")
+            row.operator("cs2rig.remove_holstered", text="", icon="X")
+
+        body.label(text="Agent Patch", icon="MOD_CLOTH")
+        slot_items = _patch_slots_for(context)
+        if not any(item[0] != "NONE" for item in slot_items):
+            body.label(text="This agent's outfit has no patch slots.", icon="INFO")
+        else:
+            body.prop(wm, "cs2rig_patch_slot")
+            body.prop_search(wm, "cs2rig_patch", wm, "cs2rig_patches", text="Patch", icon="IMAGE_DATA")
+            row = body.row(align=True)
+            row.operator("cs2rig.apply_patch", icon="ADD")
+            row.operator("cs2rig.remove_patch", text="", icon="X")
+            for applied in patches.applied_patches(armature):
+                body.label(text=f"Slot {applied.slot + 1}: {applied.label or applied.name}", icon="CHECKMARK")
 
 
 def _draw_gloves(layout, context, armature: bpy.types.Object) -> None:
@@ -3133,9 +3633,17 @@ def _draw_pov(layout, context, armature: bpy.types.Object) -> None:
     body.operator("cs2rig.look_through_pov", icon="CAMERA_DATA")
 
 
+def _pose_rig(armature: bpy.types.Object):
+    """The module that builds the pose controls this character needs."""
+    if importer.is_viewmodel_arms(armature):
+        return fp_rig
+    return rig
+
+
 def _draw_pose(layout, context, armature: bpy.types.Object) -> None:
-    added = rig.has_rig(armature)
-    clip = rig.clip_mode(armature) if added else False
+    module = _pose_rig(armature)
+    added = module.has_rig(armature)
+    clip = module.clip_mode(armature) if added else False
     body = _section(layout, "cs2rig_pose", "Pose Controls", "On" if added else "Off", default_closed=True)
     if body is None:
         return
@@ -3152,8 +3660,8 @@ def _draw_pose(layout, context, armature: bpy.types.Object) -> None:
     if context.mode != "POSE":
         body.operator("cs2rig.pose_mode", icon="ARMATURE_DATA")
         body.label(text="Pose Mode shows the controls.", icon="INFO")
-    for limb, side in rig.rigged_limbs(armature):
-        switch = rig.switch_prop(limb, side)
+    for limb, side in module.rigged_limbs(armature):
+        switch = module.switch_prop(limb, side)
         active = armature.get(switch, 0.0) >= 0.5
         row = body.row(align=True)
         row.prop(armature, f'["{switch}"]', text=f"{'Left' if side == 'L' else 'Right'} {limb.title()}", slider=True)
@@ -3161,21 +3669,53 @@ def _draw_pose(layout, context, armature: bpy.types.Object) -> None:
         op.limb, op.side, op.to_ik = limb, side, True
         op = row.operator("cs2rig.snap_limb", text="FK", depress=not active)
         op.limb, op.side, op.to_ik = limb, side, False
-    for prop in rig.follows(armature):
+    for prop in module.follows(armature):
         on = armature[prop] >= 0.5
         op = body.operator(
             "cs2rig.set_follow",
-            text=rig.FOLLOWS[prop][2],
+            text=module.FOLLOWS[prop][2],
             depress=on,
             icon="CHECKBOX_HLT" if on else "CHECKBOX_DEHLT",
         )
         op.prop, op.on = prop, not on
-    blink = rig.blink_key(armature)
+    blink = rig.blink_key(armature) if not importer.is_viewmodel_arms(armature) else None
     if blink is not None:
         row = body.row()
         row.prop(blink, "value", text="Eye Blink", slider=True)
     body.operator("cs2rig.select_controls", icon="BONE_DATA")
     body.operator("cs2rig.remove_rig", icon="X")
+
+
+def _props_header(context) -> str:
+    root = props_mod.find_prop(context)
+    if root is None:
+        return "None"
+    label = props_mod.prop_label(root)
+    code = props_mod.c4_code(root)
+    return f"{label} · {code}" if code else label
+
+
+def _draw_props(layout, context) -> None:
+    root = props_mod.find_prop(context)
+    if root is None and not _prop_items:
+        return
+    body = _section(layout, "cs2rig_props", "Props", _props_header(context), default_closed=True)
+    if body is None:
+        return
+    body.use_property_split = True
+    wm = context.window_manager
+    body.prop(wm, "cs2rig_prop")
+    row = body.row(align=True)
+    row.operator("cs2rig.import_prop", icon="IMPORT")
+    row.operator("cs2rig.remove_prop", text="", icon="X")
+    if root is None:
+        body.label(text="C4, grenades, defuse kit, Zeus x27 and the chicken.", icon="INFO")
+        return
+    if props_mod.is_c4(root):
+        body.prop(wm, "cs2rig_c4_code")
+        body.label(text="The LED shows this code live on the C4's screen.", icon="LIGHT")
+    else:
+        body.label(text=f"{props_mod.prop_label(root)} is in the scene.", icon="OBJECT_DATA")
 
 
 def _draw_map(layout, context) -> None:
@@ -3216,6 +3756,15 @@ def _draw_map(layout, context) -> None:
         chosen = _chosen_spot(context)
         if chosen is not None and chosen[1].kind == "camera":
             row.operator("cs2rig.map_camera_view", text="Camera View", icon="CAMERA_DATA")
+        body.prop(wm, "cs2rig_crop_radius")
+        row = body.row(align=True)
+        row.operator("cs2rig.crop_map_area", icon="MESH_CUBE")
+        cropped = _crop_map_name(context)
+        state = mapcrop_mod.crop_state(context, cropped) if cropped else None
+        if state is not None:
+            row.operator("cs2rig.reset_map_crop", text="Reset Crop", icon="X").name = cropped
+            body.label(text=state.status_line(), icon="MESH_CUBE")
+            body.label(text=state.detail_line())
     body.operator("cs2rig.import_campath", icon="IMPORT")
     for name in maps.missing_maps():
         row = body.row(align=True)
@@ -3332,15 +3881,25 @@ class CS2RIG_PT_main(bpy.types.Panel):
             and not is_fp
             and bool(attachment_mod.holstered_weapons(armature))
         )
-        if has_weapon or holstered:
+        patch_agent = (
+            armature is not None
+            and not is_fp
+            and (
+                bool(patches.applied_patches(armature))
+                or any(item[0] != "NONE" for item in _patch_slots_for(context))
+            )
+        )
+        if has_weapon or holstered or patch_agent:
             _draw_attachments(layout, context, weapon_target, armature)
         if armature is not None:
             _draw_gloves(layout, context, armature)
             _draw_animation(layout, context, armature)
             if is_fp:
                 _draw_pov(layout, context, armature)
+                _draw_pose(layout, context, armature)
             else:
                 _draw_pose(layout, context, armature)
+        _draw_props(layout, context)
         _draw_map(layout, context)
         _draw_studio(layout, context)
         _draw_tools(layout, context)
@@ -3351,6 +3910,7 @@ _classes = (
     CS2RIG_ClipName,
     CS2RIG_StickerName,
     CS2RIG_CharmName,
+    CS2RIG_PatchName,
     CS2RIG_OT_download_converter,
     CS2RIG_OT_check_update,
     CS2RIG_OT_install_update,
@@ -3393,6 +3953,10 @@ _classes = (
     CS2RIG_OT_remove_nametag,
     CS2RIG_OT_holster_weapon,
     CS2RIG_OT_remove_holstered,
+    CS2RIG_OT_apply_patch,
+    CS2RIG_OT_remove_patch,
+    CS2RIG_OT_import_prop,
+    CS2RIG_OT_remove_prop,
     CS2RIG_OT_apply_gloves,
     CS2RIG_OT_remove_gloves,
     CS2RIG_OT_build_rig,
@@ -3402,12 +3966,18 @@ _classes = (
     CS2RIG_OT_select_controls,
     CS2RIG_OT_snap_limb,
     CS2RIG_OT_set_follow,
+    CS2RIG_OT_build_part_rig,
+    CS2RIG_OT_remove_part_rig,
+    CS2RIG_OT_part_clip_mode,
+    CS2RIG_OT_select_parts,
     CS2RIG_OT_add_map,
     CS2RIG_OT_remove_map,
     CS2RIG_OT_apply_map_sky,
     CS2RIG_OT_apply_map_probes,
     CS2RIG_OT_teleport_to_spot,
     CS2RIG_OT_map_camera_view,
+    CS2RIG_OT_crop_map_area,
+    CS2RIG_OT_reset_map_crop,
     CS2RIG_OT_import_campath,
     CS2RIG_OT_apply_hdri,
     CS2RIG_OT_remove_hdri,
@@ -3437,6 +4007,11 @@ def register():
     updater.start_check(_addon_version())
     wm = bpy.types.WindowManager
     wm.cs2rig_agent = EnumProperty(name="Agent", description="The agent to import. CT agents are listed first", items=lambda self, context: _agent_items or _PRESS_REFRESH)
+    wm.cs2rig_auto_rig = BoolProperty(
+        name="Auto-Add Pose Controls",
+        description="Automatically add the full-body control rig when importing a third-person agent",
+        default=True,
+    )
     wm.cs2rig_weapon = EnumProperty(name="Weapon", description="The weapon or knife to import, or put in the selected agent's hands", items=lambda self, context: _weapon_items or _PRESS_REFRESH)
     wm.cs2rig_skin = EnumProperty(name="Finish", description="The finish for the selected or held weapon. Only finishes made for this weapon are listed", items=_skin_enum)
     wm.cs2rig_wear = FloatProperty(
@@ -3587,6 +4162,29 @@ def register():
         ),
         default="primary",
     )
+    wm.cs2rig_patches = CollectionProperty(type=CS2RIG_PatchName)
+    wm.cs2rig_patch = StringProperty(
+        name="Patch",
+        description="Search and choose a CS2 agent patch to put on the agent's outfit",
+    )
+    wm.cs2rig_patch_slot = EnumProperty(
+        name="Patch Slot",
+        description="Which of the agent outfit's own patch slots to use",
+        items=_patch_slot_enum,
+        update=_on_patch_slot_changed,
+    )
+    wm.cs2rig_prop = EnumProperty(
+        name="Prop",
+        description="The CS2 utility model to import: C4, a grenade, the defuse kit, Zeus x27 or the chicken",
+        items=lambda self, context: _prop_items or [("NONE", "No props", "Read the game files to list the CS2 utility models")],
+    )
+    wm.cs2rig_c4_code = StringProperty(
+        name="C4 Code",
+        description="The digits the C4's LED shows, up to eight. CS2's own bomb code is 7355608",
+        maxlen=8,
+        default=props_core.DEFAULT_C4_CODE,
+        update=_on_c4_code_changed,
+    )
     wm.cs2rig_glove = EnumProperty(name="Gloves", description="The glove finish to put on the selected agent's hands", items=_glove_enum)
     wm.cs2rig_glove_wear = FloatProperty(
         name="Glove Wear",
@@ -3635,6 +4233,19 @@ def register():
         name="Map Location",
         description="A spawn, bombsite, map camera or callout of a map in this scene. Teleport moves the active subject there",
         items=_spot_items,
+    )
+    wm.cs2rig_crop_radius = FloatProperty(
+        name="Crop Radius",
+        description=(
+            "How far around the chosen Map Location a crop keeps geometry and interior lights, "
+            "in metres. The map's sun and real HDR sky are always kept"
+        ),
+        min=crop_core.MIN_RADIUS,
+        max=crop_core.MAX_RADIUS,
+        default=crop_core.DEFAULT_RADIUS,
+        subtype="DISTANCE",
+        step=10,
+        precision=1,
     )
     wm.cs2rig_clips = CollectionProperty(type=CS2RIG_ClipName)
     wm.cs2rig_clip = StringProperty(name="Clip", description="The game animation to load on the selected agent")
@@ -3763,6 +4374,10 @@ def unregister():
     wm = bpy.types.WindowManager
     for name in (
         "cs2rig_error",
+        "cs2rig_patch_slot",
+        "cs2rig_patch",
+        "cs2rig_patches",
+        "cs2rig_auto_rig",
         "cs2rig_pov_offset_z",
         "cs2rig_pov_offset_y",
         "cs2rig_pov_offset_x",
@@ -3776,6 +4391,8 @@ def unregister():
         "cs2rig_preset_name",
         "cs2rig_preset",
         "cs2rig_gen_code",
+        "cs2rig_c4_code",
+        "cs2rig_prop",
         "cs2rig_holster_slot",
         "cs2rig_holster_weapon",
         "cs2rig_nametag_text",
@@ -3804,6 +4421,7 @@ def unregister():
         "cs2rig_match_clips",
         "cs2rig_clip",
         "cs2rig_clips",
+        "cs2rig_crop_radius",
         "cs2rig_map_spot",
         "cs2rig_map_probe",
         "cs2rig_map_sky",
@@ -3813,6 +4431,8 @@ def unregister():
         "cs2rig_agent",
     ):
         delattr(wm, name)
+    _patch_slot_cache.clear()
+    _patch_slot_items.clear()
     for cls in reversed(_classes):
         bpy.utils.unregister_class(cls)
     session.reset()
