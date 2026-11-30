@@ -231,6 +231,95 @@ print("MAPCROP re-crop:", moved.status_line())
 assert bpy.ops.cs2rig.reset_map_crop(name=name) == {"FINISHED"}
 assert_restored(before, scene_stats(collection))
 
+# --- camera / view crop + Live View distance streaming -----------------------
+
+section("view crop and live distance streaming")
+rv3d = mapcrop._active_region_3d(context)
+assert rv3d is not None, "expected a VIEW_3D RegionView3D in the startup layout"
+spot_a = Vector(mapnav.spot_location(context, name, spot, snap_floor=True))
+spot_b = Vector(mapnav.spot_location(context, name, mid, snap_floor=True))
+
+# 1. Perspective 3D viewport crop (free orbit / Walk-Fly mode).
+rv3d.view_perspective = "PERSP"
+rv3d.view_location = spot_a
+rv3d.view_distance = 4.0
+wm.cs2rig_crop_radius = radius
+assert bpy.ops.cs2rig.crop_map_view() == {"FINISHED"}
+persp_state = mapcrop.crop_state(context, name)
+assert persp_state is not None and not persp_state.is_live
+assert persp_state.spot_key == "view" and persp_state.spot_label == "Viewport", persp_state
+persp_eye = rv3d.view_location + (rv3d.view_rotation @ Vector((0.0, 0.0, rv3d.view_distance)))
+assert (Vector(persp_state.center) - persp_eye).length < 0.05, (persp_state.center, persp_eye)
+print("MAPCROP viewport crop:", persp_state.status_line())
+
+# 2. Camera View crop (Numpad 0 / Scene Camera).
+cam_data = bpy.data.cameras.new("CropTestCam")
+cam_obj = bpy.data.objects.new("CropTestCam", cam_data)
+scene.collection.objects.link(cam_obj)
+scene.camera = cam_obj
+cam_obj.location = spot_a + Vector((0.0, 0.0, 1.7))
+rv3d.view_perspective = "CAMERA"
+context.view_layer.update()
+
+assert bpy.ops.cs2rig.crop_map_view() == {"FINISHED"}
+view_state = mapcrop.crop_state(context, name)
+assert view_state is not None and not view_state.is_live
+assert view_state.spot_key == "camera" and view_state.spot_label == "Camera", view_state
+assert (Vector(view_state.center) - cam_obj.location).length < 0.01, (view_state.center, cam_obj.location)
+view_after = scene_stats(collection)
+assert view_after["objects"] == view_state.kept_objects
+assert_reduced(before, view_after)
+assert view_after["proxies"] > 0, "view crop did not cut boundary meshes"
+print("MAPCROP camera crop:", view_state.status_line())
+
+# 3. Live View streams nearby objects smoothly as the camera flies across the map.
+assert bpy.ops.cs2rig.toggle_live_crop() == {"FINISHED"}
+assert mapcrop.is_live_active(context, name)
+live_a = mapcrop.crop_state(context, name)
+assert live_a is not None and live_a.is_live
+assert live_a.cut_objects == 0
+objs_a = set(mapcrop.crop_collection(scene, name).objects)
+assert 0 < len(objs_a) < before["objects"]
+
+# Simulate flying to another part of the map and measure streaming latency.
+cam_obj.location = spot_b + Vector((0.0, 0.0, 1.7))
+context.view_layer.update()
+t0 = time.perf_counter()
+changed = mapcrop.update_live_crop(context)
+elapsed_ms = (time.perf_counter() - t0) * 1000.0
+assert changed, "Live View did not update after camera flew to a new area"
+objs_b = set(mapcrop.crop_collection(scene, name).objects)
+assert objs_a != objs_b, "Live View kept the exact same objects after moving across the map"
+live_b = mapcrop.crop_state(context, name)
+assert live_b is not None and live_b.is_live
+print(f"MAPCROP live fly-through update: {elapsed_ms:.2f} ms ({len(objs_a)} -> {len(objs_b)} objects)")
+assert elapsed_ms < 100.0, f"Live View streaming took too long: {elapsed_ms:.2f} ms"
+
+# Dragging Crop Radius updates Live View immediately.
+wm.cs2rig_crop_radius = 10.0
+live_small = mapcrop.crop_state(context, name)
+assert live_small is not None and live_small.radius == 10.0
+assert live_small.kept_objects < live_b.kept_objects, (live_small.kept_objects, live_b.kept_objects)
+wm.cs2rig_crop_radius = radius
+
+# Pressing Crop Around View while Live View is active stops streaming and bakes a full face-cut crop.
+assert bpy.ops.cs2rig.crop_map_view() == {"FINISHED"}
+assert not mapcrop.is_live_active(context, name)
+baked = mapcrop.crop_state(context, name)
+assert baked is not None and not baked.is_live and baked.cut_objects > 0
+print("MAPCROP baked from live:", baked.status_line())
+
+# Toggling Live View ON then OFF restores the full map cleanly.
+assert bpy.ops.cs2rig.toggle_live_crop() == {"FINISHED"}
+assert mapcrop.is_live_active(context, name)
+assert bpy.ops.cs2rig.toggle_live_crop() == {"FINISHED"}
+assert not mapcrop.is_live_active(context, name)
+assert mapcrop.crop_state(context, name) is None
+assert_restored(before, scene_stats(collection))
+rv3d.view_perspective = "PERSP"
+bpy.data.objects.remove(cam_obj, do_unlink=True)
+bpy.data.cameras.remove(cam_data)
+
 # --- save and reopen ---------------------------------------------------------
 
 section("save and reopen")

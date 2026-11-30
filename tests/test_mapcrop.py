@@ -247,3 +247,23 @@ def test_state_from_dict_rejects_a_non_mapping():
         pass
     else:
         raise AssertionError("a list was accepted as a crop state")
+
+
+def test_live_state_labels_and_round_trip():
+    live = state(spot_key="view", spot_label="Viewport", cut_objects=0, mode=mapcrop.MODE_LIVE)
+    assert live.is_live
+    assert live.header_summary() == "Live 25 m"
+    assert live.status_line() == "Live View: Viewport · 25 m (184 / 2,140 objects)"
+    assert live.detail_line() == "6 / 32 lights · 120,000 / 4,539,447 triangles · streaming"
+    assert CropState.from_json(live.to_json()) == live
+    assert "mode" not in state().as_dict()
+    assert CropState.from_dict({"map": "de_dust2", "mode": "bogus"}).mode == mapcrop.MODE_CROP
+
+
+def test_live_needs_update_hysteresis():
+    origin = (10.0, 20.0, 2.0)
+    assert mapcrop.live_needs_update(None, origin, 25.0, 25.0)
+    assert not mapcrop.live_needs_update(origin, (10.5, 20.0, 2.0), 25.0, 25.0)
+    assert mapcrop.live_needs_update(origin, (12.0, 20.0, 2.0), 25.0, 25.0)
+    assert mapcrop.live_needs_update(origin, origin, 25.0, 30.0)
+    assert not mapcrop.live_needs_update(origin, origin, 25.0, 25.1)

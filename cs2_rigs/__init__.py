@@ -2333,6 +2333,19 @@ def _forget_finish_job(*_args) -> None:
         _finish_job.cancel()
 
 
+@bpy.app.handlers.persistent
+def _forget_live_crop(*_args) -> None:
+    """A file being opened stops Live View streaming before the current scene goes away."""
+    mapcrop_mod.stop_live_crop(None, restore=False)
+
+
+def _on_crop_radius_changed(self, context) -> None:
+    """Resize the Live View distance bubble immediately when the Crop Radius slider moves."""
+    if context is None:
+        return
+    mapcrop_mod.set_live_radius(context, self.cs2rig_crop_radius)
+
+
 class CS2RIG_OT_remove_gloves(_CharacterOperator):
     bl_idname = "cs2rig.remove_gloves"
     bl_label = "Remove Gloves"
@@ -2857,6 +2870,66 @@ class CS2RIG_OT_map_camera_view(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class CS2RIG_OT_crop_map_view(bpy.types.Operator):
+    bl_idname = "cs2rig.crop_map_view"
+    bl_label = "Crop Around View"
+    bl_description = (
+        "Keep only the map geometry, interior lights and sun within the crop radius of your "
+        "current 3D view or active Camera (including after Walk/Fly mode), cutting boundary "
+        "surfaces cleanly for renders. The map's real HDR sky stays"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(maps.maps_in_scene(context.scene))
+
+    @_reports_errors
+    def execute(self, context):
+        map_name = _target_crop_map(context)
+        if not map_name:
+            _report_error(self, context, "Add a map to the scene first.")
+            return {"CANCELLED"}
+        radius = context.window_manager.cs2rig_crop_radius
+        state = mapcrop_mod.crop_map_to_view(context, map_name, radius)
+        self.report(
+            {"INFO"},
+            f"Cropped {map_name} around {state.spot_label}: {state.kept_objects:,} of {state.total_objects:,} objects.",
+        )
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_toggle_live_crop(bpy.types.Operator):
+    bl_idname = "cs2rig.toggle_live_crop"
+    bl_label = "Live View"
+    bl_description = (
+        "Stream nearby map objects and interior lights within the crop radius as you orbit, "
+        "walk/fly, or move through a Camera. Press Crop Around View anytime to cut cleanly for renders"
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return bool(maps.maps_in_scene(context.scene))
+
+    @_reports_errors
+    def execute(self, context):
+        if mapcrop_mod.is_live_active(context):
+            mapcrop_mod.stop_live_crop(context, restore=True)
+            self.report({"INFO"}, "Live View off: the whole map is back.")
+            return {"FINISHED"}
+        map_name = _target_crop_map(context)
+        if not map_name:
+            _report_error(self, context, "Add a map to the scene first.")
+            return {"CANCELLED"}
+        radius = context.window_manager.cs2rig_crop_radius
+        state = mapcrop_mod.start_live_crop(context, map_name, radius)
+        self.report(
+            {"INFO"},
+            f"Live View on for {map_name} ({state.kept_objects:,} of {state.total_objects:,} objects).",
+        )
+        return {"FINISHED"}
+
+
 class CS2RIG_OT_crop_map_area(bpy.types.Operator):
     bl_idname = "cs2rig.crop_map_area"
     bl_label = "Crop to Location"
@@ -3224,6 +3297,13 @@ def _map_header(context: bpy.types.Context) -> str:
         if state is not None:
             return f"{names[0]} · {state.header_summary()}"
     return ", ".join(names) if names else "None"
+
+
+def _target_crop_map(context: bpy.types.Context) -> str:
+    """The map a view crop or Live View toggle acts on."""
+    chosen = _chosen_spot(context)
+    preferred = chosen[0] if chosen is not None else ""
+    return mapcrop_mod.target_map_name(context, preferred=preferred)
 
 
 def _crop_map_name(context: bpy.types.Context) -> str:
@@ -3756,13 +3836,27 @@ def _draw_map(layout, context) -> None:
         chosen = _chosen_spot(context)
         if chosen is not None and chosen[1].kind == "camera":
             row.operator("cs2rig.map_camera_view", text="Camera View", icon="CAMERA_DATA")
+    if collections:
         body.prop(wm, "cs2rig_crop_radius")
         row = body.row(align=True)
-        row.operator("cs2rig.crop_map_area", icon="MESH_CUBE")
+        row.operator("cs2rig.crop_map_view", icon="VIEW_CAMERA")
+        live_on = mapcrop_mod.is_live_active(context)
+        row.operator(
+            "cs2rig.toggle_live_crop",
+            text="Live View",
+            depress=live_on,
+            icon="CHECKBOX_HLT" if live_on else "CHECKBOX_DEHLT",
+        )
         cropped = _crop_map_name(context)
         state = mapcrop_mod.crop_state(context, cropped) if cropped else None
+        has_spots = bool(mapnav.spots_in_scene(context))
+        if has_spots or state is not None:
+            row = body.row(align=True)
+            if has_spots:
+                row.operator("cs2rig.crop_map_area", icon="MESH_CUBE")
+            if state is not None:
+                row.operator("cs2rig.reset_map_crop", text="Reset Crop", icon="X").name = cropped
         if state is not None:
-            row.operator("cs2rig.reset_map_crop", text="Reset Crop", icon="X").name = cropped
             body.label(text=state.status_line(), icon="MESH_CUBE")
             body.label(text=state.detail_line())
     body.operator("cs2rig.import_campath", icon="IMPORT")
@@ -3976,6 +4070,8 @@ _classes = (
     CS2RIG_OT_apply_map_probes,
     CS2RIG_OT_teleport_to_spot,
     CS2RIG_OT_map_camera_view,
+    CS2RIG_OT_crop_map_view,
+    CS2RIG_OT_toggle_live_crop,
     CS2RIG_OT_crop_map_area,
     CS2RIG_OT_reset_map_crop,
     CS2RIG_OT_import_campath,
@@ -4001,6 +4097,8 @@ def register():
         bpy.app.handlers.load_pre.append(_forget_glove_job)
     if _forget_finish_job not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_forget_finish_job)
+    if _forget_live_crop not in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.append(_forget_live_crop)
     if _on_file_loaded not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_file_loaded)
     _start_log()
@@ -4237,8 +4335,8 @@ def register():
     wm.cs2rig_crop_radius = FloatProperty(
         name="Crop Radius",
         description=(
-            "How far around the chosen Map Location a crop keeps geometry and interior lights, "
-            "in metres. The map's sun and real HDR sky are always kept"
+            "How far around the current 3D view, Camera or chosen Map Location a crop or Live View "
+            "keeps geometry and interior lights, in metres. The map's sun and real HDR sky are always kept"
         ),
         min=crop_core.MIN_RADIUS,
         max=crop_core.MAX_RADIUS,
@@ -4246,6 +4344,7 @@ def register():
         subtype="DISTANCE",
         step=10,
         precision=1,
+        update=_on_crop_radius_changed,
     )
     wm.cs2rig_clips = CollectionProperty(type=CS2RIG_ClipName)
     wm.cs2rig_clip = StringProperty(name="Clip", description="The game animation to load on the selected agent")
@@ -4364,8 +4463,11 @@ def unregister():
         bpy.app.handlers.load_pre.remove(_forget_glove_job)
     if _forget_finish_job in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_forget_finish_job)
+    if _forget_live_crop in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.remove(_forget_live_crop)
     if _on_file_loaded in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_file_loaded)
+    mapcrop_mod.stop_live_crop(None, restore=False)
     _cancel_jobs()
     _map_job = _preview_job = _glove_job = _finish_job = None
     if _exit_hooked:

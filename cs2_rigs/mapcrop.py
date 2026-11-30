@@ -43,6 +43,7 @@ only keep extra faces, never drop one that is inside.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 
 import bmesh
 import bpy
@@ -60,6 +61,27 @@ CROP_LIGHTS_PROP = "cs2rig_crop_lights"
 CROP_EXCLUDED_PROP = "cs2rig_crop_excluded"
 CROP_STATE_PROP = "cs2rig_crop_state"  # one JSON object of every cropped map, on the scene
 FACE_MARGIN = 0.35  # metres of faces kept past the crop box, so no inside face is lost
+LIVE_INTERVAL = 0.12  # seconds between live view-distance checks (~8 Hz)
+
+
+@dataclass
+class _LiveSession:
+    scene_name: str
+    map_name: str
+    radius: float
+    meshes: list[tuple[bpy.types.Object, crop_core.AABB, int]]
+    lights: list[tuple[bpy.types.Object, str, tuple[float, float, float]]]
+    total_objects: int
+    total_triangles: int
+    total_lights: int
+    linked_meshes: set[bpy.types.Object] = field(default_factory=set)
+    linked_lights: set[bpy.types.Object] = field(default_factory=set)
+    last_center: tuple[float, float, float] | None = None
+    last_radius: float = 0.0
+    last_label: str = "Viewport"
+
+
+_live_session: _LiveSession | None = None
 
 
 def map_collection(scene: bpy.types.Scene, map_name: str) -> bpy.types.Collection | None:
@@ -119,29 +141,106 @@ def cropped_maps(context: bpy.types.Context) -> dict[str, crop_core.CropState]:
     return found
 
 
-def crop_map(
+def _active_region_3d(context: bpy.types.Context):
+    """The active 3D viewport's RegionView3D, even when called from the N-panel or a timer."""
+    region_data = getattr(context, "region_data", None)
+    if region_data is not None and hasattr(region_data, "view_matrix"):
+        return region_data
+    space_data = getattr(context, "space_data", None)
+    if space_data is not None and getattr(space_data, "type", "") == "VIEW_3D":
+        rv3d = getattr(space_data, "region_3d", None)
+        if rv3d is not None:
+            return rv3d
+    best = None
+    best_pixels = -1
+    wm = getattr(context, "window_manager", None)
+    for window in (wm.windows if wm is not None else ()):
+        screen = getattr(window, "screen", None)
+        if screen is None:
+            continue
+        for area in screen.areas:
+            if area.type != "VIEW_3D":
+                continue
+            pixels = int(area.width) * int(area.height)
+            if pixels > best_pixels:
+                for space in area.spaces:
+                    if space.type == "VIEW_3D" and space.region_3d is not None:
+                        best = space.region_3d
+                        best_pixels = pixels
+                        break
+    return best
+
+
+def view_location(context: bpy.types.Context) -> tuple[Vector, str, str]:
+    """Current camera/viewport eye position as `(world_point, source_key, label)`.
+
+    Uses the active Scene Camera when looking through it (or in background mode),
+    the 3D viewport camera eye in perspective / Walk-Fly mode, and the viewport
+    pivot in orthographic mode.
+    """
+    scene = getattr(context, "scene", None)
+    camera = scene.camera if scene is not None else None
+    rv3d = _active_region_3d(context)
+    if rv3d is not None:
+        if rv3d.view_perspective == "CAMERA" and camera is not None:
+            return camera.matrix_world.translation.copy(), "camera", "Camera"
+        if rv3d.view_perspective == "ORTHO":
+            return rv3d.view_location.copy(), "view", "Viewport"
+        eye = rv3d.view_location + (rv3d.view_rotation @ Vector((0.0, 0.0, rv3d.view_distance)))
+        return eye, "view", "Viewport"
+    if camera is not None:
+        return camera.matrix_world.translation.copy(), "camera", "Camera"
+    active = getattr(context, "active_object", None)
+    if active is not None:
+        return active.matrix_world.translation.copy(), "view", "View"
+    return Vector((0.0, 0.0, 0.0)), "view", "View"
+
+
+def target_map_name(context: bpy.types.Context, preferred: str = "") -> str:
+    """The map in this scene a view crop or Live View should act on."""
+    from . import maps as maps_mod
+
+    names = list(maps_mod.maps_in_scene(context.scene))
+    if not names:
+        return ""
+    if preferred and preferred in names:
+        return preferred
+    if len(names) == 1:
+        return names[0]
+    if _live_session is not None and _live_session.map_name in names:
+        return _live_session.map_name
+    cropped = [name for name in cropped_maps(context) if name in names]
+    if len(cropped) == 1:
+        return cropped[0]
+    return names[0]
+
+
+def crop_map_at(
     context: bpy.types.Context,
     map_name: str,
-    spot,
+    center,
     radius: float,
+    *,
+    spot_key: str = "view",
+    spot_label: str = "Viewport",
 ) -> crop_core.CropState:
-    """Keep only what is within `radius` metres of a map location.
+    """Keep only what is within `radius` metres of `center`, cutting boundary meshes cleanly.
 
     Returns the state the panel shows. Cropping a map that is already cropped
-    replaces the old crop, starting from the whole map again.
+    (or in Live View) replaces the old crop, starting from the whole map again.
     """
-    from . import mapnav as mapnav_mod
-
     scene = context.scene
     collection = map_collection(scene, map_name)
     if collection is None:
         raise RuntimeError(f"{map_name} is not in this scene.")
+    if _live_session is not None and _live_session.map_name == map_name:
+        stop_live_crop(context, restore=False)
     radius = crop_core.clamp_radius(radius)
     if crop_collection(scene, map_name) is not None or crop_state(context, map_name) is not None:
         reset_crop(context, map_name)
     context.view_layer.update()
 
-    centre = mapnav_mod.spot_location(context, map_name, spot, snap_floor=True)
+    centre = Vector((float(center[0]), float(center[1]), float(center[2])))
     volume = crop_core.crop_volume(centre, radius)
 
     crop = _make_crop_collection(scene, map_name)
@@ -198,8 +297,8 @@ def crop_map(
 
         state = crop_core.CropState(
             map_name=map_name,
-            spot_key=str(getattr(spot, "key", "")),
-            spot_label=str(getattr(spot, "label", "")) or "Map location",
+            spot_key=str(spot_key or ""),
+            spot_label=str(spot_label or "") or "Viewport",
             radius=radius,
             center=tuple(float(value) for value in centre),
             kept_objects=kept,
@@ -209,6 +308,7 @@ def crop_map(
             total_lights=total_lights,
             kept_triangles=kept_triangles,
             total_triangles=total_triangles,
+            mode=crop_core.MODE_CROP,
         )
         crop[CROP_STATE_PROP] = state.to_json()
         _store_state(scene, state)
@@ -223,8 +323,290 @@ def crop_map(
         raise
 
 
+def crop_map(
+    context: bpy.types.Context,
+    map_name: str,
+    spot,
+    radius: float,
+) -> crop_core.CropState:
+    """Keep only what is within `radius` metres of a map location."""
+    from . import mapnav as mapnav_mod
+
+    centre = mapnav_mod.spot_location(context, map_name, spot, snap_floor=True)
+    return crop_map_at(
+        context,
+        map_name,
+        centre,
+        radius,
+        spot_key=str(getattr(spot, "key", "")),
+        spot_label=str(getattr(spot, "label", "")) or "Map location",
+    )
+
+
+def crop_map_to_view(
+    context: bpy.types.Context,
+    map_name: str,
+    radius: float,
+) -> crop_core.CropState:
+    """Crop the map within `radius` metres of the current 3D viewport eye or active Camera."""
+    centre, source_key, label = view_location(context)
+    return crop_map_at(
+        context,
+        map_name,
+        centre,
+        radius,
+        spot_key=source_key,
+        spot_label=label,
+    )
+
+
+def is_live_active(context: bpy.types.Context | None = None, map_name: str | None = None) -> bool:
+    """True while Live View distance streaming is running for the scene (and optional map)."""
+    if _live_session is None:
+        return False
+    if context is not None and context.scene is not None and _live_session.scene_name != context.scene.name:
+        return False
+    if map_name is not None and _live_session.map_name != map_name:
+        return False
+    return True
+
+
+def _tag_ui_redraw() -> None:
+    wm = getattr(bpy.context, "window_manager", None)
+    for window in (wm.windows if wm is not None else ()):
+        screen = getattr(window, "screen", None)
+        if screen is None:
+            continue
+        for area in screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+
+
+def _live_timer_tick() -> float | None:
+    global _live_session
+    if _live_session is None:
+        return None
+    context = bpy.context
+    if context is None or context.scene is None or context.scene.name != _live_session.scene_name:
+        stop_live_crop(None, restore=False)
+        return None
+    try:
+        updated = update_live_crop(context)
+        if updated:
+            _tag_ui_redraw()
+    except ReferenceError:
+        stop_live_crop(None, restore=False)
+        return None
+    except Exception:
+        return LIVE_INTERVAL
+    return LIVE_INTERVAL if _live_session is not None else None
+
+
+def start_live_crop(
+    context: bpy.types.Context,
+    map_name: str,
+    radius: float,
+    *,
+    center_override=None,
+) -> crop_core.CropState:
+    """Stream nearby map geometry and lights smoothly as the viewport or Walk/Fly camera moves.
+
+    Caches static world AABBs once and performs fast differential link/unlink
+    updates (no boundary face cutting while flying) so navigation stays smooth.
+    """
+    global _live_session
+    scene = context.scene
+    collection = map_collection(scene, map_name)
+    if collection is None:
+        raise RuntimeError(f"{map_name} is not in this scene.")
+    if _live_session is not None:
+        stop_live_crop(context, restore=True)
+    if crop_collection(scene, map_name) is not None or crop_state(context, map_name) is not None:
+        reset_crop(context, map_name)
+    context.view_layer.update()
+
+    radius = crop_core.clamp_radius(radius)
+    meshes: list[tuple[bpy.types.Object, crop_core.AABB, int]] = []
+    lights_index: list[tuple[bpy.types.Object, str, tuple[float, float, float]]] = []
+    total_objects = 0
+    total_triangles = 0
+    total_lights = 0
+    for obj in list(collection.all_objects):
+        if obj.type == "MESH" and obj.data is not None:
+            total_objects += 1
+            faces = len(obj.data.polygons)
+            total_triangles += faces
+            if not obj.hide_viewport:
+                meshes.append((obj, _world_bounds(obj), faces))
+        elif obj.type == "LIGHT" and obj.data is not None:
+            total_lights += 1
+            pos = obj.matrix_world.translation
+            lights_index.append((obj, str(obj.data.type), (float(pos.x), float(pos.y), float(pos.z))))
+
+    crop = _make_crop_collection(scene, map_name)
+    lights = _make_lights_collection(crop, map_name)
+    top = _layer_collection(context, collection)
+    prev_excluded = bool(top.exclude) if top is not None else False
+    try:
+        if top is not None:
+            crop[CROP_EXCLUDED_PROP] = prev_excluded
+            top.exclude = True
+        map_lights = _map_lights_collection(collection)
+        if map_lights is not None:
+            lights.hide_viewport = map_lights.hide_viewport
+            lights.hide_render = map_lights.hide_render
+
+        _live_session = _LiveSession(
+            scene_name=scene.name,
+            map_name=map_name,
+            radius=radius,
+            meshes=meshes,
+            lights=lights_index,
+            total_objects=total_objects,
+            total_triangles=total_triangles,
+            total_lights=total_lights,
+        )
+        update_live_crop(context, radius=radius, force=True, center_override=center_override)
+        if not bpy.app.timers.is_registered(_live_timer_tick):
+            bpy.app.timers.register(_live_timer_tick, first_interval=LIVE_INTERVAL, persistent=False)
+        state = crop_state(context, map_name)
+        assert state is not None
+        return state
+    except Exception:
+        _live_session = None
+        if top is not None:
+            top.exclude = prev_excluded
+        _drop_crop_collections(crop)
+        _forget_state(scene, map_name)
+        context.view_layer.update()
+        raise
+
+
+def update_live_crop(
+    context: bpy.types.Context,
+    *,
+    radius: float | None = None,
+    force: bool = False,
+    center_override=None,
+) -> bool:
+    """Apply one differential streaming pass for the active Live View session.
+
+    Returns True when the linked object set or state changed.
+    """
+    session = _live_session
+    if session is None:
+        return False
+    scene = context.scene
+    if scene is None or scene.name != session.scene_name:
+        stop_live_crop(None, restore=False)
+        return False
+    crop = crop_collection(scene, session.map_name)
+    lights = crop_lights_collection(scene, session.map_name)
+    if crop is None or lights is None or map_collection(scene, session.map_name) is None:
+        stop_live_crop(None, restore=False)
+        return False
+
+    new_radius = crop_core.clamp_radius(radius if radius is not None else session.radius)
+    if center_override is not None:
+        centre_tuple = (float(center_override[0]), float(center_override[1]), float(center_override[2]))
+        source_key, label = "view", session.last_label or "Viewport"
+    else:
+        centre_vec, source_key, label = view_location(context)
+        centre_tuple = (float(centre_vec.x), float(centre_vec.y), float(centre_vec.z))
+
+    if not force and not crop_core.live_needs_update(session.last_center, centre_tuple, session.last_radius, new_radius):
+        return False
+
+    wanted_meshes: set[bpy.types.Object] = set()
+    kept_triangles = 0
+    for obj, box, faces in session.meshes:
+        if crop_core.aabb_intersects_sphere(box, centre_tuple, new_radius):
+            wanted_meshes.add(obj)
+            kept_triangles += faces
+
+    to_add = wanted_meshes - session.linked_meshes
+    to_remove = session.linked_meshes - wanted_meshes
+    for obj in to_remove:
+        try:
+            crop.objects.unlink(obj)
+        except RuntimeError:
+            pass
+    for obj in to_add:
+        try:
+            crop.objects.link(obj)
+        except RuntimeError:
+            pass
+    session.linked_meshes = wanted_meshes
+
+    wanted_lights: set[bpy.types.Object] = set()
+    for obj, kind, pos in session.lights:
+        if crop_core.keep_light(kind, pos, centre_tuple, new_radius):
+            wanted_lights.add(obj)
+
+    lights_add = wanted_lights - session.linked_lights
+    lights_remove = session.linked_lights - wanted_lights
+    for obj in lights_remove:
+        try:
+            lights.objects.unlink(obj)
+        except RuntimeError:
+            pass
+    for obj in lights_add:
+        try:
+            lights.objects.link(obj)
+        except RuntimeError:
+            pass
+    session.linked_lights = wanted_lights
+
+    session.radius = new_radius
+    session.last_radius = new_radius
+    session.last_center = centre_tuple
+    session.last_label = label
+
+    state = crop_core.CropState(
+        map_name=session.map_name,
+        spot_key=source_key,
+        spot_label=label,
+        radius=new_radius,
+        center=centre_tuple,
+        kept_objects=len(wanted_meshes),
+        total_objects=session.total_objects,
+        cut_objects=0,
+        kept_lights=len(wanted_lights),
+        total_lights=session.total_lights,
+        kept_triangles=kept_triangles,
+        total_triangles=session.total_triangles,
+        mode=crop_core.MODE_LIVE,
+    )
+    crop[CROP_STATE_PROP] = state.to_json()
+    _store_state(scene, state)
+    return True
+
+
+def set_live_radius(context: bpy.types.Context, radius: float) -> bool:
+    """Update the active Live View bubble immediately when the Crop Radius slider moves."""
+    if not is_live_active(context):
+        return False
+    return update_live_crop(context, radius=radius, force=True)
+
+
+def stop_live_crop(context: bpy.types.Context | None = None, *, restore: bool = True) -> bool:
+    """Stop Live View streaming and optionally restore the whole map."""
+    global _live_session
+    session = _live_session
+    _live_session = None
+    if bpy.app.timers.is_registered(_live_timer_tick):
+        bpy.app.timers.unregister(_live_timer_tick)
+    if session is None:
+        return False
+    if restore and context is not None and context.scene is not None and context.scene.name == session.scene_name:
+        reset_crop(context, session.map_name)
+    return True
+
+
 def reset_crop(context: bpy.types.Context, map_name: str) -> bool:
     """Show the whole map again and drop everything the crop made."""
+    if _live_session is not None and _live_session.map_name == map_name:
+        stop_live_crop(context, restore=False)
     scene = context.scene
     crop = crop_collection(scene, map_name)
     if crop is None:
@@ -244,6 +626,8 @@ def reset_crop(context: bpy.types.Context, map_name: str) -> bool:
 
 def forget_map(scene: bpy.types.Scene, map_name: str) -> None:
     """Drop a removed map's crop, without touching the map's own data."""
+    if _live_session is not None and _live_session.map_name == map_name:
+        stop_live_crop(None, restore=False)
     crop = crop_collection(scene, map_name)
     if crop is not None:
         _drop_crop_collections(crop)

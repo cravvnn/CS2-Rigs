@@ -385,6 +385,8 @@ LABELS = {
     cs2_rigs.CS2RIG_OT_apply_map_probes: "Apply Indoor Cubemap",
     cs2_rigs.CS2RIG_OT_teleport_to_spot: "Teleport",
     cs2_rigs.CS2RIG_OT_map_camera_view: "Camera View",
+    cs2_rigs.CS2RIG_OT_crop_map_view: "Crop Around View",
+    cs2_rigs.CS2RIG_OT_toggle_live_crop: "Live View",
     cs2_rigs.CS2RIG_OT_crop_map_area: "Crop to Location",
     cs2_rigs.CS2RIG_OT_reset_map_crop: "Reset Crop",
     cs2_rigs.CS2RIG_OT_import_campath: "Import Camera Path",
@@ -775,6 +777,8 @@ for expected in (
     "cs2rig.apply_map_sky",
     "cs2rig.apply_map_probes",
     "cs2rig.teleport_to_spot",
+    "cs2rig.crop_map_view",
+    "cs2rig.toggle_live_crop",
     "cs2rig.crop_map_area",
     "cs2rig.import_campath",
     "cs2rig.apply_hdri",
@@ -1001,6 +1005,19 @@ assert cs2_rigs.mapcrop_mod.crop_state(context, "de_dust2_vanity") is None
 assert not [collection for collection in bpy.data.collections if collection.get("cs2rig_crop_map")]
 reset_closed = draw("map back after a crop, collapsed", context, all_closed=True)
 assert reset_closed["sections"]["cs2rig_map"]["header_texts"] == ["Map", "de_dust2_vanity"]
+
+# Live View distance streaming + Crop Around View, then cleanly restored.
+assert bpy.ops.cs2rig.toggle_live_crop() == {"FINISHED"}
+assert cs2_rigs.mapcrop_mod.is_live_active(context, "de_dust2_vanity")
+live_closed = draw("map in Live View streaming, collapsed", context, all_closed=True)
+assert live_closed["sections"]["cs2rig_map"]["header_texts"] == ["Map", "de_dust2_vanity · Live 25 m"], live_closed[
+    "sections"
+]["cs2rig_map"]
+assert bpy.ops.cs2rig.crop_map_view() == {"FINISHED"}
+assert not cs2_rigs.mapcrop_mod.is_live_active(context, "de_dust2_vanity")
+assert cs2_rigs.mapcrop_mod.crop_state(context, "de_dust2_vanity") is not None
+assert bpy.ops.cs2rig.reset_map_crop(name="de_dust2_vanity") == {"FINISHED"}
+assert cs2_rigs.mapcrop_mod.crop_state(context, "de_dust2_vanity") is None
 
 # Studio Kit active, turntable toggled on, then cleanly removed.
 assert bpy.ops.cs2rig.add_studio() == {"FINISHED"}

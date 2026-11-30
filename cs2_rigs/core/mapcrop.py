@@ -48,6 +48,11 @@ KEEP = "keep"
 CULL = "cull"
 CUT = "cut"
 
+MODE_CROP = "crop"
+MODE_LIVE = "live"
+LIVE_MIN_STEP = 0.75  # metres the camera moves before live streaming updates
+LIVE_STEP_FRACTION = 0.06  # fraction of radius for larger view bubbles
+
 STATE_VERSION = 1
 
 
@@ -188,6 +193,19 @@ def keep_light(kind: str, location, center, radius: float) -> bool:
     return math.dist(tuple(float(value) for value in location[:3]), tuple(float(value) for value in center[:3])) <= light_reach(radius)
 
 
+def live_needs_update(last_center, center, last_radius: float, radius: float) -> bool:
+    """Whether the camera moved or the radius changed enough to refresh Live View."""
+    if last_center is None:
+        return True
+    radius = clamp_radius(radius)
+    if abs(radius - clamp_radius(last_radius)) >= 0.25:
+        return True
+    step = max(LIVE_MIN_STEP, radius * LIVE_STEP_FRACTION)
+    a = tuple(float(value) for value in last_center[:3])
+    b = tuple(float(value) for value in center[:3])
+    return math.dist(a, b) >= step
+
+
 def format_metres(value: float) -> str:
     """A radius for the panel, without a trailing ``.0``."""
     return f"{round(float(value), 1):g} m"
@@ -214,14 +232,19 @@ class CropState:
     total_lights: int = 0
     kept_triangles: int = 0
     total_triangles: int = 0
+    mode: str = MODE_CROP
     version: int = STATE_VERSION
 
     @property
     def active(self) -> bool:
         return self.kept_objects > 0 and self.spot_label != ""
 
+    @property
+    def is_live(self) -> bool:
+        return self.mode == MODE_LIVE
+
     def as_dict(self) -> dict:
-        return {
+        data = {
             "version": int(self.version),
             "map": self.map_name,
             "spot": self.spot_key,
@@ -236,12 +259,18 @@ class CropState:
             "kept_triangles": int(self.kept_triangles),
             "total_triangles": int(self.total_triangles),
         }
+        if self.mode != MODE_CROP:
+            data["mode"] = self.mode
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "CropState":
         if not isinstance(data, dict):
             raise TypeError("a crop state must be a mapping")
         center = tuple(float(value) for value in (data.get("center") or (0.0, 0.0, 0.0))[:3])
+        mode = str(data.get("mode") or MODE_CROP)
+        if mode not in (MODE_CROP, MODE_LIVE):
+            mode = MODE_CROP
         return cls(
             map_name=str(data.get("map") or ""),
             spot_key=str(data.get("spot") or ""),
@@ -255,6 +284,7 @@ class CropState:
             total_lights=_count(data.get("total_lights")),
             kept_triangles=_count(data.get("kept_triangles")),
             total_triangles=_count(data.get("total_triangles")),
+            mode=mode,
             version=_count(data.get("version")) or STATE_VERSION,
         )
 
@@ -277,12 +307,14 @@ class CropState:
 
     def header_summary(self) -> str:
         """A short label for a collapsed Map section header."""
-        return f"Crop {format_metres(self.radius)}"
+        prefix = "Live" if self.is_live else "Crop"
+        return f"{prefix} {format_metres(self.radius)}"
 
     def status_line(self) -> str:
         """The panel's status line for an active crop."""
+        prefix = "Live View" if self.is_live else "Cropped"
         return (
-            f"Cropped: {self.spot_label} · {format_metres(self.radius)} "
+            f"{prefix}: {self.spot_label} · {format_metres(self.radius)} "
             f"({format_count(self.kept_objects)} / {format_count(self.total_objects)} objects)"
         )
 
@@ -290,8 +322,11 @@ class CropState:
         """The second panel line: what happened to lights and triangles."""
         lights = f"{format_count(self.kept_lights)} / {format_count(self.total_lights)} lights"
         triangles = f"{format_count(self.kept_triangles)} / {format_count(self.total_triangles)} triangles"
-        cut = f"{format_count(self.cut_objects)} cut" if self.cut_objects else "none cut"
-        return f"{lights} · {triangles} · {cut}"
+        if self.is_live:
+            tail = "streaming"
+        else:
+            tail = f"{format_count(self.cut_objects)} cut" if self.cut_objects else "none cut"
+        return f"{lights} · {triangles} · {tail}"
 
 
 def _count(value) -> int:
