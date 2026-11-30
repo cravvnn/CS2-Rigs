@@ -348,6 +348,11 @@ def attach_weapon(context: bpy.types.Context, session: Session, armature: bpy.ty
     )
     root.matrix_basis.identity()
 
+    from . import fp_rig, rig
+
+    pose_mod = fp_rig if is_viewmodel_arms(armature) else rig
+    keep_rig_mode = pose_mod.has_rig(armature) and not pose_mod.clip_mode(armature)
+
     action = armature.animation_data.action if armature.animation_data else None
     current_clip = action.get(CLIP_KEY_PROP, "") if action is not None else ""
     current_label = catalog_mod.clip_label(current_clip) if current_clip else ""
@@ -358,6 +363,10 @@ def attach_weapon(context: bpy.types.Context, session: Session, armature: bpy.ty
         if idle:
             try:
                 load_clip(context, session, armature, idle)
+                if keep_rig_mode and pose_mod.clip_mode(armature):
+                    # Capture the weapon-holding idle pose onto the controls so
+                    # an already-rigged agent stays immediately posable.
+                    pose_mod.enter_rig_mode(armature)
             except RuntimeError:
                 load_weapon_clip(context, session, armature)
         else:

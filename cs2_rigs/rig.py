@@ -965,6 +965,9 @@ def set_clip_mode(ob, clip) -> None:
             if constraint.name.startswith(RIG_CON) or constraint.name == PARENT_CONSTRAINT:
                 constraint.mute = bool(clip)
     set_eye_look_keys(ob, not clip)
+    ctrl_coll = ob.data.collections.get(rig_layout.COLL_CTRL)
+    if ctrl_coll is not None:
+        ctrl_coll.is_visible = not bool(clip)
     ob[PROP_CLIP] = bool(clip)
     ob.update_tag()
     bpy.context.view_layer.update()

@@ -19,7 +19,7 @@
 
 Import any CT or T agent with a 71-control full-body rig (or first-person viewmodel arms with a 52-control pose rig and calibrated POV camera), apply any finish with render-time pearlescence, gloves with cloth sheen and anisotropy, glitter/holo/foil/lenticular stickers, charms, StatTrak, Name Tags, agent patches or utility props — or paste a `!gen` code to build a loadout in one click — chain the game's own animation clips, and drop the scene into a real CS2 map with live view-distance cropping, spawns, camera paths, real skies and lighting. Everything is converted from the game files on your disk, offline.
 
-**Current release: 0.6.0-alpha · Windows x64 · Blender 5.3.**
+**Current release: 0.6.1-alpha · Windows x64 · Blender 5.3.**
 
 > **Alpha.** Expect rough edges and report what breaks. CS2 Rigs only reads the
 > game files on disk. It never opens, injects into or talks to the running game.

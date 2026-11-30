@@ -2420,6 +2420,9 @@ class CS2RIG_OT_pose_mode(bpy.types.Operator):
     def execute(self, context):
         armature = importer.find_character_rig(context)
         importer.require_visible(armature)
+        module = _pose_rig(armature)
+        if module.clip_mode(armature):
+            module.enter_rig_mode(armature)
         importer._make_active(context, armature)
         bpy.ops.object.mode_set(mode="POSE")
         return {"FINISHED"}
@@ -2469,6 +2472,9 @@ class CS2RIG_OT_select_controls(_CharacterOperator):
     def execute(self, context):
         armature = importer.find_character_rig(context)
         importer.require_visible(armature)
+        module = _pose_rig(armature)
+        if module.clip_mode(armature):
+            module.enter_rig_mode(armature)
         importer._make_active(context, armature)
         if context.mode != "POSE":
             bpy.ops.object.mode_set(mode="POSE")
@@ -3724,7 +3730,8 @@ def _draw_pose(layout, context, armature: bpy.types.Object) -> None:
     module = _pose_rig(armature)
     added = module.has_rig(armature)
     clip = module.clip_mode(armature) if added else False
-    body = _section(layout, "cs2rig_pose", "Pose Controls", "On" if added else "Off", default_closed=True)
+    summary = ("Clip Mode" if clip else "On") if added else "Off"
+    body = _section(layout, "cs2rig_pose", "Pose Controls", summary, default_closed=True)
     if body is None:
         return
     if not added:
@@ -3957,6 +3964,11 @@ class CS2RIG_PT_main(bpy.types.Panel):
         elif armature is not None:
             layout.label(text=f"Acting on {_agent_title(armature)}", icon="ARMATURE_DATA")
         layout.label(text=_next_hint(context, armature, standalone), icon="INFO")
+        if armature is not None and _pose_rig(armature).has_rig(armature) and _pose_rig(armature).clip_mode(armature):
+            box = layout.box()
+            box.label(text="Clip Mode: playing game animation.", icon="ACTION")
+            op = box.operator("cs2rig.clip_mode", text="Switch to Rig Mode to Pose", icon="ARMATURE_DATA")
+            op.clip = False
         if wm.cs2rig_error:
             col = layout.column()
             col.alert = True

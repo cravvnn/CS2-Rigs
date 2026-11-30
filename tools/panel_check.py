@@ -526,6 +526,20 @@ sas = cs2_rigs.importer.find_agent_armature(context)
 assert cs2_rigs.rig.has_rig(sas), "Auto-Add Pose Controls on did not build the controls"
 assert len(cs2_rigs.rig.rigged_limbs(sas)) == 4
 assert cs2_rigs.rig.follows(sas) == list(cs2_rigs.rig.FOLLOWS)
+# Holding a weapon on an auto-rigged agent captures the idle pose and stays in Rig Mode.
+wm.cs2rig_weapon = "ak47"
+assert bpy.ops.cs2rig.attach_weapon() == {"FINISHED"}
+assert not cs2_rigs.rig.clip_mode(sas), "Hold Weapon left an already-rigged agent muted in Clip Mode"
+assert sas.data.collections["CS2 Controls"].is_visible, "CS2 Controls hidden in Rig Mode"
+# Explicit Clip Mode hides muted controls and shows a one-click return banner at the top of the panel.
+assert bpy.ops.cs2rig.clip_mode(clip=True) == {"FINISHED"}
+assert not sas.data.collections["CS2 Controls"].is_visible, "muted CS2 Controls stayed visible in Clip Mode"
+clip_banner = draw("auto-rigged agent in Clip Mode", context)
+assert "Switch to Rig Mode to Pose" in clip_banner["texts"], clip_banner["texts"]
+assert bpy.ops.cs2rig.pose_mode() == {"FINISHED"}
+assert not cs2_rigs.rig.clip_mode(sas), "Switch to Pose Mode did not return from Clip Mode to Rig Mode"
+assert sas.data.collections["CS2 Controls"].is_visible
+bpy.ops.object.mode_set(mode="OBJECT")
 # Saved v4 rigs must stay removable through Remove Pose Controls after the v4->v5 bump.
 sas[cs2_rigs.rig.RIG_VERSION_PROP] = 4
 assert cs2_rigs.CS2RIG_OT_remove_rig.poll(context), "Remove Pose Controls poll rejected a saved v4 rig"

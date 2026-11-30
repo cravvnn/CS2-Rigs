@@ -279,6 +279,9 @@ def set_clip_mode(target, clip: bool) -> bool:
         for constraint in pose_bone.constraints:
             if constraint.name.startswith(PART_CONSTRAINT):
                 constraint.mute = clip
+    ctrl_coll = root.data.collections.get(rig_layout.COLL_CTRL)
+    if ctrl_coll is not None:
+        ctrl_coll.is_visible = not clip
     root[PROP_CLIP] = clip
     root.update_tag()
     bpy.context.view_layer.update()
@@ -291,10 +294,12 @@ def enter_rig_mode(target) -> bool:
 
 
 def select_controls(context, target) -> int:
-    """Select every part control, so they can be moved together."""
+    """Select every part control, switching to Rig Mode first if muted in Clip Mode."""
     root = _root(target)
     if root is None or not has_rig(root):
         return 0
+    if clip_mode(root):
+        enter_rig_mode(root)
     importer.require_visible(root)
     _set_active(root)
     if context.mode != "POSE":
