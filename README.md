@@ -17,9 +17,9 @@
 
 </div>
 
-Import any CT or T agent with a 71-control full-body rig (or first-person viewmodel arms with a calibrated POV camera), apply any finish, gloves, stickers, charm, StatTrak counter or Name Tag — or paste a `!gen` code to build it in one click — chain the game's own animation clips, and drop the scene into a real CS2 map with spawns, camera paths, real skies and lighting. Everything is converted from the game files on your disk, offline.
+Import any CT or T agent with a 71-control full-body rig (or first-person viewmodel arms with a 52-control pose rig and calibrated POV camera), apply any finish with render-time pearlescence, gloves with cloth sheen and anisotropy, glitter/holo/foil/lenticular stickers, charms, StatTrak, Name Tags, agent patches or utility props — or paste a `!gen` code to build a loadout in one click — chain the game's own animation clips, and drop the scene into a real CS2 map with live view-distance cropping, spawns, camera paths, real skies and lighting. Everything is converted from the game files on your disk, offline.
 
-**Current release: 0.5.0-alpha · Windows x64 · Blender 5.3.**
+**Current release: 0.6.0-alpha · Windows x64 · Blender 5.3.**
 
 > **Alpha.** Expect rough edges and report what breaks. CS2 Rigs only reads the
 > game files on disk. It never opens, injects into or talks to the running game.
@@ -31,28 +31,36 @@ Import any CT or T agent with a 71-control full-body rig (or first-person viewmo
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/fp-pov.png" alt="First-person viewmodel arms with Sport Gloves | Vice and AK-47 | Inheritance"></td>
-    <td width="50%"><img src="docs/gen-stickers.png" alt="AK-47 | Bloodsport with 4x Crown (Foil) stickers applied from a !gen code"></td>
+    <td width="50%"><img src="docs/fp-rig.png" alt="First-person control rig posed with AK-47 | Inheritance, Sport Gloves | Vice and SAS sleeves"></td>
+    <td width="50%"><img src="docs/pearlescent-printstream.png" alt="Desert Eagle | Printstream with render-time pearlescence shader"></td>
   </tr>
   <tr>
-    <td align="center"><sub><b>First-Person Arms & POV Camera</b> · Viewmodel clips, sleeves & custom gloves</sub></td>
-    <td align="center"><sub><b>!gen Loadouts & Live Stickers</b> · 11,918 stickers, scrape wear & custom placement</sub></td>
+    <td align="center"><sub><b>First-Person Control Rig & POV Camera</b> · 52 IK/FK & finger controls, sleeves & gloves</sub></td>
+    <td align="center"><sub><b>Render-Time Pearlescence</b> · Printstream & anodized Doppler iridescence</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/attachments.png" alt="AK-47 with That's Bananas charm, glowing 001337 StatTrak counter, and PHANTOM Name Tag"></td>
-    <td width="50%"><img src="docs/studio-rim.png" alt="CT Diver agent holding AK-47 | Bloodsport in Rim Studio lighting"></td>
+    <td width="50%"><img src="docs/stickers-glitter-holo.png" alt="M4A4 with Glitter, Holo, Foil and Lenticular stickers layered on native UVs"></td>
+    <td width="50%"><img src="docs/weapon-parts.png" alt="AK-47 with posed magazine and bolt alongside Butterfly Knife with part controls"></td>
   </tr>
   <tr>
-    <td align="center"><sub><b>Charms, StatTrak & Name Tags</b> · 143 charms, live 6-digit LED & engraved plaque</sub></td>
-    <td align="center"><sub><b>One-Click Studio & 21 CS2 HDRIs</b> · 3-point lighting, backdrop & turntable</sub></td>
+    <td align="center"><sub><b>Glitter, Holo, Foil & Lenticular Stickers</b> · 11,918 stickers with live UV transforms</sub></td>
+    <td align="center"><sub><b>Weapon Part Controls</b> · Magazines, bolts, slides, triggers, silencers & knife blades</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/rig-eyes.png" alt="Close-up of FBI agent with clamped eye-target tracking"></td>
-    <td width="50%"><img src="docs/map-teleport.png" alt="SAS agent grounded on Dust II Bombsite A framed from an imported HLAE camera path"></td>
+    <td width="50%"><img src="docs/c4-closeup.png" alt="C4 Explosive prop with glowing 7355608 dot-matrix LED readout"></td>
+    <td width="50%"><img src="docs/map-crop.png" alt="Dust II Bombsite A cropped cleanly to a 25 m diorama with real CS2 HDR sky"></td>
   </tr>
   <tr>
-    <td align="center"><sub><b>71-Control Full-Body Rig & Eyes</b> · IK/FK limbs, 38 finger curls, eye aim & blink</sub></td>
-    <td align="center"><sub><b>Maps, Teleport & Campaths</b> · Real HDR skies, spawns & HLAE / SourceMVM paths</sub></td>
+    <td align="center"><sub><b>Utility Props & Live C4 LED</b> · C4, grenades, defuse kit, Zeus x27 & chicken</sub></td>
+    <td align="center"><sub><b>Map Area Cropping & Live View</b> · Crop Around View, Live View streaming & Map Locations</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/agent-patches.png" alt="FBI agent wearing Crazy Banana and Howl embroidered patches"></td>
+    <td width="50%"><img src="docs/eye-world-lock.png" alt="FBI agent with head turned while world-locked eyes stay fixed on the camera lens"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>Agent Patches</b> · Real outfit patch slots with embroidered normal relief</sub></td>
+    <td align="center"><sub><b>World-Locked Eyes & Auto-Rig</b> · Head turns freely while eyes stay pinned</sub></td>
   </tr>
 </table>
 
@@ -66,7 +74,7 @@ Import any CT or T agent with a 71-control full-body rig (or first-person viewmo
    After that, opening a saved file fills the lists and matches them to the agent in it.
 5. Choose an agent and press **Import Agent** (or **Import First-Person**), then **Hold Weapon**, **Apply Finish**, **Load Clip** and **Add Pose Controls**.
 
-The tab is split into **Agent**, **Weapon**, **Loadouts**, **Stickers**, **Attachments**, **Gloves**, **Animation**, **Pose Controls** (or **POV Camera** for first-person rigs), **Map**, **Studio** and **Tools**.
+The tab is split into **Agent**, **Weapon** *(with Part Controls)*, **Loadouts**, **Stickers**, **Attachments** *(with Agent Patch)*, **Gloves**, **Animation**, **POV Camera** *(first-person)*, **Pose Controls**, **Props**, **Map** *(with Cropping & Live View)*, **Studio** and **Tools**.
 Collapsed section headers show what is in them, such as the held weapon and its finish, and the top of the tab says
 what to do next. A failed step stays at the top with **Open Log Folder** until the next step works.
 
@@ -82,12 +90,12 @@ The game is found through Steam. If it is somewhere unusual, set **Game Folder**
 
 ## Features
 
-- **Agents & first-person arms.** All 80 third-person agents with their materials and skeleton, plus first-person viewmodel arms with agent sleeves, custom gloves and a calibrated Source 2 POV camera.
-- **Weapons & attachments.** Every weapon and knife (held or standalone), all 143 CS2 charms with live offset/scale, the real StatTrak module with a live 0–999,999 LED counter, custom Name Tag plaques, holstered back/hip/belt weapons, and Dual Berettas with left-hand tracking.
-- **Finishes, stickers & `!gen` loadouts.** Weapon, knife and glove finishes built the way the game builds them, live UV-layered stickers across 11,918 kits, `!gen` / `!gengl` code paste & copy, and saved Loadout Presets.
+- **Agents & first-person arms.** All 80 third-person agents (with **Auto-Add Pose Controls** enabled by default) plus first-person viewmodel arms with agent sleeves, custom gloves, a calibrated Source 2 POV camera, and a 52-control first-person IK/FK + finger pose rig.
+- **Weapons, part controls & props.** Every weapon and knife (held or standalone) with non-destructive **Part Controls** for magazines, bolts, slides, triggers, silencers and knife blades; all 143 charms, live StatTrak LEDs, engraved Name Tags, holstered weapons, Dual Berettas left-hand tracking, **Agent Patches**, and standalone **Props** (C4 with live `7355608` LED readout, grenades, defuse kit, Zeus x27 and chicken).
+- **Render-time shader fidelity.** Real pearlescence for Printstream and anodized Doppler/Gamma Doppler finishes, glitter micro-flake / holo / foil / lenticular sticker shaders across 11,918 kits, cloth sheen and anisotropic gloss for gloves, `!gen` / `!gengl` code paste & copy, and complete **Loadout Presets** capturing the full agent + weapon + attachments + patches setup.
 - **Animation clips & NLA chaining.** Every third-person and viewmodel game clip with a visual Clip Browser, **Append to NLA** clip chaining with smooth crossfades, and an **In-Place** horizontal root-motion lock.
-- **Full-body pose controls.** 71 controls across all CT and T agents — root, pelvis, spine, neck, head, IK/FK arms and legs with calibrated poles, 38 per-finger curl controls, eye-target tracking with blink, weapon/hand follow switches, and **Rig Mode / Clip Mode** with pose capture.
-- **Maps, teleport, campaths & lighting.** Game maps with real HDR `.exr` skyboxes, calibrated lights, indoor cubemap probes, spawn/bombsite/callout **Teleport**, **HLAE & SourceMVM camera path import**, plus a one-click **Studio** kit and standalone 21-sky CS2 HDRI picker.
+- **Full-body & first-person pose controls.** 71 controls on third-person agents (root, pelvis, spine, neck, head, IK/FK arms and legs, 38 finger curls, clamped eye tracking with **Eye Target Locked to World** and **Eye Blink**, weapon/hand follow switches) and 52 controls on first-person arms, both with **Rig Mode / Clip Mode** pose capture.
+- **Maps, cropping, teleport, campaths & lighting.** Game maps with real HDR `.exr` skyboxes, calibrated lights, indoor cubemap probes, non-destructive **Crop Around View**, **Live View** real-time distance streaming (works in Walk/Fly mode and Camera View), **Crop to Location**, spawn/bombsite/callout **Teleport**, **HLAE & SourceMVM camera path import**, plus a one-click **Studio** kit and standalone 21-sky CS2 HDRI picker.
 
 ### Agents, clips and NLA chaining
 
@@ -185,11 +193,7 @@ Choose a map and press **Add Map** (3–5 minutes and ~1 GB the first time, seco
 
 This is an alpha. Not done yet:
 
-- **Glove finishes:** the anisotropic gloss of a few newer silk finishes is not reproduced, and Blender's cloth sheen is a little softer than the game's.
-- **Render-time effects:** pearlescence, glitter and iridescence (and glitter/lenticular sticker effects).
-- **Weapon parts in clips:** move only in clips made for the held weapon; weapon parts have no manual controls yet.
-- **Maps:** no baked lightmaps and cannot be cropped to an area yet.
-- **Pose controls:** first-person rigs still use game clips and FK rather than a custom control rig.
+- **Maps:** baked CS2 lightmaps are not imported yet (maps use their real HDR skybox, sun, interior lights and indoor cubemap probes).
 - **Long paths:** Blender cannot open paths over 259 characters; set a short **Cache Folder** such as `C:\cs2-rigs` if your Windows username is long.
 
 ## Support
@@ -199,11 +203,11 @@ Include the CS2 Rigs version, what you chose and pressed, and `cs2-rigs.log` (**
 
 ## Development
 
-`cs2_rigs/core` has no Blender imports and is covered by 427 unit tests in `tests/`:
+`cs2_rigs/core` has no Blender imports and is covered by 542 unit tests in `tests/`:
 
     .venv\Scripts\python -m pytest -q tests
 
-Headless Blender checks live in `tools/` (`panel_check.py`, `rig_check.py`, `weapon_check.py`, `reopen_check.py`, `map_check.py`, `smoke_blender.py`). Build the extension zip with:
+Headless Blender checks live in `tools/` (`panel_check.py`, `rig_check.py`, `fp_rig_check.py`, `shader_check.py`, `parts_props_check.py`, `mapcrop_check.py`, `polish_check.py`, `weapon_check.py`, `reopen_check.py`, `map_check.py`, `smoke_blender.py`). Build the extension zip with:
 
     blender --command extension build --source-dir cs2_rigs --output-dir dist
 
