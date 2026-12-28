@@ -19,7 +19,7 @@
 
 Import any CT or T agent with a 71-control full-body rig (or first-person viewmodel arms with a 52-control pose rig and calibrated POV camera), apply any finish with render-time pearlescence, gloves with cloth sheen and anisotropy, glitter/holo/foil/lenticular stickers, charms, StatTrak, Name Tags, agent patches or utility props — or paste a `!gen` code to build a loadout in one click — chain the game's own animation clips, and drop the scene into a real CS2 map with live view-distance cropping, spawns, camera paths, real skies and lighting. Everything is converted from the game files on your disk, offline.
 
-**Current release: 0.6.2-alpha · Windows x64 · Blender 5.3.**
+**Current release: 0.7.0-alpha · Windows x64 · Blender 5.3.**
 
 > **Alpha.** Expect rough edges and report what breaks. CS2 Rigs only reads the
 > game files on disk. It never opens, injects into or talks to the running game.
@@ -95,7 +95,7 @@ The game is found through Steam. If it is somewhere unusual, set **Game Folder**
 - **Render-time shader fidelity.** Real pearlescence for Printstream and anodized Doppler/Gamma Doppler finishes, glitter micro-flake / holo / foil / lenticular sticker shaders across 11,918 kits, cloth sheen and anisotropic gloss for gloves, `!gen` / `!gengl` code paste & copy, and complete **Loadout Presets** capturing the full agent + weapon + attachments + patches setup.
 - **Animation clips & NLA chaining.** Every third-person and viewmodel game clip with a visual Clip Browser, **Append to NLA** clip chaining with smooth crossfades, and an **In-Place** horizontal root-motion lock.
 - **Full-body & first-person pose controls.** 71 controls on third-person agents (root, pelvis, spine, neck, head, IK/FK arms and legs, 38 finger curls, clamped eye tracking with **Eye Target Locked to World** and **Eye Blink**, weapon/hand follow switches) and 52 controls on first-person arms, both with **Rig Mode / Clip Mode** pose capture.
-- **Maps, cropping, teleport, campaths & lighting.** Game maps with real HDR `.exr` skyboxes, calibrated lights, indoor cubemap probes, non-destructive **Crop Around View**, **Live View** real-time distance streaming (works in Walk/Fly mode and Camera View), **Crop to Location**, spawn/bombsite/callout **Teleport**, **HLAE & SourceMVM camera path import**, plus a one-click **Studio** kit and standalone 21-sky CS2 HDRI picker.
+- **Maps, live environments, hybrid lightmaps, cropping & campaths.** Game maps with real HDR `.exr` skyboxes, calibrated lights, indoor cubemap probes, **Toggleable Hybrid Map Lightmaps** (CS2 `irradiance` + `directional_irradiance` + live Sun), **Live Environment** controls (Time of Day presets, synced Sun/sky rotation, real CS2 Distance Fog, animated `prop_dynamic` fans/flags/cloth, live Wetness & Puddles, and 3–4 s **Map Environment Only** mode), non-destructive **Crop Around View**, **Live View** real-time distance streaming, **Crop to Location**, spawn/bombsite/callout **Teleport**, **HLAE & SourceMVM camera path import**, plus a one-click **Studio** kit and standalone 21-sky CS2 HDRI picker.
 
 ### Agents, clips and NLA chaining
 
@@ -191,9 +191,8 @@ Choose a map and press **Add Map** (3–5 minutes and ~1 GB the first time, seco
 
 ## Known issues
 
-This is an alpha. Not done yet:
+This is an alpha. Current limitations:
 
-- **Maps:** baked CS2 lightmaps are not imported yet (maps use their real HDR skybox, sun, interior lights and indoor cubemap probes).
 - **Long paths:** Blender cannot open paths over 259 characters; set a short **Cache Folder** such as `C:\cs2-rigs` if your Windows username is long.
 
 ## Support
@@ -203,7 +202,7 @@ Include the CS2 Rigs version, what you chose and pressed, and `cs2-rigs.log` (**
 
 ## Development
 
-`cs2_rigs/core` has no Blender imports and is covered by 542 unit tests in `tests/`:
+`cs2_rigs/core` has no Blender imports and is covered by 684 unit tests in `tests/`:
 
     .venv\Scripts\python -m pytest -q tests
 
