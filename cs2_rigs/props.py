@@ -28,6 +28,7 @@ PROP_ROOT_PROP = props_mod.PROP_ROOT_PROP
 PROP_LED_PROP = props_mod.PROP_LED_PROP
 
 C4_DISPLAY_MATERIAL = "weapon_c4_digits"
+C4_CODE_PROP = "cs2rig_c4_code"
 LED_IMAGE_PROP = "cs2rig_c4_image"
 LED_MATERIAL_PROP = "cs2rig_c4_material"
 LED_BACKING_PROP = "cs2rig_c4_backing"
@@ -93,14 +94,35 @@ def prop_label(target) -> str:
     return root.name.removesuffix(".prop") if root is not None else ""
 
 
+def _held_c4_root(target) -> bpy.types.Object | None:
+    """The held or standalone C4 weapon root for a weapon target, or None."""
+    if target is None:
+        return None
+    root = importer.weapon_root(target)
+    if root is not None and root.get(targets.WEAPON_KEY_PROP) == "c4":
+        return root
+    return None
+
+
 def c4_code(target) -> str:
-    state = prop_state(target)
-    return state.code if state is not None and state.is_c4 else ""
+    root = prop_root(target)
+    if root is not None:
+        state = prop_state(root)
+        if state is not None and state.is_c4:
+            return state.code
+    held = _held_c4_root(target)
+    if held is not None:
+        return props_mod.format_c4_code(held.get(C4_CODE_PROP, ""))
+    return ""
 
 
 def is_c4(target) -> bool:
-    state = prop_state(target)
-    return bool(state is not None and state.is_c4)
+    root = prop_root(target)
+    if root is not None:
+        state = prop_state(root)
+        if state is not None and state.is_c4:
+            return True
+    return _held_c4_root(target) is not None
 
 
 def available_props(session: Session) -> list[props_mod.Prop]:
@@ -317,7 +339,7 @@ def import_prop(context: bpy.types.Context, session: Session, prop_key: str) -> 
     state = props_mod.state_for(prop)
     root[PROP_STATE_PROP] = props_mod.serialize_state(state)
     if prop.is_c4:
-        _build_c4_led(context, root, prop, state.code)
+        _build_c4_led(context, root, prop.key, state.code)
 
     importer._make_active(context, root)
     context.view_layer.update()
@@ -454,7 +476,7 @@ def _black_backing(material: bpy.types.Material | None, owner: str) -> bpy.types
     return backing
 
 
-def _build_c4_led(context: bpy.types.Context, root: bpy.types.Object, prop: props_mod.Prop, code: str) -> bpy.types.Object | None:
+def _build_c4_led(context: bpy.types.Context, root: bpy.types.Object, key: str, code: str) -> bpy.types.Object | None:
     """Put a crisp, glowing 5x7 LCD of the bomb code on the C4's own screen surface."""
     screen, slot = _c4_screen(root)
     if screen is None:
@@ -521,26 +543,63 @@ def _build_c4_led(context: bpy.types.Context, root: bpy.types.Object, prop: prop
     led.matrix_parent_inverse.identity()
     led.matrix_basis.identity()
     led[ROLE_PROP] = PROP_ROLE
-    led[PROP_KEY_PROP] = prop.key
+    led[PROP_KEY_PROP] = key
     led[PROP_LED_PROP] = owner
     return led
 
 
-def update_c4_code(target, text: str) -> bool:
-    """Rewrite the C4's LED with a new code, live, and remember it on the prop."""
-    root = prop_root(target)
-    if root is None or root.get(PROP_KEY_PROP) != "c4":
-        return False
+def setup_c4_weapon(context: bpy.types.Context, root: bpy.types.Object) -> bpy.types.Object | None:
+    """Give a held or standalone C4 weapon the same live LED readout as the C4 prop.
+
+    The model's screen material is a dynamic in-game display that exports blank;
+    the LED mesh sits flush on its screen and shows CS2's 7355608 code, kept on
+    the weapon root so removing or saving the weapon preserves it.
+    """
+    if root is None or root.get(targets.WEAPON_KEY_PROP) != "c4":
+        return None
+    if root.get(C4_CODE_PROP) in (None, ""):
+        root[C4_CODE_PROP] = props_mod.DEFAULT_C4_CODE
+    code = props_mod.format_c4_code(root.get(C4_CODE_PROP, ""))
     owner = importer.instance_id(root)
+    existing = next(
+        (obj for obj in root.children_recursive if obj.type == "MESH" and obj.get(PROP_LED_PROP) == owner),
+        None,
+    )
+    if existing is not None:
+        return existing
+    return _build_c4_led(context, root, "c4", code)
+
+
+def update_c4_code(target, text: str) -> bool:
+    """Rewrite the C4's LED with a new code, live, and remember it on the prop or held weapon."""
+    root = prop_root(target)
+    held = _held_c4_root(target) if root is None else None
+    if root is not None and root.get(PROP_KEY_PROP) != "c4":
+        return False
+    if root is None and held is None:
+        return False
+    source = root if root is not None else held
+    owner = importer.instance_id(source)
     code = props_mod.format_c4_code(text)
     images = [image for image in bpy.data.images if image.get(LED_IMAGE_PROP) == owner]
     for image in images:
         image.pixels[:] = props_mod.c4_led_pixels(code)
         image.update()
-    state = prop_state(root)
-    if state is not None:
-        root[PROP_STATE_PROP] = props_mod.serialize_state(props_mod.PropState(key=state.key, label=state.label, model=state.model, code=code))
+    if root is not None:
+        state = prop_state(root)
+        if state is not None:
+            root[PROP_STATE_PROP] = props_mod.serialize_state(props_mod.PropState(key=state.key, label=state.label, model=state.model, code=code))
+    else:
+        source[C4_CODE_PROP] = code
     return bool(images)
+
+
+def cleanup_c4_led(root: bpy.types.Object | None) -> None:
+    """Remove a weapon C4's LED material and image when the weapon goes away."""
+    if root is None:
+        return
+    owner = importer.instance_id(root)
+    _clean_led(owner)
 
 
 # --------------------------------------------------------------------------- #

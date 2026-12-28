@@ -71,6 +71,22 @@ def test_list_puts_the_held_weapon_first_and_world_before_menus():
     assert [clip.category for clip in cb.clips_in(CLIPS, tree[0], "")][:4] == ["world/rifle"] * 3 + ["world/knife"]
 
 
+def test_c4_bomb_clips_group_under_equipment_and_sort_first():
+    clips = [
+        cb.Clip("animation/anims/world/equipment/c4/idle_c4"),
+        cb.Clip("animation/anims/world/equipment/c4/planting"),
+        cb.Clip("animation/anims/world/rifle/rifle_ak/idle_ak"),
+    ]
+    tree = cb.build_tree(clips)
+    keys = [node.key for node in tree]
+    assert "world/equipment" in keys
+    node = tree[keys.index("world/equipment")]
+    folder = cb.held_folder(clips, "equipment", "c4")
+    assert folder == "c4"
+    assert [clip.name for clip in cb.clips_in(clips, node, "", folder)] == ["idle_c4", "planting"]
+    assert cb.weapon_folder_score(clips[1], "c4") == 2
+
+
 def test_held_folder_matching():
     assert cb.weapon_folder_score(by_name("reload_aug"), "aug") == 3
     assert cb.weapon_folder_score(by_name("reload_aug"), "ak47") == 0

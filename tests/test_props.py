@@ -55,6 +55,7 @@ def test_every_utility_the_panel_offers_is_specified():
         "incendiarygrenade",
         "decoy",
         "defuser",
+        "defuser_multimeter",
         "taser",
         "chicken",
     )
@@ -70,6 +71,7 @@ def test_the_real_package_paths_are_found():
         "incendiarygrenade": "weapons/models/grenade/incendiary/weapon_incendiarygrenade.vmdl_c",
         "decoy": "weapons/models/grenade/decoy/weapon_decoy.vmdl_c",
         "defuser": "weapons/models/defuser/defuser.vmdl_c",
+        "defuser_multimeter": "weapons/models/c4/defuse_multimeter.vmdl_c",
         "taser": "weapons/models/taser/weapon_pist_taser.vmdl_c",
         "chicken": "models/chicken/chicken.vmdl_c",
     }
@@ -125,6 +127,11 @@ def test_prop_metadata():
     assert prop.is_c4
     assert prop.stem == "weapon_c4"
     assert not next(p for p in pr.resolve_props(entries()) if p.key == "defuser").is_c4
+    handheld = next(p for p in pr.resolve_props(entries()) if p.key == "defuser_multimeter")
+    assert handheld.label == "Defuser (Handheld)"
+    assert handheld.kind == pr.KIND_EQUIPMENT
+    assert handheld.model == "weapons/models/c4/defuse_multimeter.vmdl_c"
+    assert not handheld.is_c4
 
 
 def test_the_c4_code_is_digits_only_and_never_blank():

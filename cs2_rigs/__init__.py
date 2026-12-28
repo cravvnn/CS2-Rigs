@@ -540,6 +540,10 @@ def _on_c4_code_changed(self, context) -> None:
     if _syncing_prop or context is None:
         return
     root = props_mod.find_prop(context)
+    if root is None:
+        target = importer.find_weapon_target(context)
+        if target is not None and props_mod.is_c4(target):
+            root = target
     if root is not None:
         props_mod.update_c4_code(root, self.cs2rig_c4_code)
 
@@ -554,6 +558,9 @@ def _sync_prop_controls(context) -> None:
     _syncing_prop = True
     try:
         if root is None:
+            target = importer.find_weapon_target(context)
+            if target is not None and props_mod.is_c4(target):
+                wm.cs2rig_c4_code = props_mod.c4_code(target)
             return
         key = props_mod.prop_key(root)
         _choose(wm, "cs2rig_prop", key, _prop_items)
@@ -3840,6 +3847,9 @@ def _draw_weapon(
     applied = _applied_line(target)
     if applied:
         body.label(text=applied, icon="CHECKMARK")
+    if props_mod.is_c4(target):
+        body.prop(wm, "cs2rig_c4_code")
+        body.label(text="The LED shows this code live on the C4's screen.", icon="LIGHT")
     _draw_parts(body, context, target)
 
 
@@ -4110,7 +4120,7 @@ def _draw_props(layout, context) -> None:
     row.operator("cs2rig.import_prop", icon="IMPORT")
     row.operator("cs2rig.remove_prop", text="", icon="X")
     if root is None:
-        body.label(text="C4, grenades, defuse kit, Zeus x27 and the chicken.", icon="INFO")
+        body.label(text="C4, grenades, defuse kit, handheld defuser, Zeus x27 and the chicken.", icon="INFO")
         return
     if props_mod.is_c4(root):
         body.prop(wm, "cs2rig_c4_code")

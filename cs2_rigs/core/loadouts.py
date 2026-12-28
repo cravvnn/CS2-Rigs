@@ -42,9 +42,10 @@ MAX_PATCH_SLOTS = 3
 NAME_TAG_LIMIT = 20
 MAX_KILLS = 999999
 HOLSTER_SLOTS = ("primary", "pistol", "knife")
-CHARM_OFFSET_LIMIT = 5.0
+CHARM_OFFSET_LIMIT = 200.0
 CHARM_SCALE_MIN = 0.2
 CHARM_SCALE_MAX = 5.0
+STICKER_SLAB_ID = 37  # the Sticker Slab keychain shows a wrapped sticker (cs2inspects stores it in pattern)
 
 _INT = re.compile(r"[+-]?\d+\Z")
 
@@ -212,6 +213,9 @@ class GenSticker:
     # CS2/G2 stickers carry a size multiplier (1.0 = preset size); the legacy
     # extended !gen form carries the shader's inverse-size scale directly.
     scale_is_shader: bool = False
+    # Preset slot the code's offsets are measured from, when the code says so
+    # (G2, inspect data and cs2inspects !gens carry the anchor preset in `slot`).
+    anchor: int | None = None
 
     @property
     def placed(self) -> bool:
@@ -229,6 +233,7 @@ class GenCharm:
     pattern: int = 0
     offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
     scale: float = 1.0
+    wrapped_sticker: int = 0
 
 
 @dataclass(frozen=True)
@@ -305,6 +310,7 @@ def _sticker(
     rotation: float = 0.0,
     scale: float = 0.0,
     scale_is_shader: bool = False,
+    anchor: int | None = None,
 ) -> GenSticker:
     if sticker_id == 0:
         return EMPTY_STICKER
@@ -315,6 +321,7 @@ def _sticker(
         rotation=rotation or None,
         scale=scale or None,
         scale_is_shader=bool(scale_is_shader and scale),
+        anchor=anchor,
     )
 
 
@@ -565,25 +572,28 @@ def _parse_g2_code(
         sticker_id = int(row["id"])
         if not sticker_id:
             continue
-        slot = int(row["slot"])
-        if not 0 <= slot < MAX_STICKERS:
-            raise LoadoutError(f"Sticker slot must be between 0 and {MAX_STICKERS - 1}, got {slot}.")
-        slots[slot] = _placed_sticker(
+        anchor = int(row["slot"])
+        sticker = _placed_sticker(
             sticker_id,
             max(0.0, min(1.0, float(row["wear"]))),
             x=float(row["x"]),
             y=float(row["y"]),
             rotation=float(row["rotation"]),
             scale=float(row["scale"]),
+            anchor=anchor,
         )
+        _claim_slot(slots, anchor, sticker)
     keychain = fields.get("keychain")
     charm = None
     if keychain and keychain.get("id"):
+        charm_id = int(keychain["id"])
+        pattern = int(keychain.get("pattern", 0))
         charm = GenCharm(
-            id=int(keychain["id"]),
-            pattern=int(keychain.get("pattern", 0)),
+            id=charm_id,
+            pattern=pattern,
             offset=(float(keychain["x"]), float(keychain["y"]), float(keychain["z"])),
             scale=float(keychain.get("scale") or 1.0),
+            wrapped_sticker=_wrapped_sticker(charm_id, pattern),
         )
     return _finalize_code(
         item,
@@ -620,7 +630,18 @@ def _float_from_bits(bits: int) -> float:
 
 
 def _decode_sticker_block(buf: bytes) -> dict:
-    row = {"slot": None, "id": 0, "wear": 0.0, "scale": 1.0, "rotation": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pattern": 0}
+    row = {
+        "slot": None,
+        "id": 0,
+        "wear": 0.0,
+        "scale": 1.0,
+        "rotation": 0.0,
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0,
+        "pattern": 0,
+        "wrapped_sticker": 0,
+    }
     pos = 0
     while pos < len(buf):
         key, pos = _read_varint(buf, pos)
@@ -633,6 +654,8 @@ def _decode_sticker_block(buf: bytes) -> dict:
                 row["id"] = value
             elif field == 10:
                 row["pattern"] = value
+            elif field == 12:
+                row["wrapped_sticker"] = value
         elif wire == 5:
             if pos + 4 > len(buf):
                 raise ValueError("truncated sticker field")
@@ -779,11 +802,11 @@ def _parse_inspect_hex(
         if not sticker_id:
             continue
         if row["slot"] is not None:
-            slot = int(row["slot"])
+            anchor = int(row["slot"])
+            slot = anchor
         else:
+            anchor = None
             slot = next_slot
-        if not 0 <= slot < MAX_STICKERS:
-            raise LoadoutError(f"Sticker slot must be between 0 and {MAX_STICKERS - 1}, got {slot}.")
         next_slot = slot + 1
         wear = float(row["wear"])
         if not math.isfinite(wear):
@@ -794,14 +817,18 @@ def _parse_inspect_hex(
         x = float(row["x"]) if math.isfinite(float(row["x"])) else 0.0
         y = float(row["y"]) if math.isfinite(float(row["y"])) else 0.0
         rotation = float(row["rotation"]) if math.isfinite(float(row["rotation"])) else 0.0
-        slots[slot] = _placed_sticker(
+        sticker = _placed_sticker(
             sticker_id,
             max(0.0, min(1.0, wear)),
             x=x,
             y=y,
             rotation=rotation,
             scale=scale,
+            anchor=anchor,
         )
+        target = _claim_slot(slots, slot, sticker)
+        if anchor is None:
+            next_slot = max(next_slot, target + 1)
     wear = float(fields["wear"])
     if not math.isfinite(wear):
         wear = 0.0
@@ -816,11 +843,14 @@ def _parse_inspect_hex(
         x = float(row.get("x", 0.0)) if math.isfinite(float(row.get("x", 0.0))) else 0.0
         y = float(row.get("y", 0.0)) if math.isfinite(float(row.get("y", 0.0))) else 0.0
         z = float(row.get("z", 0.0)) if math.isfinite(float(row.get("z", 0.0))) else 0.0
+        charm_id = int(row["id"])
+        pattern = max(0, int(row.get("pattern", 0) or 0))
         charm = GenCharm(
-            id=int(row["id"]),
-            pattern=max(0, int(row.get("pattern", 0) or 0)),
+            id=charm_id,
+            pattern=pattern,
             offset=(x, y, z),
             scale=scale,
+            wrapped_sticker=_wrapped_sticker(charm_id, pattern, int(row.get("wrapped_sticker", 0) or 0)),
         )
         break
     kills = int(fields.get("kill_eater_value", 0) or 0)
@@ -886,6 +916,7 @@ def _placed_sticker(
     y: float = 0.0,
     rotation: float = 0.0,
     scale: float = 1.0,
+    anchor: int | None = None,
 ) -> GenSticker:
     if sticker_id == 0:
         return EMPTY_STICKER
@@ -895,7 +926,34 @@ def _placed_sticker(
         offset=(x, y) if (x or y) else None,
         rotation=rotation or None,
         scale=scale if (scale > 1e-6 and abs(scale - 1.0) > 1e-4) else None,
+        anchor=anchor,
     )
+
+
+def _claim_slot(slots: list[GenSticker], preferred: int, sticker: GenSticker) -> int:
+    """Put a sticker in its declared slot, or the next free one when codes reuse an anchor.
+
+    G2, inspect and cs2inspects codes carry the preset anchor in each sticker's
+    slot field. A free-placed sticker (the 5th slot on weapons with four presets)
+    can share its anchor with another sticker, so the second one takes the spare
+    slot instead of overwriting the first.
+    """
+    if not 0 <= preferred < MAX_STICKERS:
+        raise LoadoutError(f"Sticker slot must be between 0 and {MAX_STICKERS - 1}, got {preferred}.")
+    target = preferred
+    if slots[target].id:
+        target = next((index for index in range(MAX_STICKERS) if not slots[index].id), preferred)
+    slots[target] = sticker
+    return target
+
+
+def _wrapped_sticker(charm_id: int, pattern: int, wrapped: int = 0) -> int:
+    """The sticker a Sticker Slab shows; inspect data carries it in its own field 12."""
+    if wrapped > 0:
+        return int(wrapped)
+    if charm_id == STICKER_SLAB_ID and pattern > 0:
+        return int(pattern)
+    return 0
 
 
 def _finalize_code(
@@ -950,6 +1008,7 @@ def _finalize_code(
             pattern=max(0, int(charm.pattern)),
             offset=offset,
             scale=scale,
+            wrapped_sticker=max(0, int(charm.wrapped_sticker)),
         )
     stattrak_out = None
     if stattrak is not None:
@@ -1069,7 +1128,15 @@ def _parse_numeric(
         except LoadoutError:
             classic = None
         if classic is not None:
-            charm = GenCharm(id=charm_id, pattern=charm_pattern) if charm_id else None
+            charm = (
+                GenCharm(
+                    id=charm_id,
+                    pattern=charm_pattern,
+                    wrapped_sticker=_wrapped_sticker(charm_id, charm_pattern),
+                )
+                if charm_id
+                else None
+            )
             return _finalize_code(
                 item, paint_id, seed, wear, classic, command, paints=paints, stickers=stickers, charm=charm
             )
@@ -1133,7 +1200,9 @@ def _parse_gens(
         )
         if not sticker_id:
             continue
-        slots[slot] = _sticker(sticker_id, scrape, x=x, y=y, rotation=rotation)
+        anchor = slot
+        sticker = _sticker(sticker_id, scrape, x=x, y=y, rotation=rotation, anchor=anchor)
+        _claim_slot(slots, slot, sticker)
     charm_id = _integer(trailing[32], "Charm id", minimum=0)
     charm_x = _number(trailing[33], "Charm X offset")
     charm_y = _number(trailing[34], "Charm Y offset")
@@ -1142,7 +1211,12 @@ def _parse_gens(
     stat_flag = _integer(trailing[30], "StatTrak flag", minimum=0, maximum=1)
     stat_kills = _integer(trailing[31], "StatTrak kills", minimum=0, maximum=1048575)
     charm = (
-        GenCharm(id=charm_id, pattern=charm_pattern, offset=(charm_x, charm_y, charm_z))
+        GenCharm(
+            id=charm_id,
+            pattern=charm_pattern,
+            offset=(charm_x, charm_y, charm_z),
+            wrapped_sticker=_wrapped_sticker(charm_id, charm_pattern),
+        )
         if charm_id > 0
         else None
     )

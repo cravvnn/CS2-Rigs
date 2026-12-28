@@ -16,7 +16,7 @@ from pathlib import Path
 from . import proc
 from .converter import Converter, PackageEntry
 
-CATALOGUE_VERSION = 1
+CATALOGUE_VERSION = 2
 
 PROP_ROLE = "prop"  # the value of core.targets.ROLE_PROP on every imported prop object
 PROP_KEY_PROP = "cs2rig_prop_key"
@@ -109,6 +109,13 @@ PROP_SPECS = (
     ),
     PropSpec("decoy", "Decoy Grenade", KIND_GRENADE, ("weapon_decoy",), ("weapons/models/grenade/decoy",)),
     PropSpec("defuser", "Defuse Kit", KIND_EQUIPMENT, ("defuser",), ("weapons/models/defuser",)),
+    PropSpec(
+        "defuser_multimeter",
+        "Defuser (Handheld)",
+        KIND_EQUIPMENT,
+        ("defuse_multimeter",),
+        ("weapons/models/c4",),
+    ),
     PropSpec("taser", "Zeus x27", KIND_EQUIPMENT, ("weapon_pist_taser",), ("weapons/models/taser",)),
     PropSpec("chicken", "Chicken", KIND_CHICKEN, ("chicken",), ("models/chicken",)),
 )

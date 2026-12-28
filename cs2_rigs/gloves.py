@@ -38,6 +38,10 @@ FP_MESH_PART = "viewmodel"  # the high-poly first-person mesh of a glove model
 TEXTURE_SIZE = 2048
 EXPORT_WORKERS = 4  # textures converted at once; the converter's staging is per process and thread
 SHEEN_NODE = "CS2Rig Sheen"  # the image node that feeds the cloth sheen
+# Blender's Principled sheen is a broad lobe that adds a pale veil over the
+# albedo at full weight. The game swaps cloth specular for a subtle velvet
+# edge, so drive the sheen gently instead of washing the colour out.
+SHEEN_BLENDER_SCALE = 0.25
 
 
 def _default_gloves(armature: bpy.types.Object) -> bpy.types.Object | None:
@@ -629,7 +633,8 @@ def _set_sheen(material: bpy.types.Material, path, spec: gloves_mod.Sheen, uv_ma
         return maths.outputs[0]
 
     tree.links.new(node.outputs["Color"], shader.inputs["Sheen Tint"])
-    weight = node.outputs["Alpha"] if spec.weight >= 0.999 else math_node("MULTIPLY", node.outputs["Alpha"], spec.weight)
+    effective_weight = spec.weight * SHEEN_BLENDER_SCALE
+    weight = node.outputs["Alpha"] if effective_weight >= 0.999 else math_node("MULTIPLY", node.outputs["Alpha"], effective_weight)
     tree.links.new(weight, shader.inputs["Sheen Weight"])
     for link in shader.inputs["Roughness"].links:
         # The game's sheen uses roughness squared, as Blender's sheen roughness does.

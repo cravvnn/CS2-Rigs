@@ -160,6 +160,27 @@ def _weapon_point(
     return point, attachment_matrix(_weapon_glb(session, weapon), point)
 
 
+def charm_offset_from_game_position(
+    session: Session,
+    target: bpy.types.Object,
+    position: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    """Convert a CS2 charm position (model inches) to our UI offset in centimetres.
+
+    Codes (G2, inspect data, cs2inspects) store where the charm sits in the
+    weapon model's own space, in inches, rather than a delta from the keychain
+    point in centimetres. Resolve it against the weapon's real keychain point and
+    express it in the attachment's local frame so the charm lands exactly there.
+    """
+    if attachments_mod.is_default_charm_position(position):
+        return (0.0, 0.0, 0.0)
+    _point, matrix = _weapon_point(session, target, "keychain")
+    to_blender = Matrix.Rotation(math.pi / 2, 4, "X")
+    target_point = to_blender @ Vector(attachments_mod.game_charm_point(position))
+    local = matrix.to_3x3().inverted() @ (target_point - matrix.translation)
+    return (round(local.x * 100.0, 4), round(local.y * 100.0, 4), round(local.z * 100.0, 4))
+
+
 def _agent_point(session: Session, agent: bpy.types.Object, name: str) -> tuple[attachments_mod.AttachmentPoint, Matrix]:
     key = agent.get(importer.AGENT_KEY_PROP, "")
     model = session.agent(key)
@@ -540,6 +561,7 @@ def attach_charm(
     offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
     scale: float = 1.0,
     pattern: int = 0,
+    wrapped_sticker: int = 0,
 ) -> attachments_mod.AttachedCharm:
     """Put a real CS2 charm on a held or standalone weapon's keychain point."""
     if slot != attachments_mod.CHARM_SLOT:
@@ -563,6 +585,7 @@ def attach_charm(
         offset=offset,
         scale=scale,
         pattern=int(pattern),
+        wrapped_sticker=int(wrapped_sticker),
     )
     _store(root, attachments_mod.CHARM_PROP, attachments_mod.serialize_charm(state))
     return state
@@ -609,6 +632,7 @@ def set_charm_placement(
         offset=offset,
         scale=scale,
         pattern=state.pattern,
+        wrapped_sticker=state.wrapped_sticker,
     )
     _store(root, attachments_mod.CHARM_PROP, attachments_mod.serialize_charm(state))
     return True

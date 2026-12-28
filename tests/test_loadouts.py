@@ -296,13 +296,37 @@ G2_AK_REDLINE_URL = (
     "MABwEayddXgAAAAACAAMAAAAAAAAnEAhAAEAAAAAAAAnEAhAAAAAAAAAAAAnEAhAAIAAAAAAAAAnEAAAAAAB9U"
 )
 G2_RICH = "G2:MABwJ_ComZoApyAkhJAEqAP-I_rYF3C7gAAAAAAAABMGoAAAAAAAATiAAFACaAMgBkAJZAAiZ6JA6Lc"
+G2_SKINWEB_URL = (
+    "https://skinweb.io/inspect?code=G2%3A"
+    "MAEAVJCQR6QAAAABuaAEAAAAAAAAAnEBuaAAABAADAAAnEBuaAIABAABAAAnEBuaAP_oP_rAAAnEBuaAH_vgB2EionEABKAAA98wKkOgEAA-gAACKsg"
+)
+CS2INSPECTS_GENS_CUSTOM = (
+    "!gens 16 1353 36 0.07 "
+    "0 3533 0 15 0.05 -0.08 "
+    "1 3533 0.01 0 0 0 "
+    "2 3533 0 0 0 0 "
+    "3 3533 0 0 0 0 "
+    "4 3533 0 45 0.12 0.34 "
+    "0 0 37 1.5 2.5 3.5 3533"
+)
+CS2INSPECTS_GENCODE2 = (
+    "!gens 16 1353 36 0.07 "
+    "1 3533 0 0 0 0 "
+    "0 3533 0 0 0.004 0.003 "
+    "2 3533 0 0 0.004 0.001 "
+    "3 3533 0 0 -0.096 -0.021 "
+    "1 3533 0 46.5 -0.066 0.118 "
+    "0 0 37 15.859 0.676 14.849 0"
+)
+CS2INSPECTS_G_CLASSIC = "!g 2036003225 1353 36 0.07 3533 0 3533 0.01 3533 0 3533 0 3533 0 37 3533"
 
 CS2INSPECTS_PAINTS = {
     282: SimpleNamespace(id=282, weapons=("weapon_ak47",)),
     639: SimpleNamespace(id=639, weapons=("weapon_ak47",)),
+    1353: SimpleNamespace(id=1353, weapons=("weapon_m4a1",)),
     10037: SimpleNamespace(id=10037, weapons=("sporty_gloves",)),
 }
-CS2INSPECTS_STICKERS = {37, 64, 76, 1056}
+CS2INSPECTS_STICKERS = {37, 64, 76, 1056, 3533}
 
 
 def test_parse_g2_simple():
@@ -376,6 +400,103 @@ def test_parse_g2_rejects_bad_checksum():
         lo.parse_gen_code(bad, TABLE)
     with pytest.raises(lo.LoadoutError, match="incomplete"):
         lo.parse_gen_code("G2:", TABLE)
+
+
+def test_parse_skinweb_craft_keeps_all_five_stickers_and_slab_position():
+    code = lo.parse_gen_code(
+        G2_SKINWEB_URL,
+        TABLE,
+        paints=CS2INSPECTS_PAINTS,
+        stickers=CS2INSPECTS_STICKERS,
+    )
+    assert code.defindex == 16 and code.key == "m4a4"
+    assert code.paint_id == 1353 and code.seed == 36
+    assert code.wear == pytest.approx(0.0699626, abs=1e-6)
+    assert [sticker.id for sticker in code.stickers] == [3533] * 5
+    assert code.sticker_count == 5
+    # G2 encodes the preset anchor in each sticker's slot field; the free fifth
+    # sticker shares slot 1's anchor and must move to the spare slot instead of
+    # overwriting the sticker already there.
+    assert [sticker.anchor for sticker in code.stickers] == [0, 1, 2, 3, 1]
+    assert code.stickers[0].offset == pytest.approx((0.004, 0.003))
+    assert code.stickers[1].offset is None
+    assert code.stickers[2].offset == pytest.approx((0.004, 0.001))
+    assert code.stickers[3].offset == pytest.approx((-0.096, -0.021))
+    assert code.stickers[4].offset == pytest.approx((-0.066, 0.118))
+    assert code.stickers[4].rotation == pytest.approx(46.5)
+    assert code.charm is not None
+    assert code.charm.id == 37 and code.charm.pattern == 0 and code.charm.wrapped_sticker == 0
+    assert code.charm.offset == pytest.approx((15.859, 0.676, 14.849))
+    assert code.charm.scale == pytest.approx(1.0)
+
+
+def test_inspect_and_cs2inspects_gens_place_the_fifth_sticker_on_its_anchor():
+    defaults = m4a4_defaults()
+    placement = sticker_core.resolve_sticker_placement(
+        defaults,
+        4,
+        offset=(-0.066, 0.118),
+        rotation_deg=46.5,
+        anchor=1,
+    )
+    assert placement.anchor == 1
+    assert placement.offset == pytest.approx((0.028 - 0.066, -0.389 + 0.118))
+    assert placement.rotation_turns == pytest.approx(46.5 / 360.0)
+    for text in (G2_SKINWEB_URL, CS2INSPECTS_GENCODE2):
+        code = lo.parse_gen_code(text, TABLE, paints=CS2INSPECTS_PAINTS, stickers=CS2INSPECTS_STICKERS)
+        assert code.sticker_count == 5
+        assert code.stickers[4].anchor == 1
+        assert code.stickers[4].offset == pytest.approx((-0.066, 0.118))
+        assert code.stickers[4].rotation == pytest.approx(46.5)
+        assert code.charm.offset == pytest.approx((15.859, 0.676, 14.849))
+
+
+def test_parse_cs2inspects_gens_custom_offsets_and_slab_sticker():
+    code = lo.parse_gen_code(
+        CS2INSPECTS_GENS_CUSTOM,
+        TABLE,
+        paints=CS2INSPECTS_PAINTS,
+        stickers=CS2INSPECTS_STICKERS,
+    )
+    assert code.defindex == 16 and code.paint_id == 1353
+    assert [sticker.id for sticker in code.stickers] == [3533] * 5
+    assert code.stickers[0].offset == pytest.approx((0.05, -0.08))
+    assert code.stickers[0].rotation == pytest.approx(15.0)
+    assert code.stickers[0].anchor == 0
+    assert code.stickers[1].offset is None and code.stickers[1].wear == pytest.approx(0.01)
+    assert code.stickers[4].offset == pytest.approx((0.12, 0.34))
+    assert code.stickers[4].rotation == pytest.approx(45.0)
+    assert code.stickers[4].anchor == 4
+    assert code.charm is not None and code.charm.id == 37
+    assert code.charm.offset == pytest.approx((1.5, 2.5, 3.5))
+    assert code.charm.pattern == 3533
+    assert code.charm.wrapped_sticker == 3533
+
+
+def test_parse_cs2inspects_classic_g_infers_m4a4_and_slab_sticker():
+    code = lo.parse_gen_code(
+        CS2INSPECTS_G_CLASSIC,
+        TABLE,
+        paints=CS2INSPECTS_PAINTS,
+        stickers=CS2INSPECTS_STICKERS,
+    )
+    assert code.defindex == 16 and code.key == "m4a4"
+    assert code.paint_id == 1353 and code.seed == 36
+    assert [sticker.id for sticker in code.stickers] == [3533] * 5
+    assert all(sticker.offset is None for sticker in code.stickers)
+    assert code.charm is not None and code.charm.id == 37
+    assert code.charm.wrapped_sticker == 3533
+
+
+def test_cs2inspects_response_lookup_helpers():
+    from core import cs2inspects as cs2i
+
+    assert cs2i.looks_like_lookup(CS2INSPECTS_G_CLASSIC)
+    assert not cs2i.looks_like_lookup(CS2INSPECTS_GENS_CUSTOM)
+    assert not cs2i.looks_like_lookup(G2_SKINWEB_URL)
+    found = cs2i._find_gens_code({"comboParts": [{"gencode2": CS2INSPECTS_GENCODE2}]})
+    assert found == CS2INSPECTS_GENCODE2
+    assert cs2i._find_gens_code({"genCode": "!gen 16 1353 36 0.07"}) == ""
 
 
 # --- cs2inspects numeric codes -----------------------------------------------
@@ -780,9 +901,9 @@ def test_charm_and_patch_helpers_ignore_partial_rows():
 def test_preset_clamps_charm_placement():
     preset = lo.LoadoutPreset(
         name="Loud charm",
-        charm=lo.PresetCharm(name="kc", offset=(9.0, -9.0, 2.0), scale=99.0),
+        charm=lo.PresetCharm(name="kc", offset=(999.0, -999.0, 2.0), scale=99.0),
     )
-    assert preset.charm == lo.PresetCharm(name="kc", offset=(5.0, -5.0, 2.0), scale=5.0)
+    assert preset.charm == lo.PresetCharm(name="kc", offset=(200.0, -200.0, 2.0), scale=5.0)
     assert lo.PresetCharm.from_dict({"name": "kc", "offset": [1, 2, 3], "scale": "x"}) == lo.PresetCharm(
         name="kc", offset=(1.0, 2.0, 3.0), scale=1.0
     )

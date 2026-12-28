@@ -356,6 +356,10 @@ def remove_weapon(target: bpy.types.Object) -> None:
     if root is None:
         return
     key = root.get(WEAPON_KEY_PROP, "")
+    if key == "c4":
+        from . import props as props_mod
+
+        props_mod.cleanup_c4_led(root)
     collections = list(root.users_collection) if is_standalone_weapon(root) else []
     for obj in [root, *root.children_recursive]:
         bpy.data.objects.remove(obj, do_unlink=True)
@@ -517,6 +521,10 @@ def import_weapon(context: bpy.types.Context, session: Session, weapon: Weapon) 
     collection = bpy.data.collections.new(weapon.name or weapon.label)
     context.scene.collection.children.link(collection)
     _setup_weapon_objects(objects, root, weapon, collection)
+    if weapon.key == "c4":
+        from . import props as props_mod
+
+        props_mod.setup_c4_weapon(context, root)
     _make_active(context, root)
     for obj in objects:
         obj.select_set(True)
@@ -546,6 +554,10 @@ def attach_weapon(context: bpy.types.Context, session: Session, armature: bpy.ty
     remove_weapon(armature)
     collection = (armature.users_collection or [context.scene.collection])[0]
     _setup_weapon_objects(objects, root, weapon, collection)
+    if weapon.key == "c4":
+        from . import props as props_mod
+
+        props_mod.setup_c4_weapon(context, root)
 
     bone = armature.data.bones[WEAPON_BONE]
     root.parent = armature

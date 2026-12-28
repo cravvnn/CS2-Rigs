@@ -9,6 +9,7 @@ import bpy
 
 from . import attachments, gloves, importer, paint, patches, stickers
 from .core import catalog as catalog_mod
+from .core import cs2inspects as cs2inspects_mod
 from .core import gloves as gloves_mod
 from .core import loadouts as loadouts_mod
 from .core import skins as skins_mod
@@ -68,7 +69,10 @@ def _resolve(
 ) -> tuple[loadouts_mod.GenCode, dict[int, skins_mod.PaintKit], dict[int, stickers.StickerKit]]:
     paints = {kit.id: kit for kit in session.skins()}
     sticker_kits = {kit.id: kit for kit in session.stickers()}
-    code = loadouts_mod.parse_gen_code(text, session.defindexes(), paints=paints, stickers=sticker_kits)
+    # cs2inspects' short `!g <code id>` craft carries its custom sticker
+    # placement server-side; resolve it to the full `!gens` form when online.
+    resolved = cs2inspects_mod.resolve_code(text)
+    code = loadouts_mod.parse_gen_code(resolved or text, session.defindexes(), paints=paints, stickers=sticker_kits)
     return code, paints, sticker_kits
 
 
@@ -109,6 +113,7 @@ def _apply_stickers(
             scale=spec.scale,
             rotation_deg=spec.rotation,
             scale_is_shader=spec.scale_is_shader,
+            anchor=spec.anchor,
         )
         stickers.apply_sticker(
             session,
@@ -142,14 +147,18 @@ def _apply_code_attachments(
             warnings.append(f"The code's charm (keychain {code.charm.id}) is not in the installed game.")
         else:
             try:
+                charm_offset = attachments.charm_offset_from_game_position(
+                    session, target, code.charm.offset
+                )
                 attachments.attach_charm(
                     session,
                     context,
                     target,
                     charm,
-                    offset=code.charm.offset,
+                    offset=charm_offset,
                     scale=code.charm.scale,
                     pattern=code.charm.pattern,
+                    wrapped_sticker=code.charm.wrapped_sticker,
                 )
                 count += 1
             except RuntimeError as exc:

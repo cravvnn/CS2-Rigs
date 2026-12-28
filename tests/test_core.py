@@ -458,6 +458,32 @@ def test_clips_are_matched_to_the_held_weapon():
     assert catalog.clip_family(taser) == "pistol"
 
 
+def test_c4_bomb_clips_are_linked_to_the_c4_weapon():
+    bomb = catalog.Weapon("c4", "weapons/models/c4/weapon_c4.vmdl_c", "other")
+    world = "animation/anims/world/"
+    clips = [
+        world + "equipment/c4/idle_c4",
+        world + "equipment/c4/planting",
+        world + "equipment/c4/draw_c4",
+        world + "equipment/healthshot/idle_healthshot",
+        world + "rifle/rifle_ak/idle_ak",
+        world + "shared/flashed/flashed",
+        "animation/anims/viewmodel/equipment/c4/plant_c4",
+    ]
+    assert catalog.clip_family(bomb) == "equipment"
+    matched = catalog.clips_for_weapon(clips, bomb)
+    assert matched == [
+        world + "equipment/c4/idle_c4",
+        world + "equipment/c4/planting",
+        world + "equipment/c4/draw_c4",
+        world + "shared/flashed/flashed",
+    ]
+    assert catalog.default_idle_clip(clips, bomb) == world + "equipment/c4/idle_c4"
+    assert catalog.clip_fits(world + "equipment/c4/planting", bomb)
+    assert not catalog.clip_fits(world + "rifle/rifle_ak/idle_ak", bomb)
+    assert catalog.weapon_skeleton_fits("c4", "animation/skeletons/weapons/c4.vnmskel")
+
+
 def test_clip_weapon_skeletons_are_matched_to_the_held_weapon():
     skeleton = "animation/skeletons/weapons/{}.vnmskel".format
     assert catalog.weapon_skeleton_fits("ak47", skeleton("ak47"))

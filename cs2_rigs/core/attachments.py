@@ -89,9 +89,32 @@ class AttachedCharm:
     label: str
     model: str
     slot: int = CHARM_SLOT
-    offset: tuple[float, float, float] = (0.0, 0.0, 0.0)  # centimetres
+    offset: tuple[float, float, float] = (0.0, 0.0, 0.0)  # centimetres from the keychain point
     scale: float = 1.0
     pattern: int = 0
+    wrapped_sticker: int = 0
+
+
+GAME_INCH_TO_METRE = 0.0254
+STICKER_SLAB_ID = 37
+
+
+def game_charm_point(position: tuple[float, float, float]) -> tuple[float, float, float]:
+    """A CS2 charm position (keychain x/y/z in inches, Source 2 axes) in glTF-space metres.
+
+    G2, inspect data and cs2inspects all store the charm's position in the weapon
+    model's own space in inches: x points down the barrel, y across it and z up.
+    The exported model is glTF (Y up), where those become (y, z, x) / 39.37.
+    """
+    values = (list(position) + [0.0, 0.0, 0.0])[:3]
+    x, y, z = (float(value) for value in values)
+    return (GAME_INCH_TO_METRE * y, GAME_INCH_TO_METRE * z, GAME_INCH_TO_METRE * x)
+
+
+def is_default_charm_position(position: tuple[float, float, float]) -> bool:
+    """True when a code leaves the charm at its model's own keychain point."""
+    values = list(position)[:3] + [0.0, 0.0, 0.0]
+    return all(abs(float(values[index])) <= 1e-6 for index in range(3))
 
 
 @dataclass(frozen=True)
@@ -450,6 +473,7 @@ def serialize_charm(charm: AttachedCharm) -> str:
             "offset": [round(float(value), 4) for value in charm.offset],
             "scale": round(float(charm.scale), 4),
             "pattern": int(charm.pattern),
+            "wrapped_sticker": int(charm.wrapped_sticker),
         }
     )
 
@@ -470,6 +494,7 @@ def deserialize_charm(raw: str) -> AttachedCharm | None:
             offset=(float(offset[0]), float(offset[1]), float(offset[2])),
             scale=float(row.get("scale", 1.0)),
             pattern=int(row.get("pattern", 0) or 0),
+            wrapped_sticker=int(row.get("wrapped_sticker", 0) or 0),
         )
     except (TypeError, ValueError, IndexError, KeyError):
         return None

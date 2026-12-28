@@ -298,6 +298,7 @@ def resolve_sticker_placement(
     scale: float | None = None,
     rotation_deg: float | None = None,
     scale_is_shader: bool = False,
+    anchor: int | None = None,
     fallback_offset: tuple[float, float] = FALLBACK_OFFSET,
     fallback_scale: float = FALLBACK_SCALE,
 ) -> StickerPlacement:
@@ -307,8 +308,15 @@ def resolve_sticker_placement(
     `rotation_deg` is added to the anchor's rotation and `scale` is a size
     multiplier (1.0 = preset size) unless `scale_is_shader` marks it as an
     explicit inverse-size shader scale from a legacy extended !gen code.
+    `anchor` overrides the slot's own preset anchor when a code names it
+    explicitly (G2, inspect data and cs2inspects `!gens` carry it per sticker).
     """
-    anchor = anchor_slot(defaults, slot)
+    anchor_idx = anchor_slot(defaults, slot)
+    if anchor is not None and defaults is not None:
+        named = defaults.slots.get(int(anchor))
+        if named is not None and named.scale > 0.0:
+            anchor_idx = int(anchor)
+    anchor = anchor_idx
     if anchor is not None and defaults is not None:
         base = defaults.slots[anchor]
         base_offset = base.offset
