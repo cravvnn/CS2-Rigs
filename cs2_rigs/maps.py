@@ -13,7 +13,7 @@ from pathlib import Path
 import bpy
 
 from .core import log as log_mod
-from .core import maplib, maplights, proc
+from .core import maplib, maplightmaps, maplights, proc
 from .core.catalog import GameMap
 from .core.maplive import ENV_ONLY_PROP
 from .core.converter import failure_message
@@ -111,11 +111,11 @@ def _remove_old_exports(folder: Path) -> None:
             old.unlink(missing_ok=True)
 
 
-def _write_extras(session: Session, game_map: GameMap, export_dir: Path) -> Path | None:
-    """Read the map's sky and lights next to the geometry, for map_build.py.
+def _write_extras(session: Session, game_map: GameMap, export_dir: Path, res_8k: bool = False) -> Path | None:
+    """Read the map's sky, lights and baked lightmap next to the geometry, for map_build.py.
 
-    A map without an entity lump, or whose sky cannot be exported, still builds:
-    it just keeps the glTF sun and the fallback sky.
+    A map without an entity lump, or whose sky or lightmap cannot be exported,
+    still builds: it just keeps the glTF sun, the fallback sky and no lightmaps.
     """
     try:
         extras = maplights.extract(
@@ -125,6 +125,8 @@ def _write_extras(session: Session, game_map: GameMap, export_dir: Path) -> Path
             game_map.name,
             export_dir / "sky",
             export_dir / "probes",
+            lightmaps=True,
+            lightmap_res=maplightmaps.resolution_from_flag(res_8k),
         )
     except Exception as exc:  # the geometry is still worth building
         log_mod.logger.warning("could not read the sky and lights of %s: %s", game_map.name, exc)
@@ -138,7 +140,13 @@ def _write_extras(session: Session, game_map: GameMap, export_dir: Path) -> Path
     return path
 
 
-def build_library(session: Session, game_map: GameMap, blender: str, force: bool = False) -> Path:
+def build_library(
+    session: Session,
+    game_map: GameMap,
+    blender: str,
+    force: bool = False,
+    res_8k: bool = False,
+) -> Path:
     """Convert a map and build its library file. Slow, and safe to run off the main thread.
 
     A rebuild is made beside the library and moved into its place only when it
@@ -159,7 +167,7 @@ def build_library(session: Session, game_map: GameMap, blender: str, force: bool
     except Exception:
         shutil.rmtree(export_dir, ignore_errors=True)
         raise
-    extras_path = _write_extras(session, game_map, export_dir)
+    extras_path = _write_extras(session, game_map, export_dir, res_8k=res_8k)
     command = [blender, "--background", "--factory-startup", "--python", str(BUILD_SCRIPT), "--", str(glb), str(partial), game_map.name]
     if extras_path is not None:
         command.append(str(extras_path))
@@ -207,9 +215,10 @@ def build_library(session: Session, game_map: GameMap, blender: str, force: bool
 class BuildJob:
     """One map build running on a worker thread. Nothing in it touches Blender data."""
 
-    def __init__(self, session: Session, game_map: GameMap, force: bool = False):
+    def __init__(self, session: Session, game_map: GameMap, force: bool = False, res_8k: bool = False):
         self.game_map = game_map
         self.force = force
+        self.res_8k = bool(res_8k)
         self.started = time.monotonic()
         self.library: Path | None = None
         self.error = ""
@@ -226,7 +235,7 @@ class BuildJob:
     def _run(self, session: Session, blender: str) -> None:
         try:
             with proc.tracked(self._tracker):
-                library = build_library(session, self.game_map, blender, force=self.force)
+                library = build_library(session, self.game_map, blender, force=self.force, res_8k=self.res_8k)
             if not self.cancelled:
                 self.library = library
         except Exception as exc:  # reported on the main thread
@@ -241,6 +250,101 @@ class BuildJob:
     def elapsed(self) -> str:
         seconds = int(time.monotonic() - self.started)
         return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+def upgrade_map_lightmaps(
+    session: Session,
+    game_map: GameMap | str,
+    blender: str | None = None,
+    res_8k: bool = False,
+) -> Path:
+    """Add baked lightmaps to an existing cached map library in place.
+
+    The lightmap atlas and vertex-layout mask are read from the map package, then
+    a background Blender opens the cached library, renames the lightmap UV layers,
+    injects the shared `CS2_Live_Lightmap` group, packs the 4K/8K DWAA EXR and
+    saves beside it. Geometry is never re-exported, so this finishes in under a
+    minute and linked scenes only need their library reloaded.
+    """
+    if blender is None:
+        blender = bpy.app.binary_path
+    if isinstance(game_map, str):
+        name = game_map
+        game_map = GameMap(name, str(Path(session.install.maps_dir) / f"{name}.vpk"))
+    library = library_path(session, game_map)
+    if not library.is_file():
+        raise RuntimeError(f"{game_map.name} has not been built yet. Add it to build it first.")
+    folder = library.parent
+    work_dir = folder / f"lightmap-{os.getpid()}"
+    shutil.rmtree(work_dir, ignore_errors=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    partial = folder / f"{game_map.name}.{os.getpid()}.lightmap.new.blend"
+    partial.unlink(missing_ok=True)
+    try:
+        manifest = maplightmaps.extract(
+            session.converter,
+            Path(game_map.package),
+            game_map.name,
+            work_dir / "extract",
+            res=maplightmaps.resolution_from_flag(res_8k),
+        )
+        if manifest is None:
+            raise RuntimeError(f"{game_map.name} has no baked lightmaps in its game files.")
+        extras_path = work_dir / EXTRAS_NAME
+        extras_path.write_text(
+            json.dumps({"version": maplights.MANIFEST_VERSION, "lightmaps": manifest.as_dict()}, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        command = [
+            blender,
+            "--background",
+            "--factory-startup",
+            "--python",
+            str(BUILD_SCRIPT),
+            "--",
+            "--lightmaps-only",
+            str(library),
+            str(partial),
+            game_map.name,
+            str(extras_path),
+        ]
+        try:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=proc.creation_flags(),
+            )
+        except OSError as exc:
+            raise RuntimeError(f"Upgrading {game_map.name} did not finish: {exc}") from exc
+        proc.track(process)
+        try:
+            output, _ = process.communicate(timeout=BUILD_TIMEOUT)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill_tree(process)
+            process.communicate()
+            raise RuntimeError(f"Upgrading {game_map.name} did not finish: {exc}") from exc
+        finally:
+            proc.discard(process)
+        if process.returncode != 0 or not partial.is_file():
+            partial.unlink(missing_ok=True)
+            raise RuntimeError(failure_message(f"Upgrading {game_map.name} failed", output))
+        try:
+            partial.replace(library)
+        except OSError as exc:
+            partial.unlink(missing_ok=True)
+            raise RuntimeError(f"Could not store {game_map.name} in {library}: {exc}") from exc
+        try:
+            maplib.write_stamp(folder, maplib.stamp_for(Path(game_map.package), session.cache.game_version))
+        except OSError:
+            log_mod.logger.warning("could not write the build stamp for %s", game_map.name)
+        return library
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        partial.unlink(missing_ok=True)
 
 
 def maps_in_scene(scene: bpy.types.Scene) -> dict[str, bpy.types.Collection]:
@@ -359,7 +463,11 @@ def remove_map(scene: bpy.types.Scene, name: str) -> None:
     for image in list(bpy.data.images):
         if image.library is not None or image.users != 0:
             continue
-        if image.name == f"CS2 Sky {name}" or image.name.startswith(f"CS2 Probe {name} "):
+        if (
+            image.name == f"CS2 Sky {name}"
+            or image.name.startswith(f"CS2 Probe {name} ")
+            or image.name == f"CS2 Lightmap {name} irradiance"
+        ):
             bpy.data.images.remove(image)
 
 

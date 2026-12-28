@@ -31,8 +31,16 @@ import bpy
 from mathutils import Matrix, Vector
 
 from .core import log as log_mod
-from .core import maplib, maplights
+from .core import maplib, maplightmaps
+from .core import maplights
 from .core import maplive as core_maplive
+from .core.maplightmaps import (
+    LIGHTMAP_ATTR,
+    LIGHTMAP_READY_PROP,
+    LIGHTMAP_RES_PROP,
+    LIGHTMAP_SKY_BASE_NODE,
+    LIGHTMAP_SKY_FILL_ATTR,
+)
 from .core.maplive import (
     ANIMATED_COLLECTION_PROP,
     ANIMATED_SUFFIX,
@@ -81,6 +89,7 @@ LIVE_SOURCE_ARM_PROP = "cs2rig_live_source_armature"
 LIVE_PREV_EXCLUDE_PROP = "cs2rig_live_prev_exclude"
 LIVE_PREV_HIDDEN_PROP = "cs2rig_live_prev_hidden"
 LIVE_PREV_CROP_PROP = "cs2rig_live_prev_crop"
+LIVE_LIGHTMAP_PROP = "cs2rig_live_lightmap"
 LIVE_FOG_NODE_PROP = "cs2rig_live_fog"
 LIVE_FOG_OWNER_PROP = "cs2rig_live_fog_owner"
 LIVE_FOG_PREV_USE_PROP = "cs2rig_live_fog_prev_use_compositing"
@@ -294,6 +303,21 @@ def has_animated_props(collection) -> bool:
 
 def has_wetness(collection) -> bool:
     return bool(collection is not None and collection.get(WETNESS_READY_PROP))
+
+
+def has_lightmap(collection) -> bool:
+    """True when a built map carries baked lightmaps (a v5+ library)."""
+    return bool(collection is not None and collection.get(LIGHTMAP_READY_PROP))
+
+
+def lightmap_res(collection) -> int:
+    """The baked lightmap resolution of a map (4096 or 8192), or 0."""
+    if collection is None:
+        return 0
+    try:
+        return int(collection.get(LIGHTMAP_RES_PROP, 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def is_env_only(collection) -> bool:
@@ -677,7 +701,7 @@ def _background_inputs(world):
 
 def _capture_world_base(local, base) -> None:
     """Record the copied world's own rotation, strength and tint before editing."""
-    _tree, mapping, _environment, background = _world_nodes(local)
+    tree, mapping, _environment, background = _world_nodes(local)
     rotation = None
     if mapping is not None:
         try:
@@ -687,7 +711,14 @@ def _capture_world_base(local, base) -> None:
     if rotation is None:
         rotation = float(base.get("cs2rig_sky_rotation", -90.0)) if base is not None else -90.0
     strength = None
-    if background is not None:
+    if background is not None and tree is not None:
+        base_node = tree.nodes.get(LIGHTMAP_SKY_BASE_NODE)
+        if base_node is not None:
+            try:
+                strength = float(base_node.outputs[0].default_value)
+            except Exception:
+                strength = None
+    if strength is None and background is not None and not background.inputs["Strength"].is_linked:
         try:
             strength = float(background.inputs["Strength"].default_value)
         except Exception:
@@ -803,8 +834,19 @@ def _apply_sky(world, st: dict) -> None:
         angle = core_maplive.sky_mapping_z(base_rotation, float(st.get("azimuth", 0.0)))
         mapping.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(angle))
     if background is not None:
+        target_strength = base_strength * float(st.get("sky_strength", 1.0))
         if not background.inputs["Strength"].is_linked:
-            background.inputs["Strength"].default_value = base_strength * float(st.get("sky_strength", 1.0))
+            background.inputs["Strength"].default_value = target_strength
+        else:
+            # A v5 sky world links Strength to its base Value node and lightmap cut.
+            # Keep the socket default mirrored too, as the panel/reports read it.
+            background.inputs["Strength"].default_value = target_strength
+            base_node = tree.nodes.get(LIGHTMAP_SKY_BASE_NODE)
+            if base_node is not None:
+                try:
+                    base_node.outputs[0].default_value = target_strength
+                except Exception:
+                    pass
         color_input = background.inputs["Color"]
         tint_node = tree.nodes.get(SKY_NODE_TINT)
         if tint_node is None:
@@ -922,10 +964,11 @@ def set_live_lights_visible(collection, on: bool) -> bool:
     return found
 
 
-def _lights_dirty(scene, name: str, collection, st: dict) -> bool:
+def _lights_dirty(scene, name: str, collection, st: dict, lightmap_active: bool = False) -> bool:
     _az, base_el = base_sun_angles(scene, name, collection)
     return (
-        abs(float(st.get("azimuth", 0.0))) > 1e-4
+        bool(lightmap_active)
+        or abs(float(st.get("azimuth", 0.0))) > 1e-4
         or abs(float(st.get("elevation", base_el)) - base_el) > 1e-3
         or abs(float(st.get("sun_strength", 1.0)) - 1.0) > 1e-4
         or abs(float(st.get("kelvin", 6500.0)) - 6500.0) > 1e-2
@@ -934,8 +977,10 @@ def _lights_dirty(scene, name: str, collection, st: dict) -> bool:
     )
 
 
-def _light_source_signature(kind: str, suns: list, lamps: list) -> str:
+def _light_source_signature(kind: str, suns: list, lamps: list, lightmap_active: bool = False) -> str:
     names = [obj.name for obj in suns] + [obj.name for obj in lamps]
+    if lightmap_active:
+        return json.dumps([kind, names, True], separators=(",", ":"))
     return json.dumps([kind, names], separators=(",", ":"))
 
 
@@ -980,7 +1025,7 @@ def _restore_source_lights(scene, name: str, collection, live) -> None:
                 lights_coll.hide_render = hidden
 
 
-def _build_live_lights(scene, name: str, collection, st: dict) -> None:
+def _build_live_lights(scene, name: str, collection, st: dict, lightmap_active: bool = False) -> None:
     from . import maps as maps_mod
 
     kind, source_coll, suns, lamps = _lights_source(scene, name, collection)
@@ -989,13 +1034,18 @@ def _build_live_lights(scene, name: str, collection, st: dict) -> None:
         return
     live = _live_lights_collection(scene, name)
     is_new = live is None
+    was_lightmap = bool(live.get(LIVE_LIGHTMAP_PROP, False)) if live is not None else False
+    was_visible = maps_mod.map_lights_visible(collection) if collection is not None else True
+    crop_visible = None
+    if kind == "crop" and source_coll is not None:
+        crop_visible = not (source_coll.hide_viewport or source_coll.hide_render)
     if is_new:
         live = _ensure_live_collection(scene, name, LIVE_LIGHTS_SUFFIX, "lights")
-        shown = maps_mod.map_lights_visible(collection) if collection is not None else True
+        shown = was_visible
         live.hide_viewport = not shown
         live.hide_render = not shown
     kind_changed = str(live.get(LIVE_HID_SOURCE_PROP) or "") != kind
-    signature = _light_source_signature(kind, suns, lamps)
+    signature = _light_source_signature(kind, suns, lamps, lightmap_active)
     cached = str(live.get(LIVE_SOURCES_PROP) or "")
     if cached != signature or not live.objects:
         _remove_collection_objects(live)
@@ -1006,6 +1056,18 @@ def _build_live_lights(scene, name: str, collection, st: dict) -> None:
             else:
                 live[LIVE_PREV_EXCLUDE_PROP] = not bool(shown)
                 live[LIVE_PREV_HIDDEN_PROP] = not bool(shown)
+        if lightmap_active and (is_new or kind_changed or not was_lightmap):
+            # Hybrid keeps the live Sun visible and records how the source lamps
+            # were really shown before, so turning lightmaps off restores them.
+            live.hide_viewport = False
+            live.hide_render = False
+            if kind == "crop":
+                if crop_visible is not None:
+                    live[LIVE_PREV_CROP_PROP] = bool(crop_visible)
+            else:
+                live[LIVE_PREV_EXCLUDE_PROP] = not bool(was_visible)
+                if source_coll is not None:
+                    live[LIVE_PREV_HIDDEN_PROP] = bool(source_coll.hide_viewport or source_coll.hide_render)
         live[LIVE_HID_SOURCE_PROP] = kind
         live[LIVE_SOURCES_PROP] = signature
         for index, src in enumerate(suns):
@@ -1028,19 +1090,21 @@ def _build_live_lights(scene, name: str, collection, st: dict) -> None:
             obj[LIVE_BASE_COLOR_PROP] = [float(c) for c in src.data.color[:3]]
             obj[LIVE_BASE_ANGLE_PROP] = float(src.data.angle)
             live.objects.link(obj)
-        for src in lamps:
-            copy_data = src.data.copy()
-            copy_data.name = f"{src.data.name} Live"
-            obj = bpy.data.objects.new(f"{src.name} Live", copy_data)
-            obj.matrix_world = src.matrix_world.copy()
-            obj[LIVE_MAP_PROP] = name
-            obj[LIVE_KIND_PROP] = "lamp"
-            obj[LIVE_BASE_ENERGY_PROP] = float(src.data.energy)
-            obj[LIVE_BASE_COLOR_PROP] = [float(c) for c in src.data.color[:3]]
-            live.objects.link(obj)
-            _copy_light_markers(src, obj)
+        if not lightmap_active:
+            for src in lamps:
+                copy_data = src.data.copy()
+                copy_data.name = f"{src.data.name} Live"
+                obj = bpy.data.objects.new(f"{src.name} Live", copy_data)
+                obj.matrix_world = src.matrix_world.copy()
+                obj[LIVE_MAP_PROP] = name
+                obj[LIVE_KIND_PROP] = "lamp"
+                obj[LIVE_BASE_ENERGY_PROP] = float(src.data.energy)
+                obj[LIVE_BASE_COLOR_PROP] = [float(c) for c in src.data.color[:3]]
+                live.objects.link(obj)
+                _copy_light_markers(src, obj)
     _hide_source_lights(scene, name, collection, kind, source_coll)
     live[LIVE_HID_SOURCE_PROP] = kind
+    live[LIVE_LIGHTMAP_PROP] = bool(lightmap_active)
     _apply_live_lights(scene, name, live, st)
 
 
@@ -1118,19 +1182,20 @@ def sync_crop_sources(scene, name: str, collection=None) -> None:
     if live is None:
         return
     st = state(scene, name, collection)
-    if not _lights_dirty(scene, name, collection, st):
+    active = _apply_lightmap(scene, name, collection, st)
+    if not _lights_dirty(scene, name, collection, st, active):
         return
     try:
-        _build_live_lights(scene, name, collection, st)
+        _build_live_lights(scene, name, collection, st, active)
     except Exception as exc:
         log_mod.logger.warning("could not rebind live lights of %s: %s", name, exc)
 
 
-def _apply_lights(scene, name: str, collection, st: dict) -> None:
-    if not _lights_dirty(scene, name, collection, st):
+def _apply_lights(scene, name: str, collection, st: dict, lightmap_active: bool = False) -> None:
+    if not _lights_dirty(scene, name, collection, st, lightmap_active):
         _remove_live_lights(scene, name, collection)
         return
-    _build_live_lights(scene, name, collection, st)
+    _build_live_lights(scene, name, collection, st, lightmap_active)
 
 
 # ---------------------------------------------------------------------------
@@ -1283,6 +1348,79 @@ def set_wetness(scene, value: float) -> None:
     wet = _clamp(float(value), 0.0, 1.0)
     for view_layer in scene.view_layers:
         view_layer[WETNESS_ATTR] = wet
+
+
+# ---------------------------------------------------------------------------
+# Baked lightmaps
+# ---------------------------------------------------------------------------
+
+
+def lightmap(scene) -> float:
+    """The active `cs2_lightmap` attribute value (0 off, > 0 hybrid strength)."""
+    if scene is None:
+        return 0.0
+    try:
+        if len(scene.view_layers):
+            return float(scene.view_layers[0].get(LIGHTMAP_ATTR, 0.0))
+        return float(scene.get(LIGHTMAP_ATTR, 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _lightmap_sky_fill(scene, active: bool) -> float:
+    """EEVEE keeps half the sky fill so agents stay lit without screen-space GI."""
+    if not active or scene is None:
+        return 0.0
+    try:
+        engine = str(scene.render.engine)
+    except Exception:
+        return 0.0
+    return 0.5 if engine.startswith("BLENDER_EEVEE") else 0.0
+
+
+def set_lightmap(scene, value: float, sky_fill: float = 0.0) -> None:
+    """Drive `CS2_Live_Lightmap` and the sky cut through the local view layer attributes."""
+    if scene is None:
+        return
+    strength = max(0.0, float(value))
+    fill = _clamp(float(sky_fill), 0.0, 1.0)
+    for view_layer in scene.view_layers:
+        view_layer[LIGHTMAP_ATTR] = strength
+        view_layer[LIGHTMAP_SKY_FILL_ATTR] = fill
+    try:
+        scene[LIGHTMAP_ATTR] = strength
+    except Exception:
+        pass
+
+
+def _lightmap_active(collection, st: dict) -> tuple[bool, float]:
+    if not has_lightmap(collection):
+        return False, 0.0
+    value = core_maplive.lightmap_value(st)
+    return value > 1e-6, value
+
+
+def _apply_lightmap(scene, name: str, collection, st: dict) -> bool:
+    active, value = _lightmap_active(collection, st)
+    if not active:
+        set_lightmap(scene, 0.0, 0.0)
+        return False
+    set_lightmap(scene, value, _lightmap_sky_fill(scene, True))
+    return True
+
+
+def sync_lightmaps(scene) -> None:
+    """Re-apply saved `cs2_lightmap` state to the scene after reopening a file."""
+    if scene is None:
+        return
+    from . import maps as maps_mod
+
+    for name, collection in maps_mod.maps_in_scene(scene).items():
+        if not has_state(scene, name):
+            continue
+        st = state(scene, name, collection)
+        active, value = _lightmap_active(collection, st)
+        set_lightmap(scene, value if active else 0.0, _lightmap_sky_fill(scene, active))
 
 
 # ---------------------------------------------------------------------------
@@ -1625,6 +1763,7 @@ def _sky_dirty(st: dict) -> bool:
 
 
 def _apply_state(scene, name: str, collection, st: dict) -> None:
+    lightmap_active = _apply_lightmap(scene, name, collection, st)
     need_world = _sky_dirty(st) or bool(st.get("fog_on"))
     if need_world:
         world = _ensure_live_world(scene, name, collection)
@@ -1632,7 +1771,7 @@ def _apply_state(scene, name: str, collection, st: dict) -> None:
             _apply_sky(world, st)
     else:
         _restore_world(scene, name, collection)
-    _apply_lights(scene, name, collection, st)
+    _apply_lights(scene, name, collection, st, lightmap_active)
     _apply_fog(scene, name, collection, st)
     _apply_props(scene, name, collection, st)
 
@@ -1663,10 +1802,15 @@ def apply_live(scene, name: str, collection=None, **values) -> dict:
             st[key] = [float(c) for c in rgb]
         elif turning_on and key in ("fog_start", "fog_end", "fog_max_opacity", "fog_falloff"):
             continue
-        elif key in ("fog_on", "props_on"):
+        elif key in ("fog_on", "props_on", "lightmap_on"):
             st[key] = bool(value)
+            if key == "lightmap_on" and bool(value):
+                st.pop("_lightmap_restore_on", None)
         elif key in ("preset",):
             st[key] = str(value)
+        elif key == "lightmap_strength":
+            if value is not None:
+                st[key] = max(0.0, float(value))
         elif key in ("sun_angle_deg",):
             st[key] = None if value is None else float(value)
         elif value is not None:
@@ -1697,7 +1841,7 @@ def apply_preset(scene, name: str, key: str, collection=None) -> dict:
     st = core_maplive.preset_state(key, base_elevation, base_color, current)
     # Carry over runtime-only underscore flags from current state.
     for flag, value in current.items():
-        if flag.startswith("_") and flag not in st:
+        if flag.startswith("_") and flag not in st and flag != "_lightmap_restore_on":
             st[flag] = value
     if st.get("fog_on") and not st.get("_fog_loaded"):
         _ensure_fog_state(st, scene, name, collection)
@@ -1744,6 +1888,12 @@ def initialize(scene, name: str, collection=None) -> None:
     for view_layer in scene.view_layers:
         if WETNESS_ATTR not in view_layer.keys():
             view_layer[WETNESS_ATTR] = 0.0
+        if LIGHTMAP_ATTR not in view_layer.keys():
+            view_layer[LIGHTMAP_ATTR] = 0.0
+        if LIGHTMAP_SKY_FILL_ATTR not in view_layer.keys():
+            view_layer[LIGHTMAP_SKY_FILL_ATTR] = 0.0
+    if LIGHTMAP_ATTR not in scene.keys():
+        scene[LIGHTMAP_ATTR] = 0.0
     animated = _animated_collection(collection)
     if animated is not None:
         _set_layer_exclude(scene, animated, False)
@@ -1768,6 +1918,9 @@ def reset(scene, name: str, collection=None, *, clear_state: bool = True) -> boo
     if _restore_world(scene, name, collection):
         changed = True
     set_wetness(scene, 0.0)
+    if lightmap(scene) != 0.0 or scene.get(LIGHTMAP_ATTR) not in (None, 0.0, 0):
+        set_lightmap(scene, 0.0, 0.0)
+        changed = True
     if clear_state and has_state(scene, name):
         store_state(scene, name, None)
         changed = True

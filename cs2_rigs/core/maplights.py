@@ -163,6 +163,7 @@ class Extras:
     probes: list[Probe] | None = None
     fog: dict | None = None
     animated_props: list[dict] | None = None
+    lightmaps: dict | None = None
 
     def as_dict(self) -> dict:
         return {
@@ -175,6 +176,7 @@ class Extras:
             "ignored": self.ignored,
             "fog": self.fog,
             "animated_props": list(self.animated_props or ()),
+            "lightmaps": self.lightmaps,
         }
 
 
@@ -486,8 +488,10 @@ def extract(
     texture_dir: Path,
     probe_dir: Path | None = None,
     props: bool = True,
+    lightmaps: bool = False,
+    lightmap_res: int = 0,
 ) -> Extras:
-    """Read a map's sky, lights, fog, indoor probes and animated props."""
+    """Read a map's sky, lights, fog, indoor probes, animated props and baked lightmaps."""
     text = converter.dump(Path(map_package), f"maps/{map_name}/entities/default_ents.vents_c")
     entities = parse_entities(text)
     source = sky_source(entities)
@@ -513,6 +517,22 @@ def extract(
     probes = _probes(converter, Path(map_package), map_name, entities, probe_dir)
     fog = maplive.fog_from_entities(entities)
     animated_props = _extract_props(converter, main_package, map_package, entities, texture_dir) if props else []
+    lightmap_data = None
+    if lightmaps:
+        try:
+            from . import maplightmaps
+
+            manifest = maplightmaps.extract(
+                converter,
+                Path(map_package),
+                map_name,
+                Path(texture_dir).parent,
+                res=lightmap_res or maplightmaps.DEFAULT_LIGHTMAP_RES,
+            )
+            if manifest is not None:
+                lightmap_data = manifest.as_dict()
+        except Exception:
+            lightmap_data = None
     return Extras(
         sky=sky,
         lights=lights,
@@ -521,6 +541,7 @@ def extract(
         probes=probes,
         fog=fog.as_dict() if fog is not None else None,
         animated_props=animated_props,
+        lightmaps=lightmap_data,
     )
 
 

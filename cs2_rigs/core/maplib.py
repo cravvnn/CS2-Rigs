@@ -15,7 +15,7 @@ from pathlib import Path
 from . import proc
 
 STAMP_NAME = "build.json"
-STAMP_VERSION = 4  # 4: animated prop clips (<map>_animated) and the CS2 Live Wetness node group
+STAMP_VERSION = 5  # 5: baked CS2 irradiance lightmaps (CS2_Live_Lightmap) on top of v4's live map features
 
 
 def library_file(map_dir: Path, name: str) -> Path:

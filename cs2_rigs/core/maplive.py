@@ -183,6 +183,7 @@ class TodPreset:
     interior: float  # non-sun lamp multiplier
     fog_density: float  # multiplier on fog factor
     fog_tint: tuple[float, float, float]  # linear RGB multiplier on base fog color
+    lightmap: float = 1.0  # baked lightmap: 0 disables it for this preset
 
 
 PRESET_ORDER: tuple[str, ...] = ("default", "golden", "overcast", "night")
@@ -246,6 +247,7 @@ PRESETS: dict[str, TodPreset] = {
         2.5,
         1.2,
         (0.35, 0.45, 0.70),
+        lightmap=0.0,
     ),
 }
 
@@ -773,7 +775,20 @@ def default_state(base_elevation: float = 35.0, fog: FogParams | None = None) ->
         "fog_tint": [1.0, 1.0, 1.0],
         "props_on": True,
         "props_speed": 1.0,
+        "lightmap_on": False,
+        "lightmap_strength": 1.0,
     }
+
+
+def lightmap_value(state: dict | None) -> float:
+    """The value a map's `cs2_lightmap` view-layer attribute should have for a state."""
+    if not isinstance(state, dict) or not state.get("lightmap_on", False):
+        return 0.0
+    try:
+        strength = float(state.get("lightmap_strength", 1.0))
+    except (TypeError, ValueError):
+        strength = 1.0
+    return max(0.0, strength)
 
 
 def preset_state(
@@ -815,4 +830,14 @@ def preset_state(
             "fog_color": list(apply_tint(base_rgb, preset.fog_tint)),
         }
     )
+    # Preset lightmap handling: Night turns baked daytime GI off (remembering that
+    # the user had it on so Map Default can bring it back); other presets carry
+    # the user's toggle through untouched.
+    if preset.lightmap <= 0.0:
+        if bool(state.get("lightmap_on", False)):
+            state["_lightmap_restore_on"] = True
+        state["lightmap_on"] = False
+    elif key == "default" and state.get("_lightmap_restore_on"):
+        state["lightmap_on"] = True
+        state.pop("_lightmap_restore_on", None)
     return state

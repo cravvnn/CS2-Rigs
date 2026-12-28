@@ -24,10 +24,10 @@ import bpy
 from mathutils import Matrix
 
 if __package__:
-    from .core import maplights, maplive
+    from .core import maplightmaps, maplights, maplive
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from core import maplights, maplive  # noqa: E402
+    from core import maplightmaps, maplights, maplive  # noqa: E402
 
 MAP_NAME_PROP = "cs2rig_map"
 SKY_WORLD_PROP = "cs2rig_sky_world"
@@ -52,6 +52,19 @@ WETNESS_GROUP_NAME = maplive.WETNESS_GROUP_NAME
 WETNESS_ATTR = maplive.WETNESS_ATTR
 WETNESS_READY_PROP = maplive.WETNESS_READY_PROP
 WETNESS_MATERIAL_PROP = maplive.WETNESS_MATERIAL_PROP
+LIGHTMAP_GROUP_NAME = maplightmaps.LIGHTMAP_GROUP_NAME
+LIGHTMAP_ATTR = maplightmaps.LIGHTMAP_ATTR
+LIGHTMAP_SKY_FILL_ATTR = maplightmaps.LIGHTMAP_SKY_FILL_ATTR
+LIGHTMAP_BOUNCE_ATTR = maplightmaps.LIGHTMAP_BOUNCE_ATTR
+LIGHTMAP_UV = maplightmaps.LIGHTMAP_UV
+LIGHTMAP_OBJECT_PROP = maplightmaps.LIGHTMAP_OBJECT_PROP
+LIGHTMAP_RES_PROP = maplightmaps.LIGHTMAP_RES_PROP
+LIGHTMAP_READY_PROP = maplightmaps.LIGHTMAP_READY_PROP
+LIGHTMAP_MATERIAL_PROP = maplightmaps.LIGHTMAP_MATERIAL_PROP
+NOLM_MATERIAL_SUFFIX = maplightmaps.NOLM_MATERIAL_SUFFIX
+NOLM_MATERIAL_PROP = maplightmaps.NOLM_MATERIAL_PROP
+LIGHTMAP_SKY_BASE_NODE = maplightmaps.LIGHTMAP_SKY_BASE_NODE
+LIGHTMAP_SKY_FACTOR_NODE = maplightmaps.LIGHTMAP_SKY_FACTOR_NODE
 
 # Collections inside a map, in display order. The lights collection is named
 # `<map>_lights` and animated props `<map>_animated`, so they are easy to hide
@@ -165,6 +178,12 @@ def build(glb: Path, out: Path, name: str, extras_path: Path | None = None) -> d
         print("MAP wetness:", wet_count, "materials")
     except Exception as exc:  # wetness must never fail a map build
         print("MAP wetness skipped:", exc)
+    if extras is not None and extras.get("lightmaps"):
+        try:
+            stats = _apply_lightmaps(top, extras, name)
+            print("MAP lightmaps:", stats)
+        except Exception as exc:  # lightmaps must never fail a map build
+            print("MAP lightmaps skipped:", exc)
 
     out.parent.mkdir(parents=True, exist_ok=True)
     partial = out.with_name(out.name + ".partial")
@@ -645,6 +664,459 @@ def _add_wetness(top: bpy.types.Collection) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Shared CS2_Live_Lightmap node group and baked lightmap pass
+# ---------------------------------------------------------------------------
+
+
+def _math(nodes, links, operation: str, a=None, b=None, c=None, *, name: str = "", label: str = ""):
+    node = nodes.new("ShaderNodeMath")
+    node.operation = operation
+    if name:
+        node.name = name
+    if label:
+        node.label = label
+    for index, value in enumerate((a, b, c)):
+        if value is None:
+            continue
+        if isinstance(value, (int, float)):
+            node.inputs[index].default_value = float(value)
+        else:
+            links.new(value, node.inputs[index])
+    return node.outputs[0]
+
+
+def _view_layer_attr(nodes, name: str, attr_name: str, *, label: str = ""):
+    node = nodes.new("ShaderNodeAttribute")
+    node.name = name
+    node.label = label or name
+    node.attribute_type = "VIEW_LAYER"
+    node.attribute_name = attr_name
+    return _output(node, "Fac", "Factor")
+
+
+def _make_lightmap_group(image: bpy.types.Image) -> bpy.types.ShaderNodeTree:
+    """Build the shared node group that adds the baked CS2 irradiance emission.
+
+    `Emission = Base Color * Irradiance`; `Strength = cs2_lightmap * cs2rig_has_lightmap
+    * Alpha * ray gate`. At `cs2_lightmap == 0` the strength is exactly 0, so the
+    material is mathematically identical to the unpatched one.
+    """
+    group = bpy.data.node_groups.new(LIGHTMAP_GROUP_NAME, "ShaderNodeTree")
+    group.use_fake_user = True
+    interface = group.interface
+    for name, kind, default in (
+        ("Base Color", "NodeSocketColor", (0.8, 0.8, 0.8, 1.0)),
+        ("Alpha", "NodeSocketFloat", 1.0),
+    ):
+        socket = interface.new_socket(name=name, in_out="INPUT", socket_type=kind)
+        try:
+            socket.default_value = default
+        except (AttributeError, TypeError, ValueError):
+            pass
+    for name, kind in (("Emission", "NodeSocketColor"), ("Strength", "NodeSocketFloat")):
+        interface.new_socket(name=name, in_out="OUTPUT", socket_type=kind)
+
+    nodes = group.nodes
+    links = group.links
+    group_in = nodes.new("NodeGroupInput")
+    group_in.name = "Lightmap Inputs"
+    group_in.location = (-920.0, 120.0)
+    group_out = nodes.new("NodeGroupOutput")
+    group_out.name = "Lightmap Outputs"
+    group_out.location = (720.0, 80.0)
+
+    # UV -> packed irradiance EXR
+    uv = nodes.new("ShaderNodeUVMap")
+    uv.name = "Lightmap UV"
+    uv.uv_map = LIGHTMAP_UV
+    uv.location = (-680.0, 320.0)
+    texture = nodes.new("ShaderNodeTexImage")
+    texture.name = "Lightmap Irradiance"
+    texture.label = "CS2 Irradiance"
+    texture.image = image
+    texture.interpolation = "Linear"
+    texture.extension = "EXTEND"
+    texture.location = (-440.0, 320.0)
+    links.new(uv.outputs["UV"], texture.inputs["Vector"])
+
+    # Emission colour = Base Color * Irradiance
+    multiply = nodes.new("ShaderNodeMix")
+    multiply.name = "Lightmap Albedo x Irradiance"
+    multiply.data_type = "RGBA"
+    multiply.blend_type = "MULTIPLY"
+    multiply.clamp_factor = True
+    multiply.location = (-160.0, 240.0)
+    _mix_socket(multiply.inputs, "Factor_Float").default_value = 1.0
+    links.new(group_in.outputs["Base Color"], _mix_socket(multiply.inputs, "A_Color"))
+    links.new(texture.outputs["Color"], _mix_socket(multiply.inputs, "B_Color"))
+    links.new(_mix_socket(multiply.outputs, "Result_Color"), group_out.inputs["Emission"])
+
+    # Strength = cs2_lightmap * has_lightmap * Alpha * ray gate
+    view_strength = _view_layer_attr(nodes, "Lightmap Strength Attribute", LIGHTMAP_ATTR)
+    object_mask = nodes.new("ShaderNodeAttribute")
+    object_mask.name = "Lightmap Object Mask"
+    object_mask.attribute_type = "OBJECT"
+    object_mask.attribute_name = LIGHTMAP_OBJECT_PROP
+    object_mask.location = (-860.0, -120.0)
+    mask = _output(object_mask, "Fac", "Factor")
+    s1 = _math(nodes, links, "MULTIPLY", view_strength, mask, name="Lightmap Masked Strength")
+    s2 = _math(nodes, links, "MULTIPLY", s1, group_in.outputs["Alpha"], name="Lightmap Alpha Strength")
+
+    light_path = nodes.new("ShaderNodeLightPath")
+    light_path.name = "Lightmap Ray Gate"
+    light_path.location = (-860.0, -360.0)
+    bounce = _view_layer_attr(nodes, "Lightmap Bounce Attribute", LIGHTMAP_BOUNCE_ATTR)
+    diffuse = _math(
+        nodes,
+        links,
+        "MULTIPLY",
+        _output(light_path, "Is Diffuse Ray"),
+        bounce,
+        name="Lightmap Diffuse Bounce",
+    )
+    rays = _math(
+        nodes,
+        links,
+        "ADD",
+        _output(light_path, "Is Camera Ray"),
+        _output(light_path, "Is Glossy Ray"),
+        name="Lightmap Camera and Glossy",
+    )
+    ray_sum = _math(nodes, links, "ADD", rays, diffuse, name="Lightmap Ray Sum")
+    gate = _math(nodes, links, "MINIMUM", ray_sum, 1.0, name="Lightmap Ray Gate Value")
+    strength = _math(nodes, links, "MULTIPLY", s2, gate, name="Lightmap Final Strength")
+    links.new(strength, group_out.inputs["Strength"])
+    return group
+
+
+def _update_group_image(group: bpy.types.ShaderNodeTree, image: bpy.types.Image) -> None:
+    for node in group.nodes:
+        if node.type == "TEX_IMAGE":
+            node.image = image
+
+
+def _encode_irradiance(image_name: str, source_path: Path, res: int) -> bpy.types.Image:
+    """Re-encode S2V's float32 irradiance EXR as a half-float DWAA EXR and pack it."""
+    encoded_path = Path(source_path).with_name(f"irradiance_{int(res)}_half_dwaa.exr")
+    source = bpy.data.images.load(str(source_path), check_existing=False)
+    try:
+        try:
+            source.colorspace_settings.name = "Linear Rec.709"
+        except TypeError:
+            pass
+        width, height = source.size
+        if width != res or height != res:
+            image = source.copy()
+            image.scale(int(res), int(res))
+            bpy.data.images.remove(source)
+            source = None
+        else:
+            image = source
+        scene = bpy.context.scene
+        settings = scene.render.image_settings
+        previous = (
+            settings.file_format,
+            settings.color_mode,
+            settings.color_depth,
+            settings.exr_codec,
+        )
+        settings.file_format = "OPEN_EXR"
+        settings.color_mode = "RGB"
+        settings.color_depth = "16"
+        settings.exr_codec = "DWAA"
+        try:
+            image.save_render(str(encoded_path), scene=scene)
+        finally:
+            settings.file_format, settings.color_mode, settings.color_depth, settings.exr_codec = previous
+    finally:
+        for leftover in (source,):
+            if leftover is not None:
+                try:
+                    bpy.data.images.remove(leftover)
+                except Exception:
+                    pass
+        try:
+            if "image" in locals() and image is not None:
+                bpy.data.images.remove(image)
+        except Exception:
+            pass
+    encoded = bpy.data.images.load(str(encoded_path), check_existing=False)
+    try:
+        encoded.colorspace_settings.name = "Linear Rec.709"
+    except TypeError:
+        pass
+    old = bpy.data.images.get(image_name)
+    if old is not None and old != encoded:
+        try:
+            old.user_remap(encoded)
+        except Exception:
+            pass
+        try:
+            bpy.data.images.remove(old)
+        except Exception:
+            pass
+    encoded.name = image_name
+    encoded[LIGHTMAP_RES_PROP] = int(res)
+    encoded.pack()
+    return encoded
+
+
+def _nolm_material(material: bpy.types.Material) -> bpy.types.Material:
+    """A lightmap-free copy of a material for an unlightmapped mesh."""
+    if material.name.endswith(NOLM_MATERIAL_SUFFIX):
+        return material
+    target = f"{material.name}{NOLM_MATERIAL_SUFFIX}"
+    existing = bpy.data.materials.get(target)
+    if existing is not None and existing != material:
+        return existing
+    copy = material.copy()
+    copy.name = target
+    copy.use_fake_user = False
+    copy[NOLM_MATERIAL_PROP] = True
+    return copy
+
+
+def _inject_lightmap_material(material: bpy.types.Material, group: bpy.types.ShaderNodeTree) -> bool:
+    if material is None or material.get(NOLM_MATERIAL_PROP) or material.name.endswith(NOLM_MATERIAL_SUFFIX):
+        return False
+    tree = material.node_tree
+    if tree is None:
+        return False
+    if any(node.type == "GROUP" and node.node_tree == group for node in tree.nodes):
+        return False
+    principled = next((node for node in tree.nodes if node.type == "BSDF_PRINCIPLED"), None)
+    output = next(
+        (
+            node
+            for node in tree.nodes
+            if node.type == "OUTPUT_MATERIAL"
+            and node.inputs.get("Surface") is not None
+            and node.inputs["Surface"].is_linked
+        ),
+        None,
+    )
+    if principled is None or output is None:
+        return False
+    node = tree.nodes.new("ShaderNodeGroup")
+    node.name = "CS2 Live Lightmap"
+    node.label = LIGHTMAP_GROUP_NAME
+    node.node_tree = group
+    node.location = (principled.location.x - 280.0, principled.location.y + 160.0)
+
+    base = principled.inputs.get("Base Color")
+    if base is not None:
+        target = node.inputs.get("Base Color")
+        if base.is_linked:
+            tree.links.new(base.links[0].from_socket, target)
+        else:
+            values = tuple(base.default_value)
+            if len(values) == 3:
+                values = (*values, 1.0)
+            try:
+                target.default_value = values
+            except (TypeError, ValueError):
+                pass
+    alpha = principled.inputs.get("Alpha")
+    if alpha is not None:
+        target = node.inputs.get("Alpha")
+        if alpha.is_linked:
+            tree.links.new(alpha.links[0].from_socket, target)
+        else:
+            try:
+                target.default_value = float(alpha.default_value)
+            except (TypeError, ValueError):
+                pass
+
+    emission = tree.nodes.new("ShaderNodeEmission")
+    emission.name = "CS2 Lightmap Emission"
+    emission.label = "CS2 Lightmap Emission"
+    emission.location = (principled.location.x + 140.0, principled.location.y - 280.0)
+    add = tree.nodes.new("ShaderNodeAddShader")
+    add.name = "CS2 Lightmap Add"
+    add.label = "CS2 Lightmap Add"
+    add.location = (output.location.x - 180.0, output.location.y)
+    tree.links.new(node.outputs["Emission"], emission.inputs["Color"])
+    tree.links.new(node.outputs["Strength"], emission.inputs["Strength"])
+    surface = output.inputs["Surface"]
+    upstream = surface.links[0].from_socket
+    tree.links.new(upstream, add.inputs[0])
+    tree.links.new(emission.outputs["Emission"], add.inputs[1])
+    tree.links.new(add.outputs["Shader"], surface)
+    try:
+        material.cycles.emission_sampling = "NONE"
+    except Exception:
+        pass
+    material[LIGHTMAP_MATERIAL_PROP] = 1
+    return True
+
+
+def _patch_lightmap_worlds(name: str) -> int:
+    """Add the Hybrid sky cut to the map's own sky worlds (identity at cs2_lightmap 0)."""
+    patched = 0
+    for world in bpy.data.worlds:
+        if world.get(MAP_NAME_PROP) != name:
+            continue
+        if world.get(WORLD_KIND_PROP, "sky") != "sky":
+            continue
+        tree = world.node_tree
+        if tree is None or tree.nodes.get(LIGHTMAP_SKY_BASE_NODE) is not None:
+            continue
+        background = next((node for node in tree.nodes if node.type == "BACKGROUND"), None)
+        if background is None:
+            continue
+        strength_input = background.inputs.get("Strength")
+        if strength_input is None or strength_input.is_linked:
+            continue
+        base_strength = float(strength_input.default_value)
+        nodes = tree.nodes
+        links = tree.links
+        lm_attr = nodes.new("ShaderNodeAttribute")
+        lm_attr.name = "CS2 Lightmap Sky Attribute"
+        lm_attr.attribute_type = "VIEW_LAYER"
+        lm_attr.attribute_name = LIGHTMAP_ATTR
+        lm_clamp = nodes.new("ShaderNodeClamp")
+        lm_clamp.name = "CS2 Lightmap Sky Clamp"
+        lm_clamp.inputs["Min"].default_value = 0.0
+        lm_clamp.inputs["Max"].default_value = 1.0
+        links.new(_output(lm_attr, "Fac", "Factor"), lm_clamp.inputs["Value"])
+
+        fill_attr = nodes.new("ShaderNodeAttribute")
+        fill_attr.name = "CS2 Lightmap Sky Fill Attribute"
+        fill_attr.attribute_type = "VIEW_LAYER"
+        fill_attr.attribute_name = LIGHTMAP_SKY_FILL_ATTR
+        fill_clamp = nodes.new("ShaderNodeClamp")
+        fill_clamp.name = "CS2 Lightmap Sky Fill Clamp"
+        fill_clamp.inputs["Min"].default_value = 0.0
+        fill_clamp.inputs["Max"].default_value = 1.0
+        links.new(_output(fill_attr, "Fac", "Factor"), fill_clamp.inputs["Value"])
+
+        keep_fill = _math(nodes, links, "SUBTRACT", 1.0, fill_clamp.outputs["Result"], name="CS2 Lightmap Sky Keep")
+        amount = _math(
+            nodes, links, "MULTIPLY", lm_clamp.outputs["Result"], keep_fill, name="CS2 Lightmap Sky Amount"
+        )
+        light_path = nodes.new("ShaderNodeLightPath")
+        light_path.name = "CS2 Lightmap Sky Light Path"
+        non_camera = _math(
+            nodes, links, "SUBTRACT", 1.0, _output(light_path, "Is Camera Ray"), name="CS2 Lightmap Sky NonCamera"
+        )
+        cut = _math(nodes, links, "MULTIPLY", amount, non_camera, name="CS2 Lightmap Sky Cut")
+        factor = _math(nodes, links, "SUBTRACT", 1.0, cut, name="CS2 Lightmap Sky Factor")
+        base = nodes.new("ShaderNodeValue")
+        base.name = LIGHTMAP_SKY_BASE_NODE
+        base.label = LIGHTMAP_SKY_BASE_NODE
+        base.outputs[0].default_value = base_strength
+        final = _math(
+            nodes,
+            links,
+            "MULTIPLY",
+            base.outputs[0],
+            factor,
+            name=LIGHTMAP_SKY_FACTOR_NODE,
+            label=LIGHTMAP_SKY_FACTOR_NODE,
+        )
+        links.new(final, strength_input)
+        patched += 1
+    return patched
+
+
+def _apply_lightmaps(top: bpy.types.Collection, extras: dict, name: str) -> dict[str, int]:
+    """Encode/pack the irradiance atlas, mask meshes and inject the lightmap node group."""
+    data = extras.get("lightmaps") if isinstance(extras, dict) else None
+    if not isinstance(data, dict):
+        raise RuntimeError("no lightmap manifest in extras")
+    raw = str(data.get("irradiance") or "")
+    if not raw or not Path(raw).is_file():
+        raise RuntimeError(f"the lightmap irradiance file is missing: {raw}")
+    res = int(data.get("res") or data.get("resolution") or maplightmaps.DEFAULT_LIGHTMAP_RES)
+    models: dict[str, int] = {}
+    for key, value in (data.get("models") or {}).items():
+        try:
+            models[str(key).lower()] = int(value)
+        except (TypeError, ValueError):
+            continue
+    image = _encode_irradiance(f"CS2 Lightmap {name} irradiance", Path(raw), res)
+    group = bpy.data.node_groups.get(LIGHTMAP_GROUP_NAME)
+    if group is None or not any(node.type == "TEX_IMAGE" for node in group.nodes):
+        group = _make_lightmap_group(image)
+    else:
+        _update_group_image(group, image)
+        group.use_fake_user = True
+
+    stats = {
+        "lightmapped": 0,
+        "unlightmapped": 0,
+        "unknown": 0,
+        "mismatch": 0,
+        "materials": 0,
+        "nolm": 0,
+        "worlds": 0,
+    }
+    lightmapped: list[bpy.types.Object] = []
+    others: list[bpy.types.Object] = []
+    for obj in top.all_objects:
+        if obj.type != "MESH" or obj.data is None:
+            continue
+        kind, index = maplightmaps.classify_mesh(obj.name, len(obj.data.uv_layers), models)
+        stats[kind] += 1
+        if kind == "lightmapped" and index is not None:
+            layer = obj.data.uv_layers[index]
+            if layer.name != LIGHTMAP_UV:
+                try:
+                    layer.name = LIGHTMAP_UV
+                except Exception:
+                    pass
+            obj[LIGHTMAP_OBJECT_PROP] = 1.0
+            lightmapped.append(obj)
+        else:
+            if LIGHTMAP_OBJECT_PROP in obj.keys():
+                try:
+                    del obj[LIGHTMAP_OBJECT_PROP]
+                except Exception:
+                    pass
+            others.append(obj)
+
+    # Every unlightmapped mesh points at a clean ...__nolm material variant, copied
+    # before the lightmapped originals receive the lightmap group. A shared material
+    # therefore never samples a flat atlas corner on a non-lightmapped prop.
+    variants: dict[bpy.types.Material, bpy.types.Material] = {}
+    for obj in others:
+        for slot in obj.material_slots:
+            material = slot.material
+            if material is None:
+                continue
+            variant = variants.get(material)
+            if variant is None:
+                variant = _nolm_material(material)
+                variants[material] = variant
+                if variant != material:
+                    stats["nolm"] += 1
+            if slot.link != "OBJECT" or slot.material != variant:
+                try:
+                    slot.link = "OBJECT"
+                    slot.material = variant
+                except Exception:
+                    pass
+
+    materials: dict[bpy.types.Material, None] = {}
+    for obj in lightmapped:
+        for slot in obj.material_slots:
+            if slot.material is not None:
+                materials[slot.material] = None
+    for material in materials:
+        try:
+            if _inject_lightmap_material(material, group):
+                stats["materials"] += 1
+        except Exception as exc:
+            print("MAP lightmap material skipped:", material.name, exc)
+
+    stats["worlds"] = _patch_lightmap_worlds(name)
+    top[LIGHTMAP_READY_PROP] = True
+    top[LIGHTMAP_RES_PROP] = int(res)
+    top["cs2rig_has_lightmap"] = True
+    return stats
+
+
+# ---------------------------------------------------------------------------
 # Lights, sky and probes
 # ---------------------------------------------------------------------------
 
@@ -834,7 +1306,35 @@ def _add_probe_worlds(probes: list[dict] | None, name: str) -> list[dict]:
     return worlds
 
 
+def upgrade(existing: Path, out: Path, name: str, extras_path: Path) -> dict[str, int]:
+    """Add baked lightmaps to an already built map library, without re-exporting geometry."""
+    bpy.ops.wm.open_mainfile(filepath=str(existing), load_ui=False)
+    extras = _read_extras(extras_path)
+    if extras is None:
+        raise RuntimeError(f"could not read lightmap extras: {extras_path}")
+    top = next((c for c in bpy.data.collections if c.get(MAP_NAME_PROP) == name), None)
+    if top is None:
+        raise RuntimeError(f"{existing.name} does not hold the map '{name}'.")
+    if not top.get(WETNESS_READY_PROP):
+        try:
+            _add_wetness(top)
+        except Exception as exc:
+            print("MAP wetness skipped during upgrade:", exc)
+    stats = _apply_lightmaps(top, extras, name)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    bpy.ops.wm.save_as_mainfile(filepath=str(out), compress=True, relative_remap=True)
+    return stats
+
+
 if __name__ == "__main__":
     args = sys.argv[sys.argv.index("--") + 1 :]
-    result = build(Path(args[0]), Path(args[1]), args[2], Path(args[3]) if len(args) > 3 else None)
-    print("MAP BUILT", result)
+    if args and args[0] == "--lightmaps-only":
+        existing, out, name = Path(args[1]), Path(args[2]), args[3]
+        extras_path = Path(args[4]) if len(args) > 4 else None
+        if extras_path is None:
+            raise RuntimeError("--lightmaps-only needs a lightmap extras JSON file.")
+        result = upgrade(existing, out, name, extras_path)
+        print("MAP UPGRADED", result)
+    else:
+        result = build(Path(args[0]), Path(args[1]), args[2], Path(args[3]) if len(args) > 3 else None)
+        print("MAP BUILT", result)

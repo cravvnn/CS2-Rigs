@@ -256,9 +256,13 @@ class Converter:
             args.append("--gltf_compose_additive")
         self._run(args, timeout=EXPORT_TIMEOUT)
 
+    def dump_folder_block(self, package: Path, folder: str, extension: str, block: str) -> str:
+        """One named block of every resource of one type under a folder, as one text."""
+        return self._run(["-i", str(package), "-f", folder, "-e", extension, "-b", block], timeout=600)
+
     def dump_folder(self, package: Path, folder: str, extension: str) -> str:
         """The data block of every resource of one type under a folder, as one text."""
-        return self._run(["-i", str(package), "-f", folder, "-e", extension, "-b", "DATA"], timeout=600)
+        return self.dump_folder_block(package, folder, extension, "DATA")
 
     def _convert(self, package: Path, path: str, out_dir: Path, suffix: str, options: list[str]) -> Path:
         """Decompile one resource into `out_dir`; return the converted file.

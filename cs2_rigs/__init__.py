@@ -147,6 +147,8 @@ def _live_controls(wm) -> dict:
         "fog_start": float(wm.cs2rig_fog_start),
         "fog_end": float(wm.cs2rig_fog_end),
         "fog_color": tuple(float(channel) for channel in wm.cs2rig_fog_color),
+        "lightmap_on": bool(wm.cs2rig_lightmap_on),
+        "lightmap_strength": float(wm.cs2rig_lightmap_strength),
     }
 
 
@@ -188,6 +190,8 @@ def _sync_live_controls(context, name: str = "") -> None:
         wm.cs2rig_wetness = maplive_mod.wetness(context.scene)
         wm.cs2rig_props_on = bool(st.get("props_on", True))
         wm.cs2rig_props_speed = float(st.get("props_speed", 1.0))
+        wm.cs2rig_lightmap_on = bool(st.get("lightmap_on", False))
+        wm.cs2rig_lightmap_strength = float(st.get("lightmap_strength", 1.0))
     finally:
         _syncing_live = False
 
@@ -967,6 +971,7 @@ def _sync_to_scene(context: bpy.types.Context) -> None:
     if props_mod.find_prop(context) is not None:
         _sync_prop_controls(context)
     maplive_mod.validate(context.scene)
+    maplive_mod.sync_lightmaps(context.scene)
     _sync_live_controls(context)
 
 
@@ -2884,7 +2889,8 @@ class CS2RIG_OT_add_map(bpy.types.Operator):
     def execute(self, context):
         # Used by scripts and background runs: wait for the build.
         game_map = self._chosen(context)
-        library = maps.build_library(session.get(), game_map, bpy.app.binary_path, force=self.rebuild)
+        res_8k = bool(context.window_manager.cs2rig_lightmap_8k)
+        library = maps.build_library(session.get(), game_map, bpy.app.binary_path, force=self.rebuild, res_8k=res_8k)
         return self._add(context, library, game_map)
 
     def invoke(self, context, event):
@@ -2900,7 +2906,8 @@ class CS2RIG_OT_add_map(bpy.types.Operator):
             log_mod.logger.error("%s failed: %s", _op_name(self), exc)
             _report_error(self, context, str(exc))
             return {"CANCELLED"}
-        _map_job = maps.BuildJob(current, game_map, force=self.rebuild)
+        res_8k = bool(context.window_manager.cs2rig_lightmap_8k)
+        _map_job = maps.BuildJob(current, game_map, force=self.rebuild, res_8k=res_8k)
         log_mod.logger.info("%s %s", "rebuilding" if self.rebuild else "building", game_map.name)
         self._timer = context.window_manager.event_timer_add(1.0, window=context.window)
         context.window_manager.modal_handler_add(self)
@@ -3015,6 +3022,57 @@ class CS2RIG_OT_remove_map(bpy.types.Operator):
         else:
             maps.remove_missing_map(self.name)
         _sync_live_controls(context)
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_upgrade_map_lightmaps(bpy.types.Operator):
+    bl_idname = "cs2rig.upgrade_map_lightmaps"
+    bl_label = "Upgrade Map for Lightmaps"
+    bl_description = (
+        "Add baked CS2 irradiance lightmaps to this map's cached library in place, "
+        "without re-exporting its geometry"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    name: StringProperty(default="")
+
+    @classmethod
+    def poll(cls, context):
+        return bool(maps.maps_in_scene(context.scene))
+
+    @_reports_errors
+    def execute(self, context):
+        name = self.name or _target_live_map(context)
+        collection = maps.maps_in_scene(context.scene).get(name)
+        if collection is None:
+            raise RuntimeError("No map in this scene to upgrade.")
+        if maps.is_environment_only(collection):
+            raise RuntimeError(f"{name} is an environment-only map with no geometry to lightmap.")
+        current = session.get()
+        game_map = _maps.get(name)
+        if game_map is None:
+            game_map = catalog_mod.GameMap(name, str(Path(current.install.maps_dir) / f"{name}.vpk"))
+        res_8k = bool(context.window_manager.cs2rig_lightmap_8k)
+        started = time.monotonic()
+        maps.upgrade_map_lightmaps(current, game_map, bpy.app.binary_path, res_8k=res_8k)
+        reloaded = collection.library is not None
+        if reloaded:
+            if not maps.reload_map(name):
+                self.report({"WARNING"}, f"Upgraded {name}, but its library could not be reloaded.")
+                return {"FINISHED"}
+            collection = maps.maps_in_scene(context.scene).get(name)
+            if collection is not None and maplive_mod.has_state(context.scene, name):
+                maplive_mod.apply_live(context.scene, name, collection)
+        else:
+            self.report(
+                {"WARNING"},
+                f"Upgraded the cached {name} library, but the map in this scene is a copy; rebuild it to get lightmaps.",
+            )
+        _sync_live_controls(context, name)
+        _sync_hdri_controls(context)
+        res = maplive_mod.lightmap_res(collection) if collection is not None else 0
+        label = f"{res} x {res} " if res else ""
+        self.report({"INFO"}, f"Added {label}baked lightmaps to {name} in {time.monotonic() - started:.0f} s.")
         return {"FINISHED"}
 
 
@@ -4070,6 +4128,7 @@ def _draw_map(layout, context) -> None:
     body.prop(wm, "cs2rig_map")
     body.prop(wm, "cs2rig_map_link")
     body.prop(wm, "cs2rig_map_sky")
+    body.prop(wm, "cs2rig_lightmap_8k")
     collections = maps.maps_in_scene(context.scene)
     if any(maps.probe_worlds(collection) for collection in collections.values()):
         body.prop(wm, "cs2rig_map_probe")
@@ -4157,6 +4216,20 @@ def _draw_map(layout, context) -> None:
                 color_row.prop(wm, part, text="")
             env_only = maps.is_environment_only(target_collection)
             if not env_only:
+                if maplive_mod.has_lightmap(target_collection):
+                    live_col.prop(wm, "cs2rig_lightmap_on")
+                    lm_row = live_col.row(align=True)
+                    lm_row.enabled = bool(wm.cs2rig_lightmap_on)
+                    lm_row.prop(wm, "cs2rig_lightmap_strength")
+                    res = maplive_mod.lightmap_res(target_collection)
+                    if res:
+                        live_col.label(text=f"Lightmap: {res} x {res} baked EXR")
+                else:
+                    live_col.label(text="Baked lightmaps not in this build", icon="INFO")
+                    op = live_col.operator(
+                        "cs2rig.upgrade_map_lightmaps", text="Upgrade Map for Lightmaps", icon="IMAGE_DATA"
+                    )
+                    op.name = target
                 if maplive_mod.has_wetness(target_collection):
                     live_col.prop(wm, "cs2rig_wetness")
                 else:
@@ -4383,6 +4456,7 @@ _classes = (
     CS2RIG_OT_reset_map_default,
     CS2RIG_OT_remove_map,
     CS2RIG_OT_apply_map_sky,
+    CS2RIG_OT_upgrade_map_lightmaps,
     CS2RIG_OT_apply_map_probes,
     CS2RIG_OT_teleport_to_spot,
     CS2RIG_OT_map_camera_view,
@@ -4642,6 +4716,11 @@ def register():
         description="Use the map's real CS2 sky and its calibrated lights. Turn off for the plain fallback sky and no map lights",
         default=True,
     )
+    wm.cs2rig_lightmap_8k = BoolProperty(
+        name="8K Lightmaps",
+        description="Encode baked map lightmaps at 8192 x 8192 (about 55 MB) instead of 4096 x 4096 (about 22 MB)",
+        default=False,
+    )
     wm.cs2rig_map_probe = EnumProperty(
         name="Cubemap Probe",
         description="Which baked indoor cubemap of the maps in this scene to use for its lighting",
@@ -4838,6 +4917,25 @@ def register():
         precision=2,
         update=_on_props_changed,
     )
+    wm.cs2rig_lightmap_on = BoolProperty(
+        name="Baked Lightmaps",
+        description=(
+            "Use the map's baked CS2 irradiance lightmap: warm sky, bounce and static lamp GI "
+            "with the live sun kept on for crisp shadows. Off keeps the original lighting exactly"
+        ),
+        default=False,
+        update=_on_live_changed,
+    )
+    wm.cs2rig_lightmap_strength = FloatProperty(
+        name="Lightmap Strength",
+        description="Brightness of the baked lightmap in Hybrid mode",
+        min=0.0,
+        max=2.0,
+        soft_max=1.5,
+        default=1.0,
+        precision=2,
+        update=_on_live_changed,
+    )
     wm.cs2rig_clips = CollectionProperty(type=CS2RIG_ClipName)
     wm.cs2rig_clip = StringProperty(name="Clip", description="The game animation to load on the selected agent")
     wm.cs2rig_match_clips = BoolProperty(
@@ -4972,6 +5070,9 @@ def unregister():
     wm = bpy.types.WindowManager
     for name in (
         "cs2rig_error",
+        "cs2rig_lightmap_strength",
+        "cs2rig_lightmap_on",
+        "cs2rig_lightmap_8k",
         "cs2rig_props_speed",
         "cs2rig_props_on",
         "cs2rig_wetness",
