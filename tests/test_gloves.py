@@ -377,3 +377,32 @@ def test_the_newer_shader_reads_cloth_from_the_layer_properties():
     assert out["cloth"].min() == pytest.approx(1.0)
     metal = {**textures, "g_tSurfaceProperties1": flat((1.0, 1.0, 1.0, 0.8), 8), "g_tSubstrateProperties1": flat((1.0, 1.0, 1.0, 0.2), 8)}
     assert gloves.compose(values, metal, 8, wear=0.0)["cloth"].max() == pytest.approx(0.0)
+
+
+def test_cuff_fit_shrinks_an_oversized_cuff_onto_a_thin_wrist():
+    # Four wrist points of radius 0.034 m and a cuff ring of radius 0.045 m.
+    arm = [(0.93, 0.034, 0.0), (0.93, -0.034, 0.0), (0.93, 0.0, 0.034), (0.93, 0.0, -0.034)]
+    cuff = [(0.91, 0.045, 0.0), (0.91, -0.045, 0.0), (0.91, 0.0, 0.045), (0.91, 0.0, -0.045)]
+    fit = gloves.cuff_fit(arm, cuff, clearance=0.0015)
+    assert fit is not None
+    assert fit.scale == pytest.approx((0.034 + 0.0015) / 0.045, abs=1e-3)
+    assert fit.scale < 0.8
+
+
+def test_cuff_fit_leaves_sleeves_and_already_snug_arms_alone():
+    # Sleeve wider than the cuff: ratio above max_scale.
+    arm = [(0.93, 0.06, 0.0), (0.93, -0.06, 0.0), (0.93, 0.0, 0.06), (0.93, 0.0, -0.06)]
+    cuff = [(0.91, 0.045, 0.0), (0.91, -0.045, 0.0), (0.91, 0.0, 0.045), (0.91, 0.0, -0.045)]
+    assert gloves.cuff_fit(arm, cuff) is None
+    # Shared bare arm that already fills the cuff.
+    arm = [(0.93, 0.045, 0.0), (0.93, -0.045, 0.0), (0.93, 0.0, 0.045), (0.93, 0.0, -0.045)]
+    assert gloves.cuff_fit(arm, cuff) is None
+
+
+def test_cuff_fit_clamps_and_needs_points():
+    arm = [(0.93, 0.001, 0.0), (0.93, -0.001, 0.0), (0.93, 0.0, 0.001), (0.93, 0.0, -0.001)]
+    cuff = [(0.91, 0.045, 0.0), (0.91, -0.045, 0.0), (0.91, 0.0, 0.045), (0.91, 0.0, -0.045)]
+    fit = gloves.cuff_fit(arm, cuff)
+    assert fit is not None and fit.scale == pytest.approx(gloves.MIN_CUFF_SCALE)
+    assert gloves.cuff_fit(arm[:3], cuff) is None
+    assert gloves.cuff_fit(arm, cuff[:3]) is None

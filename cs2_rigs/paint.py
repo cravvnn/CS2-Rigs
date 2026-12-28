@@ -539,6 +539,7 @@ def worn_skin_settings(target: bpy.types.Object) -> tuple[str, float, int] | Non
 def remove_skin(target: bpy.types.Object, session: Session | None = None) -> None:
     """Give the held or standalone weapon its stock look back, preserving any applied stickers."""
     stickers.strip_sticker_materials(target)
+    importer.ensure_scope_lens_materials(importer.weapon_objects(target))
     for obj in importer.weapon_objects(target):
         for prop in (SKIN_PROP, WEAR_PROP, SEED_PROP):
             if prop in obj.keys():

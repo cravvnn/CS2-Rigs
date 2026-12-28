@@ -127,3 +127,40 @@ def test_project_iris_uv_center_and_iris_scale():
     u_small, _ = eyes.project_iris_uv((0.3, 0.0, math.sqrt(1.0 - 0.09)), 0.9)
     u_large, _ = eyes.project_iris_uv((0.3, 0.0, math.sqrt(1.0 - 0.09)), 1.3)
     assert abs(u_large - 0.5) < abs(u_small - 0.5)
+
+
+def test_look_morph_names_map_to_a_direction():
+    assert eyes.look_morph_direction("look_up") == "up"
+    assert eyes.look_morph_direction("look_up_eye") == "up"
+    assert eyes.look_morph_direction("look_down") == "down"
+    assert eyes.look_morph_direction("look_down_eye") == "down"
+    assert eyes.look_morph_direction("blink_eyes") is None
+    assert eyes.look_morph_direction("look_sideways") is None
+
+
+def test_look_morph_values_follow_the_games_twenty_degree_span():
+    up20 = math.radians(20.0)
+    assert eyes.look_morph_value(0.0, "up") == pytest.approx(0.0)
+    assert eyes.look_morph_value(up20, "up") == pytest.approx(1.0)
+    assert eyes.look_morph_value(up20 * 1.5, "up") == pytest.approx(1.0)
+    assert eyes.look_morph_value(-up20 * 0.5, "up") == pytest.approx(0.0)
+    assert eyes.look_morph_value(-up20, "down") == pytest.approx(1.0)
+    assert eyes.look_morph_value(-up20 * 0.5, "down") == pytest.approx(0.5)
+    assert eyes.look_morph_value(up20, "down") == pytest.approx(0.0)
+    # The driver expression encodes the same gain and sign.
+    expr_up = eyes.look_morph_expression("up")
+    expr_down = eyes.look_morph_expression("down")
+    assert expr_up.startswith("max(0.0, min(1.0, pitch * ")
+    assert expr_down.startswith("max(0.0, min(1.0, -pitch * ")
+    gain = float(expr_up.rsplit("* ", 1)[1].rstrip("))"))
+    assert gain == pytest.approx(1.0 / up20, rel=1e-5)
+
+
+def test_eyes_bound_rejects_missing_and_tiny_islands():
+    assert eyes.eyes_bound({"l": ("body", 29), "r": ("body", 29)})
+    assert not eyes.eyes_bound({})
+    assert not eyes.eyes_bound({"l": ("body", 3), "r": ("body", 3)})
+    # The 8 welded-eye agents return {} or a 3-vertex speck: neither is bound.
+    assert not eyes.eyes_bound({"l": ("body", 3), "r": ("body", None)})
+    assert not eyes.eyes_bound({"r": ("body", 3)})
+    assert eyes.eyes_bound({"l": ("body", eyes.MIN_EYE_ISLAND_VERTICES), "r": ("body", eyes.MIN_EYE_ISLAND_VERTICES)})

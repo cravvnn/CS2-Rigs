@@ -362,18 +362,69 @@ def lights_collection(collection: bpy.types.Collection) -> bpy.types.Collection 
     return next((child for child in collection.children if child.name.endswith(LIGHTS_SUFFIX)), None)
 
 
+def _layer_collection_for(view_layer: bpy.types.ViewLayer, collection: bpy.types.Collection):
+    """The view layer entry that owns a collection, or None when this view layer does not show it."""
+    pending = [view_layer.layer_collection]
+    while pending:
+        layer = pending.pop()
+        if layer.collection == collection:
+            return layer
+        pending.extend(layer.children)
+    return None
+
+
+def _view_layers_using(collection: bpy.types.Collection):
+    scenes = list(getattr(collection, "users_scene", ()) or ())
+    active = getattr(bpy.context, "scene", None)
+    if active is not None:
+        scenes = [active, *[scene for scene in scenes if scene != active]]
+    for scene in scenes:
+        yield from scene.view_layers
+
+
 def show_map_lights(collection: bpy.types.Collection, on: bool) -> bool:
-    """Show or hide a map's lights, for a map that has them. False when it has none."""
+    """Show or hide a map's lights, for a map that has them. False when it has none.
+
+    A linked collection belongs to the map's library file, so Blender drops edits to
+    its own hide flags when a saved scene is reopened. The view layer's entry for the
+    lights collection is local to the scene, and excluding it there is saved.
+    """
     lights = lights_collection(collection)
     if lights is None:
         return False
-    lights.hide_viewport = not on
-    lights.hide_render = not on
+    layers = [
+        layer
+        for view_layer in _view_layers_using(lights)
+        if (layer := _layer_collection_for(view_layer, lights)) is not None
+    ]
+    for layer in layers:
+        layer.exclude = not on
+        if on:
+            layer.hide_viewport = False
+    if layers:
+        if lights.library is None:
+            lights.hide_viewport = not on
+            lights.hide_render = not on
+    else:
+        lights.hide_viewport = not on
+        lights.hide_render = not on
     # A cropped map keeps its lights in a local collection of their own.
     from . import mapcrop as mapcrop_mod
 
     mapcrop_mod.set_lights_visible(collection[MAP_NAME_PROP], on, collection)
     return True
+
+
+def map_lights_visible(collection: bpy.types.Collection) -> bool:
+    """True when a map's own lights are shown in the view layer that holds them."""
+    lights = lights_collection(collection)
+    if lights is None:
+        return False
+    for view_layer in _view_layers_using(lights):
+        layer = _layer_collection_for(view_layer, lights)
+        if layer is not None:
+            return not layer.exclude and not layer.hide_viewport
+    return not lights.hide_viewport and not lights.hide_render
 
 
 def _map_world(name: str, library: Path | None, collection: bpy.types.Collection, link: bool) -> bpy.types.World | None:

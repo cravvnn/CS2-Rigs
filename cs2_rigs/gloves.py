@@ -9,6 +9,7 @@ and the cloth parts get the sheen, coat and anisotropy their materials ask for.
 
 from __future__ import annotations
 
+import math
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import bpy
 import numpy as np
+from mathutils import Vector
 
 from . import importer, paint
 from .core import catalog as catalog_mod
@@ -23,6 +25,7 @@ from .core import composite
 from .core import gloves as gloves_mod
 from .core import png, proc
 from .core import skins as skins_mod
+from .core import targets
 from .session import Session, SetupError
 
 GLOVE_PROP = "cs2rig_gloves"  # on the glove mesh: the finish it wears
@@ -127,10 +130,163 @@ def _bring_in(context: bpy.types.Context, glb: Path, armature: bpy.types.Object)
     for modifier in mesh.modifiers:
         if modifier.type == "ARMATURE":
             modifier.object = armature
+            modifier.use_deform_preserve_volume = True
     prefix = armature.name.removesuffix(".fp_skeleton").removesuffix(".skeleton")
     mesh.name = f"{prefix}.gloves"
     mesh[importer.ROLE_PROP] = importer.GLOVE_ROLE
+    importer.harden_character_materials([mesh])
     return mesh
+
+
+# --------------------------------------------------------------------------- #
+# wrist fit for bare arms
+# --------------------------------------------------------------------------- #
+ARM_FRAME_BONES = {"L": ("arm_lower_L", "hand_L"), "R": ("arm_lower_R", "hand_R")}
+
+
+def _arm_frame(armature: bpy.types.Object, side: str):
+    upper, hand = ARM_FRAME_BONES[side]
+    if upper not in armature.data.bones or hand not in armature.data.bones:
+        return None
+    elbow = armature.data.bones[upper].head_local.copy()
+    wrist = armature.data.bones[hand].head_local.copy()
+    axis = wrist - elbow
+    length = axis.length
+    if length < 1e-5:
+        return None
+    axis.normalize()
+    u = axis.cross(Vector((0.0, 0.0, 1.0)))
+    if u.length < 1e-4:
+        u = axis.cross(Vector((0.0, 1.0, 0.0)))
+    u.normalize()
+    v = axis.cross(u).normalized()
+    return elbow, axis, length, u, v
+
+
+def _bare_arm_material(default_gloves: bpy.types.Object | None) -> bpy.types.Material | None:
+    """The agent's own bare-arm skin material, carried by its default gloves mesh."""
+    if default_gloves is None:
+        return None
+    for slot in default_gloves.material_slots:
+        material = slot.material
+        if material is not None and "bare_arm" in paint._game_material(material).lower():
+            return material
+    return None
+
+
+def _belongs_to_weapon(obj, armature: bpy.types.Object) -> bool:
+    cur = obj
+    while cur is not None and cur is not armature:
+        if targets.is_weapon_root(cur):
+            return True
+        cur = cur.parent
+    return False
+
+
+def _body_arm_points(armature, glove, default):
+    """Rest-space points of the agent's visible arms, excluding gloves, weapons and first-person parts."""
+    arm_inv = armature.matrix_world.inverted()
+    points = []
+    for obj in armature.children_recursive:
+        if obj.type != "MESH" or obj is glove or obj is default:
+            continue
+        if GLOVE_PROP in obj.keys() or obj.get(importer.ROLE_PROP) == importer.GLOVE_ROLE:
+            continue
+        name = obj.name.lower()
+        if "firstperson" in name or "defusekit" in name or _belongs_to_weapon(obj, armature):
+            continue
+        to_arm = arm_inv @ obj.matrix_world
+        points.extend(to_arm @ vertex.co for vertex in obj.data.vertices)
+    return points
+
+
+def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dict:
+    """Shrink a loose glove cuff onto a bare wrist whose arm stops at the wrist.
+
+    Some agents (Medium Rare Crasswater and the other shirtless Jungle Raider
+    models) carry a custom body arm mesh that ends at the wrist joint, while the
+    shared bare-arm template continues through the wrist inside the glove. The
+    glove cuff is modelled for that template, so on the custom arm the cuff
+    ring stands open around the wrist with an empty tunnel behind it. Fitting
+    only runs when the arm truly ends before the wrist; shared arms that fill
+    the cuff and sleeved agents are left untouched.
+    """
+    if importer.is_viewmodel_arms(armature) or glove.type != "MESH":
+        return {}
+    default = _default_gloves(armature)
+    body_points = _body_arm_points(armature, glove, default)
+    if len(body_points) < 8:
+        return {}
+    glove_to_arm = armature.matrix_world.inverted() @ glove.matrix_world
+    arm_to_glove = glove.matrix_world.inverted() @ armature.matrix_world
+    mesh = glove.data
+    result = {}
+    for side in ("L", "R"):
+        frame = _arm_frame(armature, side)
+        if frame is None:
+            continue
+        elbow, axis, length, u, v = frame
+        sign = 1.0 if side == "L" else -1.0
+        glove_side = []
+        for vertex in mesh.vertices:
+            co = glove_to_arm @ vertex.co
+            if co.x * sign < 0.05:
+                continue
+            rel = co - elbow
+            t = rel.dot(axis) / length
+            if t < 0.70 or t > 1.25:
+                continue
+            radial = rel - axis * rel.dot(axis)
+            a, b = radial.dot(u), radial.dot(v)
+            if math.hypot(a, b) > 0.12:
+                continue
+            glove_side.append((vertex.index, t, a, b))
+        if len(glove_side) < 20:
+            continue
+        t_rim = min(item[1] for item in glove_side)
+        cuff_points = [(t, a, b) for _i, t, a, b in glove_side if t <= t_rim + 0.03]
+        arm_points = []
+        for co in body_points:
+            if co.x * sign < 0.05:
+                continue
+            rel = co - elbow
+            t = rel.dot(axis) / length
+            if t < 0.75 or t > 1.08:
+                continue
+            radial = rel - axis * rel.dot(axis)
+            a, b = radial.dot(u), radial.dot(v)
+            if math.hypot(a, b) > 0.095:
+                continue
+            arm_points.append((t, a, b))
+        if len(arm_points) < 6:
+            continue
+        t_arm_end = max(item[0] for item in arm_points)
+        if t_arm_end >= 0.99:
+            continue  # the arm reaches the wrist inside the glove: the cuff is already filled
+        wrist_points = [item for item in arm_points if item[0] >= t_arm_end - 0.07]
+        fit = gloves_mod.cuff_fit(wrist_points, cuff_points)
+        if fit is None:
+            continue
+        t_full = t_rim + 0.03
+        t_fade = min(1.10, t_rim + 0.21)
+        for index, t, a, b in glove_side:
+            if t >= t_fade:
+                continue
+            if t <= t_full:
+                weight = 1.0
+            else:
+                x = 1.0 - (t - t_full) / (t_fade - t_full)
+                weight = x * x * (3.0 - 2.0 * x)
+            scale = 1.0 + (fit.scale - 1.0) * weight
+            vertex = mesh.vertices[index]
+            co = glove_to_arm @ vertex.co
+            rel = co - elbow
+            radial = rel - axis * rel.dot(axis)
+            vertex.co = arm_to_glove @ (co + radial * (scale - 1.0))
+        result[side] = fit.scale
+    if result:
+        mesh.update()
+    return result
 
 
 def _hand_files(session: Session, kit: skins_mod.PaintKit, left: bool, wear: float, seed: int) -> tuple[dict, Path]:
@@ -404,6 +560,7 @@ def _put_on(context: bpy.types.Context, session: Session, armature: bpy.types.Ob
     default = _default_gloves(armature)
     if default is None:
         raise RuntimeError("This rig has no gloves mesh to replace.")
+    agent_skin = _bare_arm_material(default)
     remove_gloves(armature)
     mesh = _bring_in(context, glb, armature)
     mesh[GLOVE_PROP] = kit.name
@@ -437,6 +594,16 @@ def _put_on(context: bpy.types.Context, session: Session, armature: bpy.types.Ob
                     for slot in mesh.material_slots:
                         if slot.material is not None and "bare_arm" in paint._game_material(slot.material).lower():
                             slot.material = skin_mat
+        else:
+            # Third-person fingerless glove models (Hand Wraps, Bloodhound, Hydra,
+            # Broken Fang) carry their own bare-arm skin shell; wear the agent's.
+            if agent_skin is not None:
+                for slot in mesh.material_slots:
+                    if slot.material is not None and "bare_arm" in paint._game_material(slot.material).lower():
+                        slot.material = agent_skin
+            fits = _fit_glove_cuffs(armature, mesh)
+            if fits:
+                print("[cs2rig] fitted glove cuffs:", fits)
     except Exception:
         remove_gloves(armature)
         raise

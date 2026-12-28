@@ -312,3 +312,73 @@ def state_for(prop: Prop, code: str | int = "") -> PropState:
         model=prop.model,
         code=format_c4_code(code) if prop.is_c4 else "",
     )
+
+
+# --------------------------------------------------------------------------- #
+# character detail layer (chicken faces and the like)
+# --------------------------------------------------------------------------- #
+DETAIL_TEXTURE = "g_tDetail"
+DETAIL_SCALE = "g_vDetailTexCoordScale"
+DETAIL_OFFSET = "g_vDetailTexCoordOffset"
+TEXCOORD_CENTER = "g_vTexCoordCenter"
+DETAIL_BLEND = "g_fDetailBlendFactor"
+
+
+@dataclass(frozen=True)
+class DetailLayer:
+    """A character material's second colour texture and how it overlays the first.
+
+    `materials/models/chicken/*.vmat` carry a real-colour face atlas in
+    `g_tDetail` (red combs, yellow beaks, dark eyes) multiplied over a neutral
+    base colour. Source2Viewer's glTF export writes only the base colour, so
+    without this layer the comb, wattle, beak and eye rings render flat grey.
+    The shader picks one cell of the atlas with a UV transform around the
+    texture centre: `(uv - center) * scale + center + offset` in Source 2's
+    V-down UV space. Blender's image UVs are V-up, so the V offset flips sign.
+    """
+
+    texture: str
+    scale: tuple[float, float]
+    location: tuple[float, float]  # Mapping node Location (POINT) for V-up Blender UVs
+    blend: float = 1.0
+
+
+def _pair(values: dict, name: str, default: tuple[float, float]) -> tuple[float, float]:
+    value = values.get(name)
+    if isinstance(value, (str, bytes)):
+        return default
+    try:
+        if len(value) >= 2:
+            return float(value[0]), float(value[1])
+    except (TypeError, ValueError, KeyError):
+        pass
+    return default
+
+
+def detail_layer(values: dict) -> DetailLayer | None:
+    """The detail colour layer of a character material, or None when it has none."""
+    texture = values.get(DETAIL_TEXTURE)
+    if not isinstance(texture, str) or not texture.strip():
+        return None
+    if "default_detail" in texture.lower():
+        return None
+    scale = _pair(values, DETAIL_SCALE, (1.0, 1.0))
+    offset = _pair(values, DETAIL_OFFSET, (0.0, 0.0))
+    center = _pair(values, TEXCOORD_CENTER, (0.5, 0.5))
+    # Blender V-up coordinates: center V flips and the V offset flips sign.
+    center_u, center_v = center[0], 1.0 - center[1]
+    offset_u, offset_v = offset[0], -offset[1]
+    scale_u = scale[0] if scale[0] != 0.0 else 1.0
+    scale_v = scale[1] if scale[1] != 0.0 else 1.0
+    location_u = center_u * (1.0 - scale_u) + offset_u
+    location_v = center_v * (1.0 - scale_v) + offset_v
+    try:
+        blend = float(values.get(DETAIL_BLEND, 1.0))
+    except (TypeError, ValueError):
+        blend = 1.0
+    return DetailLayer(
+        texture=texture.replace("\\", "/").removesuffix("_c"),
+        scale=(round(scale_u, 6), round(scale_v, 6)),
+        location=(round(location_u, 6), round(location_v, 6)),
+        blend=max(0.0, min(1.0, blend)),
+    )

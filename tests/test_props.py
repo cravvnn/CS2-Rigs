@@ -256,3 +256,36 @@ def test_a_broken_cache_file_is_rebuilt(tmp_path):
 def test_unknown_specs_have_no_lookups():
     assert pr.spec_for("nope") is None
     assert pr.spec_for("c4").label == "C4 Explosive"
+
+
+def test_detail_layer_maps_the_chicken_face_atlas():
+    values = {
+        "g_tDetail": "materials/models/chicken/chicken_catalan_face_detail_psd_e423e3ee.vtex_c",
+        "g_vDetailTexCoordScale": (0.25, 0.25, 0.0, 0.0),
+        "g_vDetailTexCoordOffset": (-0.375, -0.375, 0.0, 0.0),
+        "g_vTexCoordCenter": (0.5, 0.5, 0.0, 0.0),
+        "g_fDetailBlendFactor": 1.0,
+    }
+    layer = pr.detail_layer(values)
+    assert layer is not None
+    assert layer.texture == "materials/models/chicken/chicken_catalan_face_detail_psd_e423e3ee.vtex"
+    assert layer.scale == pytest.approx((0.25, 0.25))
+    # Source 2 is V-down; in Blender V-up the top-left atlas cell sits at (0, 0.75).
+    assert layer.location == pytest.approx((0.0, 0.75))
+    assert layer.blend == pytest.approx(1.0)
+
+
+def test_detail_layer_moves_between_atlas_cells_with_the_offset():
+    values = {
+        "g_tDetail": "materials/models/chicken/chicken_catalan_face_detail_psd_e423e3ee.vtex",
+        "g_vDetailTexCoordScale": (0.25, 0.25, 0.0, 0.0),
+        "g_vDetailTexCoordOffset": (0.125, 0.125, 0.0, 0.0),
+    }
+    layer = pr.detail_layer(values)
+    assert layer is not None
+    assert layer.location == pytest.approx((0.5, 0.25))
+
+
+def test_detail_layer_skips_missing_and_default_details():
+    assert pr.detail_layer({}) is None
+    assert pr.detail_layer({"g_tDetail": "materials/default/default_detail_tga_7a7467a1.vtex_c"}) is None

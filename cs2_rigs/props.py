@@ -15,6 +15,7 @@ import bpy
 from mathutils import Matrix, Vector
 
 from . import importer
+from .core import eyes as eyes_core
 from .core import props as props_mod
 from .core import targets
 from .session import Session, WEAPON_RIG_CLIP
@@ -202,6 +203,90 @@ def _ground(context: bpy.types.Context, root: bpy.types.Object, objects) -> None
 
 
 # --------------------------------------------------------------------------- #
+# character detail layer (chicken combs, wattles, beaks and eye rings)
+# --------------------------------------------------------------------------- #
+def _load_colour_texture(session: Session, texture_path: str) -> bpy.types.Image:
+    path = session.texture(texture_path)
+    image = bpy.data.images.load(str(path), check_existing=True)
+    image.colorspace_settings.name = "sRGB"
+    image.alpha_mode = "CHANNEL_PACKED"
+    if image.packed_file is None:
+        image.pack()
+    return image
+
+
+def _apply_detail_layer(session: Session, material: bpy.types.Material | None) -> bool:
+    """Multiply a `csgo_character` material's `g_tDetail` colour atlas over its base colour.
+
+    Source2Viewer's glTF export only carries `g_tColor`; `g_tDetail` (which
+    holds the real red comb, yellow beak, eye rings and feet of the chicken)
+    is dropped. The game shader samples it through the material's detail UV
+    transform and multiplies it over the neutral base colour.
+    """
+    vmat = material.get("vmat") if material is not None else None
+    if vmat is None or material.node_tree is None:
+        return False
+    try:
+        flat = eyes_core.flatten_vmat_prop(vmat)[2]
+    except Exception:
+        return False
+    layer = props_mod.detail_layer(flat)
+    if layer is None or layer.blend <= 0.0:
+        return False
+    tree = material.node_tree
+    shader = next((node for node in tree.nodes if node.type == "BSDF_PRINCIPLED"), None)
+    if shader is None or not shader.inputs["Base Color"].is_linked:
+        return False
+    if any(node.get("cs2rig_detail_layer") for node in tree.nodes):
+        return False
+    base_socket = shader.inputs["Base Color"].links[0].from_socket
+    x, y = shader.location.x, shader.location.y
+    uv = tree.nodes.new("ShaderNodeTexCoord")
+    uv.location = (x - 920, y + 340)
+    # Explicit uv * scale + offset (Mapping node ordering differs between modes).
+    mapping = tree.nodes.new("ShaderNodeVectorMath")
+    mapping.operation = "MULTIPLY_ADD"
+    mapping.location = (x - 720, y + 340)
+    mapping.inputs[1].default_value = (layer.scale[0], layer.scale[1], 1.0)
+    mapping.inputs[2].default_value = (layer.location[0], layer.location[1], 0.0)
+    detail = tree.nodes.new("ShaderNodeTexImage")
+    detail.location = (x - 460, y + 340)
+    detail.image = _load_colour_texture(session, layer.texture)
+    detail.extension = "REPEAT"
+    mix = tree.nodes.new("ShaderNodeMix")
+    mix.data_type = "RGBA"
+    mix.blend_type = "MULTIPLY"
+    mix.clamp_result = True
+    mix.location = (x - 180, y + 320)
+    mix.label = "Detail"
+    mix.inputs[0].default_value = layer.blend
+    tree.links.new(uv.outputs["UV"], mapping.inputs[0])
+    tree.links.new(mapping.outputs["Vector"], detail.inputs["Vector"])
+    tree.links.new(base_socket, mix.inputs[6])
+    tree.links.new(detail.outputs["Color"], mix.inputs[7])
+    tree.links.new(mix.outputs[2], shader.inputs["Base Color"])
+    for node in (uv, mapping, detail, mix):
+        node["cs2rig_detail_layer"] = True
+    return True
+
+
+def _apply_detail_layers(session: Session, objects) -> int:
+    seen: set[int] = set()
+    applied = 0
+    for obj in objects:
+        if obj.type != "MESH":
+            continue
+        for slot in obj.material_slots:
+            material = slot.material
+            if material is None or id(material) in seen:
+                continue
+            seen.add(id(material))
+            if _apply_detail_layer(session, material):
+                applied += 1
+    return applied
+
+
+# --------------------------------------------------------------------------- #
 # import
 # --------------------------------------------------------------------------- #
 def import_prop(context: bpy.types.Context, session: Session, prop_key: str) -> bpy.types.Object:
@@ -211,6 +296,7 @@ def import_prop(context: bpy.types.Context, session: Session, prop_key: str) -> 
         raise RuntimeError(f"The game files do not hold the {prop_key} model.")
     glb = _export(session, prop)
     objects, root, collection = _import_group(context, glb, prop.label)
+    _apply_detail_layers(session, objects)
     meshes = [obj for obj in objects if obj.type == "MESH"]
     _hide_unwanted(meshes)
     for obj in meshes:

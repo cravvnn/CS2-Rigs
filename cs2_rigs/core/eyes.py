@@ -33,6 +33,12 @@ PUPIL_FEATHER = 0.03
 EYE_ROUGHNESS = 0.1
 MAX_GAZE_RAD = math.radians(40.0)
 LUMA_WEIGHTS = (0.2125, 0.7154, 0.0721)
+# The game's CBoneConstraintDotToMorph moves the lid morphs across 20 degrees
+# of vertical gaze (90 -> 110 degrees for look down, 90 -> 70 for look up).
+LOOK_MORPH_MAX_DEGREES = 20.0
+# Real eyeball islands carry at least 17 vertices on every shipped agent; the
+# only smaller ones near an eye bone are 3-vertex specks on welded-eye agents.
+MIN_EYE_ISLAND_VERTICES = 8
 
 Vec3 = tuple[float, float, float]
 Mat3 = tuple[Vec3, Vec3, Vec3]
@@ -258,3 +264,46 @@ def project_iris_uv(normal_local: Vec3, iris_size: float) -> tuple[float, float]
     scale = 2.0 - iris_size
     factor = scale * (1.0 - r) + r
     return (nx * factor * 0.5 + 0.5, ny * factor * 0.5 + 0.5)
+
+
+def look_morph_direction(name: str) -> str | None:
+    """'up' or 'down' for a look morph (`look_up`, `look_up_eye`, `look_down_eye`), else None."""
+    lowered = name.lower()
+    if not lowered.startswith("look"):
+        return None
+    if "down" in lowered:
+        return "down"
+    if "up" in lowered:
+        return "up"
+    return None
+
+
+def look_morph_value(pitch_rad: float, direction: str, max_degrees: float = LOOK_MORPH_MAX_DEGREES) -> float:
+    """Lid morph weight for an eye-aim pitch angle in radians (positive = looking up)."""
+    span = math.radians(max(1e-6, max_degrees))
+    signed = pitch_rad if direction == "up" else -pitch_rad
+    return max(0.0, min(1.0, signed / span))
+
+
+def look_morph_expression(direction: str, max_degrees: float = LOOK_MORPH_MAX_DEGREES) -> str:
+    """Simple Blender driver expression for one look morph from a `pitch` variable."""
+    gain = 1.0 / math.radians(max(1e-6, max_degrees))
+    signed = "pitch" if direction == "up" else "-pitch"
+    return f"max(0.0, min(1.0, {signed} * {gain:.6f}))"
+
+
+def eyes_bound(bound: object, min_vertices: int = MIN_EYE_ISLAND_VERTICES) -> bool:
+    """True when `bind_eyes` found a real eyeball island for both eyes."""
+    if not isinstance(bound, dict):
+        return False
+    for side in ("l", "r"):
+        entry = bound.get(side)
+        if not entry or len(entry) < 2:
+            return False
+        try:
+            count = int(entry[1])
+        except (TypeError, ValueError):
+            return False
+        if count < min_vertices:
+            return False
+    return True

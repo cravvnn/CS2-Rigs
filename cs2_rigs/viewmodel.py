@@ -182,6 +182,10 @@ def import_viewmodel(
         raise RuntimeError(f"Expected one skeleton in {arms_glb.name}, found {len(armatures)}.")
     armature = armatures[0]
     base_meshes = [obj for obj in objects if obj.type == "MESH"]
+    for obj in base_meshes:
+        for modifier in obj.modifiers:
+            if modifier.type == "ARMATURE":
+                modifier.use_deform_preserve_volume = True
 
     collection = bpy.data.collections.new(f"FirstPerson ({agent.label})")
     context.scene.collection.children.link(collection)
@@ -255,6 +259,8 @@ def import_viewmodel(
         for mod in mesh_obj.modifiers:
             if mod.type == "ARMATURE":
                 mod.object = armature
+                mod.use_deform_preserve_volume = True
+    importer.harden_character_materials([*base_meshes, *keep_agent_objs])
 
     if agent_bare_arm_mat is not None:
         armature[BARE_ARM_MAT_PROP] = agent_bare_arm_mat

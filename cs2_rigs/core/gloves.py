@@ -1229,3 +1229,56 @@ def _newer(p, textures, size, wear, u, v):
     combined = mix(sub_final, mix(surf_final, bevel_final, bevel_mask[..., None]), surf_mask[..., None])
     colour = mix(combined, grime_rgba[..., :3], grime_amt[..., None])
     return colour, rough, metal, normal_out, occlusion, cloth
+
+
+# --------------------------------------------------------------------------- #
+# glove cuff fit
+# --------------------------------------------------------------------------- #
+MIN_CUFF_SCALE = 0.74
+MAX_CUFF_SCALE = 1.0  # an arm as wide as the cuff (a sleeve) is already filled
+CUFF_CLEARANCE = 0.001  # metres of gap left between the wrist and a fitted cuff
+
+
+@dataclass(frozen=True)
+class CuffFit:
+    """Radial scale around the forearm axis that fits a glove cuff onto a wrist."""
+
+    scale: float
+    arm_radius: float
+    cuff_radius: float
+
+
+def cuff_fit(
+    arm_points,
+    cuff_points,
+    *,
+    clearance: float = CUFF_CLEARANCE,
+    min_scale: float = MIN_CUFF_SCALE,
+    max_scale: float = MAX_CUFF_SCALE,
+) -> CuffFit | None:
+    """How much to shrink a glove cuff around a bare wrist, or None when it fits.
+
+    Points are `(t, u, v)` coordinates: `t` is the fraction along the forearm
+    and `(u, v)` are metres across it, measured from the forearm axis. A glove
+    cuff is modelled around the shared bare-arm template, whose forearm passes
+    through the wrist and fills the cuff. A custom arm that stops at the wrist
+    leaves the cuff tunnel empty and visibly wider than the arm, so its cross
+    section is scaled down to wrap the arm with a small clearance. Sleeved
+    agents (arm wider than the cuff) and already-snug shared arms are left
+    alone.
+    """
+    arm = np.asarray(arm_points, dtype=np.float64)
+    cuff = np.asarray(cuff_points, dtype=np.float64)
+    if arm.ndim != 2 or cuff.ndim != 2 or arm.shape[1] != 3 or cuff.shape[1] != 3:
+        return None
+    if len(arm) < 4 or len(cuff) < 4:
+        return None
+    arm_radius = float(np.percentile(np.hypot(arm[:, 1], arm[:, 2]), 95))
+    cuff_radius = float(np.percentile(np.hypot(cuff[:, 1], cuff[:, 2]), 95))
+    if cuff_radius <= 1e-6 or arm_radius <= 1e-6:
+        return None
+    ratio = (arm_radius + clearance) / cuff_radius
+    if ratio >= max_scale:
+        return None
+    scale = round(max(min_scale, ratio), 4)
+    return CuffFit(scale=scale, arm_radius=round(arm_radius, 5), cuff_radius=round(cuff_radius, 5))

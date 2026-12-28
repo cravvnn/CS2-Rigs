@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -279,6 +280,247 @@ def test_format_number():
     assert lo.format_number(-0.125) == "-0.125"
     assert lo.format_number(0.0) == "0"
     assert lo.format_number(1.0) == "1"
+
+
+# --- G2 (skinweb) codes ------------------------------------------------------
+
+G2_SIMPLE = "G2:MACQFYAAAAAAAAAAAAAAAAAAAAAAAAA0CA"
+G2_AK_REDLINE = (
+    "G2:MABwEayddXgAAAAACAAMAAAAAAAAnEAhAAEAAAAAAAAnEAhAAAAAAAAAAAnEAhAAIAAAAAAAAnEAAAAAAB9U"
+)
+G2_AK_REDLINE_URL = (
+    "https://skinweb.io/inspect?code=G2%3A"
+    "MABwEayddXgAAAAACAAMAAAAAAAAnEAhAAEAAAAAAAAnEAhAAAAAAAAAAAAnEAhAAIAAAAAAAAAnEAAAAAAB9U"
+)
+G2_RICH = "G2:MABwJ_ComZoApyAkhJAEqAP-I_rYF3C7gAAAAAAAABMGoAAAAAAAATiAAFACaAMgBkAJZAAiZ6JA6Lc"
+
+CS2INSPECTS_PAINTS = {
+    282: SimpleNamespace(id=282, weapons=("weapon_ak47",)),
+    639: SimpleNamespace(id=639, weapons=("weapon_ak47",)),
+    10037: SimpleNamespace(id=10037, weapons=("sporty_gloves",)),
+}
+CS2INSPECTS_STICKERS = {37, 64, 76, 1056}
+
+
+def test_parse_g2_simple():
+    for text in (G2_SIMPLE, "!g " + G2_SIMPLE, "!gen " + G2_SIMPLE):
+        code = lo.parse_gen_code(text, TABLE)
+        assert code.defindex == 9
+        assert code.key == "awp"
+        assert code.paint_id == 344
+        assert code.seed == 0
+        assert code.wear == 0.0
+        assert code.sticker_count == 0
+
+
+def test_parse_g2_ak_redline_stickers_and_slots():
+    code = lo.parse_gen_code(G2_AK_REDLINE, TABLE)
+    assert code.defindex == 7
+    assert code.key == "ak47"
+    assert code.paint_id == 282
+    assert code.seed == 807
+    assert code.wear == pytest.approx(0.36472114, abs=1e-7)
+    assert [sticker.id for sticker in code.stickers] == [1056, 1056, 1056, 64, 0]
+    assert code.sticker_count == 4
+    for sticker in code.stickers[:4]:
+        assert sticker.wear == 0.0
+        assert sticker.offset is None
+        assert sticker.rotation is None
+        assert sticker.scale is None
+
+
+def test_parse_g2_url_and_repeated_character_repair():
+    valid = lo.parse_gen_code(G2_AK_REDLINE, TABLE)
+    assert lo.parse_gen_code(G2_AK_REDLINE_URL, TABLE) == valid
+    # The code pasted from the browser carried two extra A characters; the checksum repair recovers it.
+    assert lo.parse_gen_code(G2_AK_REDLINE_URL, TABLE) == lo.parse_gen_code(
+        "https://skinweb.io/inspect?code=G2%3A"
+        "MABwEayddXgAAAAACAAMAAAAAAAAnEAhAAEAAAAAAAAnEAhAAAAAAAAAAAnEAhAAIAAAAAAAAnEAAAAAAB9U",
+        TABLE,
+    )
+    assert lo.parse_gen_code(
+        "https://skinweb.io/inspect?code=G2%3A"
+        "MABwEayddXgAAAAACAAMAAAAAAAAnEAhAAEAAAAAAAAnEAhAAAAAAAAAAAAnEAhAAIAAAAAAAAAnEAAAAAAB9U",
+        TABLE,
+    ) == valid
+
+
+def test_parse_g2_placement_name_tag_and_keychain():
+    code = lo.parse_gen_code(G2_RICH, TABLE, paints=PAINTS | {282}, stickers=STICKERS | {1056})
+    assert code.defindex == 7
+    assert code.paint_id == 639
+    assert code.seed == 42
+    assert code.wear == pytest.approx(0.15, abs=1e-4)
+    assert code.stickers[0].id == 37
+    assert code.stickers[0].wear == pytest.approx(0.251, abs=0.002)
+    assert code.stickers[0].offset == pytest.approx((-0.12, -0.33))
+    assert code.stickers[0].rotation == pytest.approx(15.0)
+    assert code.stickers[0].scale == pytest.approx(1.2)
+    assert code.stickers[4].id == 76
+    assert code.stickers[4].wear == pytest.approx(0.102, abs=0.002)
+    assert code.stickers[4].offset is None
+    assert code.stickers[4].scale is None
+
+
+def test_parse_g2_rejects_bad_checksum():
+    bad = G2_SIMPLE[:-3] + "AAA"
+    with pytest.raises(lo.LoadoutError, match="checksum|damaged"):
+        lo.parse_gen_code(bad, TABLE)
+    with pytest.raises(lo.LoadoutError, match="incomplete"):
+        lo.parse_gen_code("G2:", TABLE)
+
+
+# --- cs2inspects numeric codes -----------------------------------------------
+
+
+def test_parse_cs2inspects_g_with_code_id_and_charm_pair():
+    text = "!g 2035946508 282 807 0.36472114 64 0 1056 0.1 1056 0 1056 0 0 0 1355 42"
+    code = lo.parse_gen_code(text, TABLE, paints=CS2INSPECTS_PAINTS, stickers=CS2INSPECTS_STICKERS)
+    assert code.defindex == 7
+    assert code.key == "ak47"
+    assert code.paint_id == 282
+    assert code.seed == 807
+    assert code.wear == pytest.approx(0.36472114)
+    assert [sticker.id for sticker in code.stickers] == [64, 1056, 1056, 1056, 0]
+    assert [sticker.wear for sticker in code.stickers] == [0.0, 0.1, 0.0, 0.0, 0.0]
+    # A real defindex works the same even without the paint kit catalogue.
+    plain = lo.parse_gen_code("!g 7 639 42 0.15 37 0 37 0 37 0 37 0 76 0.25 0 0", TABLE)
+    assert [sticker.id for sticker in plain.stickers] == [37, 37, 37, 37, 76]
+
+
+def test_parse_cs2inspects_g_without_paint_catalogue_explains_code_id():
+    text = "!g 2035946508 282 807 0.36472114 64 0 1056 0.1 1056 0 1056 0 0 0 1355 42"
+    with pytest.raises(lo.LoadoutError, match="Unknown item defindex 2035946508"):
+        lo.parse_gen_code(text, TABLE)
+
+
+def test_parse_cs2inspects_glove_with_trailing_charm_pair():
+    for text in (
+        "!gengl 5030 10037 807 0.36472114 0 0 0 0 0 0 0 0 0 0 0 0",
+        "!gengl 5030 10037 807 0.36472114 " + " ".join(["0"] * 37),
+        "!g 2035946516 10037 807 0.36472114 " + " ".join(["0"] * 12),
+    ):
+        code = lo.parse_gen_code(text, TABLE, paints=CS2INSPECTS_PAINTS)
+        assert code.is_glove and code.glove == "sporty_gloves"
+        assert code.defindex == 5030
+        assert code.paint_id == 10037
+        assert code.seed == 807
+        assert code.wear == pytest.approx(0.36472114)
+        assert code.sticker_count == 0
+
+
+def test_parse_cs2inspects_gens_full_record():
+    # 5 sticker records then StatTrak flag/kills, keychain id/x/y/z/pattern and the name tag.
+    text = (
+        "!gens 7 282 807 0.36472114 "
+        "3 64 0.25 15.5 -0.1 0.2 "
+        "1 1056 0.1 0 0 0 "
+        "0 0 0 0 0 0 "
+        "0 0 0 0 0 0 "
+        "2 76 0 0 0 0 "
+        "1 1337 1355 1.5 2.5 3.5 42 HELLO"
+    )
+    code = lo.parse_gen_code(text, TABLE, paints=CS2INSPECTS_PAINTS, stickers=CS2INSPECTS_STICKERS)
+    assert code.defindex == 7
+    assert code.paint_id == 282
+    assert code.seed == 807
+    assert code.stickers[3].id == 64
+    assert code.stickers[3].wear == pytest.approx(0.25)
+    assert code.stickers[3].offset == pytest.approx((-0.1, 0.2))
+    assert code.stickers[3].rotation == pytest.approx(15.5)
+    assert code.stickers[1].id == 1056
+    assert code.stickers[1].wear == pytest.approx(0.1)
+    assert code.stickers[2].id == 76
+    assert code.stickers[0].id == 0 and code.stickers[4].id == 0
+    assert code.sticker_count == 3
+
+
+def test_parse_cs2inspects_gens_plain():
+    text = (
+        "!gens 9 344 0 0.0 "
+        + " ".join(["0"] * (5 * 6 + 2 + 5))
+    )
+    code = lo.parse_gen_code(text, TABLE)
+    assert code.defindex == 9 and code.key == "awp"
+    assert code.paint_id == 344 and code.sticker_count == 0
+
+
+# --- inspect links and protobuf hex -----------------------------------------
+
+INSPECT_PLAIN = "001807209A02280138BBF9EAF50340A7069B8C8F0B"
+INSPECT_STICKERS = (
+    "001807209A02280138BBF9EAF50340A706"
+    "6218080310401D000000002D000078413DCDCCCCBD45CDCC4C3E"
+    "6219080110A0081DCDCCCC3D2D000000003D000000004500000000"
+    "6219080010A0081D000000002D000000003D000000004500000000"
+    "6219080210A0081D000000002D000000003D000000004500000000"
+    "A2011A080010CB0A3D0000000045000000004D00000000502A58006000FC890064"
+)
+
+
+def test_parse_inspect_plain_hex_and_steam_links():
+    expected = (7, 282, 807, 0.36472114)
+    texts = (
+        INSPECT_PLAIN,
+        "csgo_econ_action_preview " + INSPECT_PLAIN,
+        "steam://rungame/730/76561202255233023/+csgo_econ_action_preview%20" + INSPECT_PLAIN,
+        "steam://run/730//+csgo_econ_action_preview%20" + INSPECT_PLAIN,
+        "!i steam://rungame/730/76561202255233023/+csgo_econ_action_preview%20" + INSPECT_PLAIN,
+        "!i " + INSPECT_PLAIN,
+        "S" + INSPECT_PLAIN,
+        "!i csgo_econ_action_preview S" + INSPECT_PLAIN,
+        "csgo_econ_action_preview " + INSPECT_PLAIN.lower(),
+    )
+    for text in texts:
+        code = lo.parse_gen_code(text, TABLE)
+        assert (code.defindex, code.paint_id, code.seed) == expected[:3]
+        assert code.key == "ak47"
+        assert code.wear == pytest.approx(expected[3], abs=1e-6)
+        assert code.sticker_count == 0
+
+
+def test_parse_inspect_stickers_and_keychain():
+    code = lo.parse_gen_code("!i " + INSPECT_STICKERS, TABLE)
+    assert code.defindex == 7 and code.paint_id == 282 and code.seed == 807
+    assert code.wear == pytest.approx(0.36472114, abs=1e-6)
+    assert [sticker.id for sticker in code.stickers] == [1056, 1056, 1056, 64, 0]
+    assert code.stickers[1].wear == pytest.approx(0.1, abs=1e-4)
+    assert code.stickers[3].offset == pytest.approx((-0.1, 0.2), abs=1e-5)
+    assert code.stickers[3].rotation == pytest.approx(15.5)
+    assert code.stickers[3].scale is None
+
+
+def test_parse_inspect_masked_hex():
+    raw = bytes.fromhex(INSPECT_PLAIN)
+    for mask in (0x5A, 0x92, 0xFF):
+        masked = bytes([mask]) + bytes(raw[index] ^ mask for index in range(1, len(raw)))
+        code = lo.parse_gen_code(masked.hex().upper(), TABLE)
+        assert code.defindex == 7 and code.paint_id == 282 and code.seed == 807
+        assert code.wear == pytest.approx(0.36472114, abs=1e-6)
+    # A real CS2 item certificate (knife, masked) from the community documentation.
+    table = lo.parse_defindexes(
+        {"items_game": {"items": {"508": {"name": "weapon_knife_butterfly", "prefab": "melee_unusual"}}}}
+    )
+    forum = "92826859045B28938A6E91B20991BA94A291AA016F546091D24895FAE5E29A90E5B003"
+    code = lo.parse_gen_code(forum, table)
+    assert code.key == "knife_butterfly"
+    assert code.paint_id == 411
+    assert code.seed == 986
+    assert code.wear == pytest.approx(0.20482854545116425)
+
+
+def test_parse_inspect_errors():
+    with pytest.raises(lo.LoadoutError, match="S\\.\\.\\.A\\.\\.\\.D"):
+        lo.parse_gen_code(
+            "steam://rungame/730/76561202255233023/+csgo_econ_action_preview%20S76561198084749846A20948775051D1234567890",
+            TABLE,
+        )
+    with pytest.raises(lo.LoadoutError, match="!i"):
+        lo.parse_gen_code("!i not an inspect link", TABLE)
+    with pytest.raises(lo.LoadoutError, match="too short|could not be read"):
+        lo.parse_gen_code("!i 00DEADBEEF", TABLE)
+    with pytest.raises(lo.LoadoutError, match="could not be read"):
+        lo.parse_gen_code("!i 000102030405060708090A0B0C0D0E0F1011121314", TABLE)
 
 
 def sample_preset(name: str = "Bloodsport Crowns") -> lo.LoadoutPreset:

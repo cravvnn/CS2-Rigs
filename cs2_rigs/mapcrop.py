@@ -247,6 +247,11 @@ def crop_map_at(
     lights = _make_lights_collection(crop, map_name)
     top = _layer_collection(context, collection)
     prev_excluded = bool(top.exclude) if top is not None else False
+    from . import maps as maps_mod
+
+    map_lights_shown = (
+        maps_mod.map_lights_visible(collection) if _map_lights_collection(collection) is not None else True
+    )
     try:
         if top is not None:
             crop[CROP_EXCLUDED_PROP] = prev_excluded
@@ -290,10 +295,9 @@ def crop_map_at(
             lights.objects.link(obj)
             kept_lights += 1
         if len(lights.objects):
-            map_lights = _map_lights_collection(collection)
-            if map_lights is not None:
-                lights.hide_viewport = map_lights.hide_viewport
-                lights.hide_render = map_lights.hide_render
+            if _map_lights_collection(collection) is not None:
+                lights.hide_viewport = not map_lights_shown
+                lights.hide_render = not map_lights_shown
 
         state = crop_core.CropState(
             map_name=map_name,
@@ -447,14 +451,18 @@ def start_live_crop(
     lights = _make_lights_collection(crop, map_name)
     top = _layer_collection(context, collection)
     prev_excluded = bool(top.exclude) if top is not None else False
+    from . import maps as maps_mod
+
+    map_lights_shown = (
+        maps_mod.map_lights_visible(collection) if _map_lights_collection(collection) is not None else True
+    )
     try:
         if top is not None:
             crop[CROP_EXCLUDED_PROP] = prev_excluded
             top.exclude = True
-        map_lights = _map_lights_collection(collection)
-        if map_lights is not None:
-            lights.hide_viewport = map_lights.hide_viewport
-            lights.hide_render = map_lights.hide_render
+        if _map_lights_collection(collection) is not None:
+            lights.hide_viewport = not map_lights_shown
+            lights.hide_render = not map_lights_shown
 
         _live_session = _LiveSession(
             scene_name=scene.name,

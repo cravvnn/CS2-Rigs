@@ -2334,6 +2334,24 @@ def _forget_finish_job(*_args) -> None:
 
 
 @bpy.app.handlers.persistent
+def _forget_map_job(*_args) -> None:
+    """A file being opened ends a map build: its result belongs to the file being closed."""
+    global _map_job
+    job, _map_job = _map_job, None
+    if job is not None:
+        job.cancel()
+
+
+@bpy.app.handlers.persistent
+def _forget_preview_job(*_args) -> None:
+    """A file being opened ends clip previews: the old window manager's modal operator is gone."""
+    global _preview_job
+    job, _preview_job = _preview_job, None
+    if job is not None:
+        job.cancel()
+
+
+@bpy.app.handlers.persistent
 def _forget_live_crop(*_args) -> None:
     """A file being opened stops Live View streaming before the current scene goes away."""
     mapcrop_mod.stop_live_crop(None, restore=False)
@@ -4109,6 +4127,10 @@ def register():
         bpy.app.handlers.load_pre.append(_forget_glove_job)
     if _forget_finish_job not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_forget_finish_job)
+    if _forget_map_job not in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.append(_forget_map_job)
+    if _forget_preview_job not in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.append(_forget_preview_job)
     if _forget_live_crop not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_forget_live_crop)
     if _on_file_loaded not in bpy.app.handlers.load_post:
@@ -4475,6 +4497,10 @@ def unregister():
         bpy.app.handlers.load_pre.remove(_forget_glove_job)
     if _forget_finish_job in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_forget_finish_job)
+    if _forget_map_job in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.remove(_forget_map_job)
+    if _forget_preview_job in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.remove(_forget_preview_job)
     if _forget_live_crop in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_forget_live_crop)
     if _on_file_loaded in bpy.app.handlers.load_post:

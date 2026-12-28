@@ -44,6 +44,7 @@ import bpy
 from mathutils import Vector
 
 from . import rig_layout
+from .core import eyes as eyes_core
 from .core import rigdata
 
 CTL = rigdata.CTL
@@ -73,6 +74,7 @@ is_rig_bone = rigdata.is_rig_bone
 FORWARD = Vector((0.0, -1.0, 0.0))
 UP = Vector((0.0, 0.0, 1.0))
 EYE_LOOK_PREFIX = "look"
+EYE_AIM_BONE = "MCH_eye_aim_r"
 IK_CHAIN_NEXT = rigdata.CHAIN_NEXT
 
 
@@ -232,6 +234,8 @@ def remove(ob, quiet=False) -> None:
     bpy.ops.object.mode_set(mode="OBJECT")
 
     set_eye_look_keys(ob, False)
+    _clear_look_drivers(ob)
+    _reset_face_keys(ob)
     restored = restore_eyes(ob)
     if restored and not quiet:
         print("[cs2rig] eye weights restored:", restored)
@@ -662,10 +666,20 @@ def build(ob, ik_default=True, make_widgets=True):
         except Exception as exc:
             print(f"[cs2rig] widget setup skipped: {exc}")
 
-    set_eye_look_keys(ob, True)
     bound = bind_eyes(ob)
     if bound:
         print("[cs2rig] eyeballs bound:", bound)
+    if eyes_core.eyes_bound(bound):
+        set_eye_look_keys(ob, True)
+    else:
+        # No separate eyeball island could be bound: the eyes are welded into
+        # the face mesh, so the game's look morphs are the only way the eyes and
+        # lids can move. Keep them live and drive them from the eye aim bone,
+        # the way the game's CBoneConstraintDotToMorph does.
+        set_eye_look_keys(ob, False)
+        driven = drive_eye_look_keys(ob)
+        if driven:
+            print("[cs2rig] eye look morphs driven:", driven)
 
     ob[RIG_VERSION_PROP] = RIG_VERSION
     ob[PROP_CLIP] = False
@@ -816,6 +830,112 @@ def _agent_meshes(ob):
     ]
 
 
+def _look_keys(ob):
+    """Every look-up/down morph on the agent: (mesh, shape key, 'up' or 'down')."""
+    found = []
+    for mesh in _agent_meshes(ob):
+        shape = mesh.data.shape_keys
+        if shape is None:
+            continue
+        for key in shape.key_blocks:
+            direction = eyes_core.look_morph_direction(key.name)
+            if direction is not None:
+                found.append((mesh, key, direction))
+    return found
+
+
+def _is_look_driver(fcurve) -> bool:
+    """True for a shape-key driver this rig added for the eye-aim bone."""
+    driver = getattr(fcurve, "driver", None)
+    if driver is None:
+        return False
+    return any(
+        variable.type == "TRANSFORMS"
+        and variable.targets
+        and (variable.targets[0].bone_target or "").startswith("MCH_eye_aim")
+        for variable in driver.variables
+    )
+
+
+def _clear_look_drivers(ob) -> int:
+    """Remove the eye-look drivers this rig added and drop empty shape-key animation data."""
+    removed = 0
+    for mesh in _agent_meshes(ob):
+        shape = mesh.data.shape_keys
+        animation = shape.animation_data if shape is not None else None
+        if animation is None:
+            continue
+        for fcurve in list(animation.drivers):
+            if _is_look_driver(fcurve):
+                animation.drivers.remove(fcurve)
+                removed += 1
+        if animation.action is None and not animation.drivers:
+            shape.animation_data_clear()
+    return removed
+
+
+def _mute_look_drivers(ob, muted: bool) -> int:
+    """Mute or unmute the eye-look drivers in Clip Mode / Rig Mode."""
+    count = 0
+    for mesh in _agent_meshes(ob):
+        shape = mesh.data.shape_keys
+        animation = shape.animation_data if shape is not None else None
+        if animation is None:
+            continue
+        for fcurve in animation.drivers:
+            if _is_look_driver(fcurve):
+                fcurve.mute = bool(muted)
+                count += 1
+    return count
+
+
+def _reset_face_keys(ob) -> None:
+    """Put the game's eye morphs back to rest when the controls are removed."""
+    for mesh in _agent_meshes(ob):
+        shape = mesh.data.shape_keys
+        if shape is None:
+            continue
+        for key in shape.key_blocks:
+            lowered = key.name.lower()
+            if lowered == BLINK_KEY or lowered.startswith(EYE_LOOK_PREFIX):
+                key.value = 0.0
+
+
+def drive_eye_look_keys(ob, aim_bone: str = EYE_AIM_BONE) -> int:
+    """Drive `look_up*`/`look_down*` morphs from the eye-aim bone's vertical pitch.
+
+    Welded-eye agents have no separate eyeball islands for `bind_eyes` to bind,
+    so the game's look morphs are what move the eyes and lids. In Rig Mode the
+    eye-aim bone turns toward `eye_target`; a simple-expression driver turns
+    its local X rotation (positive = looking up) into the 0..1 morph weights
+    the game's `CBoneConstraintDotToMorph` uses (20 degrees = full morph).
+    Returns the number of morphs driven.
+    """
+    if ob is None or aim_bone not in ob.pose.bones:
+        return 0
+    _clear_look_drivers(ob)
+    count = 0
+    for mesh, key, direction in _look_keys(ob):
+        shape = mesh.data.shape_keys
+        key.mute = False
+        fcurve = shape.driver_add(f'key_blocks["{key.name}"].value')
+        driver = fcurve.driver
+        driver.type = "SCRIPTED"
+        variable = driver.variables.new()
+        variable.name = "pitch"
+        variable.type = "TRANSFORMS"
+        target = variable.targets[0]
+        target.id = ob
+        target.bone_target = aim_bone
+        target.transform_type = "ROT_X"
+        target.transform_space = "LOCAL_SPACE"
+        driver.expression = eyes_core.look_morph_expression(direction)
+        count += 1
+    if count:
+        ob.update_tag()
+    return count
+
+
 def set_eye_look_keys(ob, muted) -> int:
     """Mute the game's eye-look morphs so they never stack on the rig.
 
@@ -858,14 +978,15 @@ def restore_eyes(ob) -> dict:
     return restored
 
 
-def bind_eyes(ob, radius=0.03, max_faces=250) -> dict:
+def bind_eyes(ob, radius=0.03, max_faces=250, min_vertices=eyes_core.MIN_EYE_ISLAND_VERTICES) -> dict:
     """Weight the eyeball islands to eyeball_l/r.
 
     CS2 agents keep the eye geometry on head_0 and move it with morphs, so the
     eyeball bones in the skeleton do nothing. This finds the eyeball islands
     (small, centred on the bone) and binds them rigidly to the bones, which is
-    what makes an eye-target rig work. A masked agent with no eye geometry
-    simply returns an empty dict.
+    what makes an eye-target rig work. A welded-eye agent with no separate eye
+    geometry (or with only a few 3-vertex specks near the bone, which are not
+    an eyeball) returns an empty dict.
     """
     arm = ob.data
     if "eyeball_l" not in arm.bones:
@@ -881,7 +1002,7 @@ def bind_eyes(ob, radius=0.03, max_faces=250) -> dict:
             if group is None:
                 continue
             for island in _mesh_components(mesh.data):
-                if len(island) > max_faces:
+                if len(island) > max_faces or len(island) < min_vertices:
                     continue
                 centre = sum((mesh.data.vertices[i].co for i in island), Vector()) / len(island)
                 distance = (centre - centre_target).length
@@ -964,7 +1085,8 @@ def set_clip_mode(ob, clip) -> None:
         for constraint in pose_bone.constraints:
             if constraint.name.startswith(RIG_CON) or constraint.name == PARENT_CONSTRAINT:
                 constraint.mute = bool(clip)
-    set_eye_look_keys(ob, not clip)
+    driven = _mute_look_drivers(ob, bool(clip))
+    set_eye_look_keys(ob, (not clip) and not driven)
     ctrl_coll = ob.data.collections.get(rig_layout.COLL_CTRL)
     if ctrl_coll is not None:
         ctrl_coll.is_visible = not bool(clip)

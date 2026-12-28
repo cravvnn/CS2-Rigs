@@ -16,6 +16,7 @@ from . import fp_rig
 from . import rig
 from .core import catalog as catalog_mod
 from .core import clipdata
+from .core import eyes as eyes_core
 from .core import glb as glb_mod
 from .core import targets
 from .core.catalog import Agent, Weapon
@@ -58,6 +59,115 @@ WEAPON_ROOT_BONE = "weapon"  # the root bone of weapon models
 GAME_FPS = 30
 # Mesh parts that only make sense in first person, or are optional props.
 HIDDEN_PART_MARKERS = ("firstperson", "defusekit")
+SCOPE_LENS_PROP = "cs2rig_scope_lens"
+SCOPE_LENS_TINT = (0.70, 0.90, 0.96, 1.0)
+SCOPE_LENS_REFLECTION = (0.82, 0.92, 1.0, 1.0)
+SCOPE_LENS_BASE_REFLECTION = 0.08
+SCOPE_LENS_NODE_NAMES = ("Scope Lens Tint", "Scope Lens Reflection", "Scope Lens Fresnel", "Scope Lens Glass")
+SKIN_ROUGHNESS_FLOOR = 0.88  # matte skin: no mirror-like rim light through the face
+ROUGHNESS_CLAMP_NODE = "CS2Rig Skin Roughness"
+VMAT_PROP = "vmat"
+
+
+def _principled(material: bpy.types.Material):
+    if material is None or material.node_tree is None:
+        return None
+    return next((node for node in material.node_tree.nodes if node.type == "BSDF_PRINCIPLED"), None)
+
+
+def _vmat_values(material: bpy.types.Material) -> dict:
+    """The material's game parameters flattened from its imported `vmat` metadata."""
+    source = material.get(VMAT_PROP)
+    if source is None:
+        return {}
+    try:
+        return eyes_core.flatten_vmat_prop(source)[2]
+    except Exception:
+        return {}
+
+
+def _truthy(value) -> bool:
+    if isinstance(value, (tuple, list)):
+        value = value[0] if value else False
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "off", "no")
+    try:
+        return bool(float(value))
+    except (TypeError, ValueError):
+        return bool(value)
+
+
+def _is_skin_material(material: bpy.types.Material, values: dict) -> bool:
+    """True for a `csgo_character` skin material (SSS or eyeball-carrying head)."""
+    if _truthy(values.get("F_SUBSURFACE_SCATTERING")):
+        return True
+    return bool(values.get("g_tEyeAlbedo1"))
+
+
+def _clamp_roughness(material: bpy.types.Material, shader, floor: float) -> None:
+    """Keep skin roughness at or above `floor` so rim lights stay soft, not mirror-like."""
+    socket = shader.inputs.get("Roughness")
+    if socket is None or not socket.is_linked:
+        return
+    tree = material.node_tree
+    if tree.nodes.get(ROUGHNESS_CLAMP_NODE) is not None:
+        return
+    source = socket.links[0].from_socket
+    tree.links.remove(socket.links[0])
+    clamp = tree.nodes.new("ShaderNodeMath")
+    clamp.name = clamp.label = ROUGHNESS_CLAMP_NODE
+    clamp.operation = "MAXIMUM"
+    clamp.use_clamp = True
+    clamp.location = (shader.location.x - 260.0, shader.location.y - 140.0)
+    clamp.inputs[1].default_value = float(floor)
+    tree.links.new(source, clamp.inputs[0])
+    tree.links.new(clamp.outputs[0], socket)
+
+
+def harden_character_materials(objects) -> int:
+    """Make imported character materials opaque, solid-shadowed and matte-skinned.
+
+    The glTF importer marks even opaque CS2 character materials as dithered with
+    transparent shadows and overlap, and leaves skin with a glossy roughness
+    from the generated ORM map. In EEVEE a backlight behind the agent then
+    shines through the single-sided face shell (nostrils, nose and lips glow),
+    and the glossy normal-mapped scars catch the rim light like torn foil.
+    Opaque materials are switched to solid shadows and the `csgo_character` skin
+    materials get a matte roughness floor; Cycles shading stays physically
+    opaque either way. Returns the number of materials updated.
+    """
+    seen: set[int] = set()
+    updated = 0
+    for obj in objects:
+        if obj.type != "MESH":
+            continue
+        for slot in obj.material_slots:
+            material = slot.material
+            if material is None or id(material) in seen:
+                continue
+            seen.add(id(material))
+            shader = _principled(material)
+            if shader is None or material.node_tree is None:
+                continue
+            updated += 1
+            alpha = shader.inputs.get("Alpha")
+            opaque = alpha is None or (not alpha.is_linked and float(alpha.default_value) >= 0.999)
+            if opaque:
+                if hasattr(material, "use_backface_culling_shadow"):
+                    material.use_backface_culling_shadow = False  # both sides of thin shells block light
+                material.use_transparent_shadow = False
+                material.use_transparency_overlap = False
+                material.show_transparent_back = False
+                if alpha is not None:
+                    alpha.default_value = 1.0
+            for name in ("Transmission Weight", "Subsurface Weight"):
+                socket = shader.inputs.get(name)
+                if socket is not None and not socket.is_linked:
+                    socket.default_value = 0.0
+            values = _vmat_values(material)
+            if opaque and _is_skin_material(material, values):
+                _clamp_roughness(material, shader, SKIN_ROUGHNESS_FLOOR)
+    return updated
 
 
 def require_visible(armature: bpy.types.Object) -> None:
@@ -186,6 +296,11 @@ def import_agent(context: bpy.types.Context, session: Session, agent: Agent) -> 
             if any(marker in part for marker in HIDDEN_PART_MARKERS):
                 obj.hide_set(True)
                 obj.hide_render = True
+            for modifier in obj.modifiers:
+                if modifier.type == "ARMATURE":
+                    # Dual-quaternion skinning keeps shoulders, armpits and neck
+                    # from collapsing into creases on big arm rotations.
+                    modifier.use_deform_preserve_volume = True
 
     armature.name = f"{agent.label}.skeleton"
     armature[AGENT_KEY_PROP] = agent.key
@@ -200,6 +315,7 @@ def import_agent(context: bpy.types.Context, session: Session, agent: Agent) -> 
     for bone in armature.pose.bones:
         bone.matrix_basis.identity()
 
+    harden_character_materials(objects)
     eyes.rebuild_agent_eyes(session, armature)
 
     _make_active(context, armature)
@@ -272,9 +388,106 @@ def _import_weapon_glb(context: bpy.types.Context, glb: Path) -> tuple[list[bpy.
     return objects, root
 
 
+def is_scope_lens_material(material: bpy.types.Material | None) -> bool:
+    """True for the shared translucent scope lens material the AUG and SG 553 carry."""
+    if material is None:
+        return False
+    if "scope_lens" in material.name.lower():
+        return True
+    vmat = material.get("vmat")
+    if vmat is None:
+        return False
+    try:
+        name = str(vmat.get("Name", ""))
+    except (AttributeError, TypeError):
+        try:
+            name = str(vmat["Name"])
+        except (KeyError, TypeError):
+            name = ""
+    return "scope_lens" in name.lower()
+
+
+def _make_scope_lens_glass(material: bpy.types.Material) -> None:
+    """Replace the glTF's opaque near-black disc with tinted see-through optic glass."""
+    material.use_nodes = True
+    tree = material.node_tree
+    tree.nodes.clear()
+    output = tree.nodes.new("ShaderNodeOutputMaterial")
+    output.name = "Scope Lens Output"
+    output.location = (320.0, 0.0)
+    tint = tree.nodes.new("ShaderNodeBsdfTransparent")
+    tint.name = "Scope Lens Tint"
+    tint.location = (-60.0, 80.0)
+    tint.inputs["Color"].default_value = SCOPE_LENS_TINT
+    reflection = tree.nodes.new("ShaderNodeBsdfGlossy")
+    reflection.name = "Scope Lens Reflection"
+    reflection.location = (-60.0, -80.0)
+    reflection.inputs["Color"].default_value = SCOPE_LENS_REFLECTION
+    reflection.inputs["Roughness"].default_value = 0.035
+    fresnel = tree.nodes.new("ShaderNodeFresnel")
+    fresnel.name = "Scope Lens Fresnel"
+    fresnel.location = (-460.0, 240.0)
+    fresnel.inputs["IOR"].default_value = 1.45
+    reflect = tree.nodes.new("ShaderNodeMath")
+    reflect.name = "Scope Lens Reflection Mix"
+    reflect.operation = "MULTIPLY_ADD"
+    reflect.inputs[1].default_value = 0.75
+    reflect.inputs[2].default_value = SCOPE_LENS_BASE_REFLECTION
+    reflect.use_clamp = True
+    reflect.location = (-240.0, 240.0)
+    mix = tree.nodes.new("ShaderNodeMixShader")
+    mix.name = "Scope Lens Glass"
+    mix.location = (140.0, 0.0)
+    tree.links.new(fresnel.outputs["Factor"], reflect.inputs[0])
+    tree.links.new(reflect.outputs["Value"], mix.inputs[0])
+    tree.links.new(tint.outputs["BSDF"], mix.inputs[1])
+    tree.links.new(reflection.outputs["BSDF"], mix.inputs[2])
+    tree.links.new(mix.outputs["Shader"], output.inputs["Surface"])
+    material.surface_render_method = "BLENDED"
+    if hasattr(material, "blend_method"):
+        material.blend_method = "BLEND"
+    material.use_backface_culling = False
+    if hasattr(material, "use_transparent_shadow"):
+        material.use_transparent_shadow = True
+    if hasattr(material, "show_transparent_back"):
+        material.show_transparent_back = True
+    material[SCOPE_LENS_PROP] = True
+
+
+def ensure_scope_lens_material(material: bpy.types.Material | None) -> bool:
+    """Put the glass shader on a scope lens material once; it stays on save/reopen and finish swaps."""
+    if not is_scope_lens_material(material):
+        return False
+    tree = material.node_tree if material.use_nodes else None
+    if (
+        material.get(SCOPE_LENS_PROP)
+        and tree is not None
+        and all(tree.nodes.get(name) is not None for name in SCOPE_LENS_NODE_NAMES)
+    ):
+        return True
+    _make_scope_lens_glass(material)
+    return True
+
+
+def ensure_scope_lens_materials(objects) -> int:
+    """Fix the scope lens material on imported weapon meshes and return how many materials it touched."""
+    touched = []
+    for obj in objects:
+        if obj.type != "MESH":
+            continue
+        for slot in obj.material_slots:
+            material = slot.material
+            if material is None or material in touched:
+                continue
+            if ensure_scope_lens_material(material):
+                touched.append(material)
+    return len(touched)
+
+
 def _setup_weapon_objects(
     objects: list[bpy.types.Object], root: bpy.types.Object, weapon: Weapon, collection: bpy.types.Collection
 ) -> None:
+    ensure_scope_lens_materials(objects)
     meshes = [obj for obj in objects if obj.type == "MESH"]
     has_hd = any("body_hd" in obj.name for obj in meshes)
     for obj in objects:

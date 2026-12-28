@@ -11,10 +11,14 @@ catalogues. Glove defindexes (4725 and 5027-5035) identify a glove code.
 
 from __future__ import annotations
 
+import base64
+import itertools
 import json
 import math
 import re
+import struct
 import tempfile
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -303,6 +307,746 @@ def _clean(text: str) -> str:
     return body
 
 
+GENS_COMMAND = "gens"
+GENS_TRAILING = MAX_STICKERS * 6 + 2 + 5  # sticker records, StatTrak pair, keychain fields
+INSPECT_COMMANDS = ("i", "inspect")
+_G2_CODE = re.compile(r"G2:([A-Za-z0-9_+/-]+)")
+_LEGACY_INSPECT = re.compile(r"S\d+A\d+D\d+", re.IGNORECASE)
+
+def _make_crc16_table() -> tuple[int, ...]:
+    table = []
+    for index in range(256):
+        crc = index << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+        table.append(crc)
+    return tuple(table)
+
+
+_CRC16_TABLE = _make_crc16_table()
+
+
+def _crc16_ccitt(data: bytes) -> int:
+    """CRC-16/CCITT-FALSE, the checksum at the end of a skinweb G2 code."""
+    crc = 0xFFFF
+    for byte in data:
+        crc = ((crc << 8) & 0xFFFF) ^ _CRC16_TABLE[((crc >> 8) ^ byte) & 0xFF]
+    return crc
+
+
+def _signed16(value: int) -> int:
+    return value - 65536 if value > 32767 else value
+
+
+class _BitReader:
+    """Reads big-endian bit fields, the packing skinweb G2 codes use."""
+
+    def __init__(self, data: bytes):
+        self.data = data
+        self.pos = 0
+
+    def read(self, bits: int) -> int:
+        value = 0
+        for bit_index in range(bits):
+            index = self.pos // 8
+            shift = 7 - (self.pos % 8)
+            if index < len(self.data) and (self.data[index] >> shift) & 1:
+                value |= 1 << (bits - 1 - bit_index)
+            self.pos += 1
+        return value
+
+    def boolean(self) -> bool:
+        return self.read(1) == 1
+
+
+def _paste_url_code(text: str) -> str | None:
+    """The code or inspect parameter of a pasted skinweb or generator URL."""
+    if not re.match(r"https?://", text, re.IGNORECASE):
+        return None
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except ValueError:
+        return None
+    for chunk in parts.query.split("&"):
+        key, _, value = chunk.partition("=")
+        if key.lower() in ("code", "inspect") and value:
+            return urllib.parse.unquote(value).strip()
+    return None
+
+
+def _unquote_if_needed(text: str) -> str:
+    if "%" in text and re.search(r"%[0-9A-Fa-f]{2}", text):
+        try:
+            return urllib.parse.unquote(text)
+        except ValueError:
+            pass
+    return text
+
+
+def _strip_inspect_command(text: str) -> tuple[bool, str]:
+    parts = text.split(None, 1)
+    if parts and parts[0].startswith("!") and parts[0][1:].lower() in INSPECT_COMMANDS:
+        return True, parts[1].strip() if len(parts) > 1 else ""
+    return False, text
+
+
+def _extract_inspect_hex(text: str) -> str | None:
+    body = text.strip()
+    if not body:
+        return None
+    match = re.search(r"csgo_econ_action_preview\s+(.+)$", body, re.IGNORECASE)
+    token = match.group(1).strip() if match else body
+    if _LEGACY_INSPECT.search(token):
+        return None
+    if token[:1] in ("S", "s") and re.fullmatch(r"[0-9A-Fa-f]+", token[1:]):
+        token = token[1:]
+    if not re.fullmatch(r"[0-9A-Fa-f]+", token):
+        return None
+    if len(token) < 10 or len(token) % 2:
+        return None
+    return token
+
+
+def _decode_g2_base64(text: str) -> bytes | None:
+    body = re.sub(r"\s+", "", text).rstrip("=")
+    body = body.replace("+", "-").replace("/", "_")
+    if not body or not re.fullmatch(r"[A-Za-z0-9_-]+", body):
+        return None
+    try:
+        return base64.urlsafe_b64decode((body + "=" * (-len(body) % 4)).encode("ascii"))
+    except Exception:
+        return None
+
+
+def _decode_g2_fields(payload: bytes) -> dict | None:
+    """Decode a skinweb G2 payload (the bytes before the 2-byte checksum)."""
+    if len(payload) < 4:
+        return None
+    reader = _BitReader(payload)
+    version = reader.read(4)
+    if version not in (2, 3):
+        return None
+    fields = {
+        "version": version,
+        "defindex": reader.read(16),
+        "paint_id": reader.read(16),
+        "seed": reader.read(10),
+        "wear": reader.read(16) / 65535.0,
+        "stat_trak": reader.boolean(),
+        "stat_trak_kills": reader.read(20),
+        "souvenir": reader.boolean(),
+    }
+    name_length = reader.read(8)
+    if name_length > 40:
+        return None
+    fields["name_tag"] = "".join(chr(reader.read(8)) for _ in range(name_length))
+    stickers = []
+    for index in range(MAX_STICKERS):
+        sticker_id = reader.read(15)
+        if sticker_id:
+            stickers.append(
+                {
+                    "id": sticker_id,
+                    "wear": reader.read(8) / 255.0,
+                    "slot": reader.read(3) if version >= 3 else index,
+                    "x": _signed16(reader.read(16)) / 1000.0,
+                    "y": _signed16(reader.read(16)) / 1000.0,
+                    "rotation": _signed16(reader.read(16)) / 100.0,
+                    "scale": reader.read(16) / 10000.0,
+                }
+            )
+        else:
+            stickers.append({"id": 0, "slot": index})
+    keychain_id = reader.read(15)
+    keychain = None
+    if keychain_id:
+        keychain = {
+            "id": keychain_id,
+            "pattern": reader.read(17),
+            "x": _signed16(reader.read(16)) / 1000.0,
+            "y": _signed16(reader.read(16)) / 1000.0,
+            "z": _signed16(reader.read(16)) / 1000.0,
+            "wear": reader.read(8) / 255.0,
+            "scale": reader.read(16) / 1000.0,
+            "rotation": _signed16(reader.read(16)) / 100.0,
+        }
+    fields["stickers"] = stickers
+    fields["keychain"] = keychain
+    return fields
+
+
+def _g2_plausible(fields: dict) -> bool:
+    for sticker in fields["stickers"]:
+        if not sticker["id"]:
+            continue
+        if not 0 <= sticker["slot"] < MAX_STICKERS:
+            return False
+        if not 0.005 <= sticker["scale"] <= 20.0:
+            return False
+        if abs(sticker["x"]) > 33.0 or abs(sticker["y"]) > 33.0 or abs(sticker["rotation"]) > 360.0:
+            return False
+    return True
+
+
+def _repair_g2(raw: str, table: DefindexTable) -> dict | None:
+    """Recover a code that picked up a stray duplicated base64 character when it was copied."""
+    text = re.sub(r"\s+", "", raw).rstrip("=")
+    if len(text) > 512:
+        return None
+    positions = [
+        index
+        for index, char in enumerate(text)
+        if (index > 0 and text[index - 1] == char) or (index + 1 < len(text) and text[index + 1] == char)
+    ]
+    seen = set()
+    for remove_count in (1, 2):
+        for combo in itertools.combinations(positions, remove_count):
+            candidate = "".join(char for index, char in enumerate(text) if index not in combo)
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            data = _decode_g2_base64(candidate)
+            if data is None or len(data) < 5:
+                continue
+            payload, stored = data[:-2], int.from_bytes(data[-2:], "big")
+            if _crc16_ccitt(payload) != stored:
+                continue
+            fields = _decode_g2_fields(payload)
+            if fields is None or not _g2_plausible(fields) or table.get(fields["defindex"]) is None:
+                continue
+            return fields
+    return None
+
+
+def _parse_g2_code(
+    text: str,
+    table: DefindexTable,
+    *,
+    paints: dict[int, object] | set[int] | None = None,
+    stickers: dict[int, object] | set[int] | None = None,
+) -> GenCode:
+    match = _G2_CODE.search(text)
+    if match is None:
+        raise LoadoutError("This G2 code is incomplete. Paste the whole code after G2:.")
+    raw = match.group(1)
+    data = _decode_g2_base64(raw)
+    fields = None
+    if data is not None and len(data) >= 5:
+        payload, stored = data[:-2], int.from_bytes(data[-2:], "big")
+        if _crc16_ccitt(payload) == stored:
+            fields = _decode_g2_fields(payload)
+    if fields is None:
+        fields = _repair_g2(raw, table)
+    if fields is None:
+        raise LoadoutError(
+            "This G2 code is damaged or incomplete: its checksum does not match. Copy it again from the generator."
+        )
+    item = _item_for_code(fields["defindex"], fields["paint_id"], table, paints)
+    slots = [EMPTY_STICKER] * MAX_STICKERS
+    for row in fields["stickers"]:
+        sticker_id = int(row["id"])
+        if not sticker_id:
+            continue
+        slot = int(row["slot"])
+        if not 0 <= slot < MAX_STICKERS:
+            raise LoadoutError(f"Sticker slot must be between 0 and {MAX_STICKERS - 1}, got {slot}.")
+        slots[slot] = _placed_sticker(
+            sticker_id,
+            max(0.0, min(1.0, float(row["wear"]))),
+            x=float(row["x"]),
+            y=float(row["y"]),
+            rotation=float(row["rotation"]),
+            scale=float(row["scale"]),
+        )
+    return _finalize_code(
+        item,
+        fields["paint_id"],
+        fields["seed"],
+        fields["wear"],
+        slots,
+        "gengl" if item.is_glove else "gen",
+        paints=paints,
+        stickers=stickers,
+    )
+
+
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    value = 0
+    shift = 0
+    while pos < len(buf):
+        byte = buf[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return value, pos
+        shift += 7
+        if shift > 70:
+            raise ValueError("varint is too long")
+    raise ValueError("truncated varint")
+
+
+def _float_from_bits(bits: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", bits & 0xFFFFFFFF))[0]
+
+
+def _decode_sticker_block(buf: bytes) -> dict:
+    row = {"slot": None, "id": 0, "wear": 0.0, "scale": 1.0, "rotation": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pattern": 0}
+    pos = 0
+    while pos < len(buf):
+        key, pos = _read_varint(buf, pos)
+        field, wire = key >> 3, key & 7
+        if wire == 0:
+            value, pos = _read_varint(buf, pos)
+            if field == 1:
+                row["slot"] = value
+            elif field == 2:
+                row["id"] = value
+            elif field == 10:
+                row["pattern"] = value
+        elif wire == 5:
+            if pos + 4 > len(buf):
+                raise ValueError("truncated sticker field")
+            value = struct.unpack_from("<f", buf, pos)[0]
+            pos += 4
+            if field == 3:
+                row["wear"] = value
+            elif field == 4:
+                row["scale"] = value
+            elif field == 5:
+                row["rotation"] = value
+            elif field == 7:
+                row["x"] = value
+            elif field == 8:
+                row["y"] = value
+            elif field == 9:
+                row["z"] = value
+        elif wire == 1:
+            pos += 8
+        elif wire == 2:
+            length, pos = _read_varint(buf, pos)
+            pos += length
+        else:
+            raise ValueError("unsupported protobuf wire type")
+        if pos > len(buf):
+            raise ValueError("truncated sticker block")
+    return row
+
+
+def _decode_preview_block(buf: bytes) -> dict:
+    """Decode a CEconItemPreviewDataBlock protobuf into its item fields."""
+    result = {
+        "defindex": 0,
+        "paintindex": 0,
+        "seed": 0,
+        "wear": 0.0,
+        "rarity": 0,
+        "quality": 0,
+        "name_tag": "",
+        "stickers": [],
+        "keychain": None,
+    }
+    wear_seen = False
+    pos = 0
+    while pos < len(buf):
+        key, pos = _read_varint(buf, pos)
+        field, wire = key >> 3, key & 7
+        if field == 0:
+            raise ValueError("invalid protobuf field")
+        if wire == 0:
+            value, pos = _read_varint(buf, pos)
+            if field == 3:
+                result["defindex"] = value
+            elif field == 4:
+                result["paintindex"] = value
+            elif field == 5:
+                result["rarity"] = value
+            elif field == 6:
+                result["quality"] = value
+            elif field == 7:
+                result["wear"] = _float_from_bits(value)
+                wear_seen = True
+            elif field == 8:
+                result["seed"] = value
+        elif wire == 5:
+            if pos + 4 > len(buf):
+                raise ValueError("truncated protobuf field")
+            raw = buf[pos : pos + 4]
+            pos += 4
+            if field == 7 and not wear_seen:
+                result["wear"] = struct.unpack("<f", raw)[0]
+                wear_seen = True
+        elif wire == 1:
+            pos += 8
+        elif wire == 2:
+            length, pos = _read_varint(buf, pos)
+            if pos + length > len(buf):
+                raise ValueError("truncated protobuf message")
+            sub = buf[pos : pos + length]
+            pos += length
+            if field == 11:
+                result["name_tag"] = sub.decode("utf-8", errors="replace")
+            elif field == 12:
+                sticker = _decode_sticker_block(sub)
+                if sticker["id"]:
+                    result["stickers"].append(sticker)
+            elif field == 20:
+                result["keychain"] = _decode_sticker_block(sub)
+        else:
+            raise ValueError("unsupported protobuf wire type")
+        if pos > len(buf):
+            raise ValueError("truncated protobuf block")
+    return result
+
+
+def _parse_inspect_hex(
+    hex_code: str,
+    table: DefindexTable,
+    *,
+    paints: dict[int, object] | set[int] | None = None,
+    stickers: dict[int, object] | set[int] | None = None,
+) -> GenCode:
+    """Parse a Valve CEconItemPreviewDataBlock hex inspect code, masked or unmasked."""
+    try:
+        data = bytes.fromhex(hex_code)
+    except ValueError:
+        raise LoadoutError("This inspect code is not valid hexadecimal.") from None
+    if len(data) < 6:
+        raise LoadoutError("This inspect code is too short to hold an item.")
+    candidates = []
+    if data[0] == 0:
+        candidates.append(data[1:-4])
+        candidates.append(data[1:])
+    else:
+        unmasked = bytes(byte ^ data[0] for byte in data)
+        candidates.append(unmasked[1:-4])
+        candidates.append(unmasked[1:])
+    candidates.append(data)
+    fields = None
+    for payload in candidates:
+        if not payload:
+            continue
+        try:
+            parsed = _decode_preview_block(payload)
+        except (ValueError, IndexError, struct.error):
+            continue
+        if parsed["defindex"] > 0 and (parsed["paintindex"] or parsed["seed"] or parsed["wear"] or parsed["stickers"]):
+            fields = parsed
+            break
+    if fields is None:
+        raise LoadoutError("This inspect code could not be read as a CS2 item preview.")
+    item = _item_for_code(fields["defindex"], fields["paintindex"], table, paints)
+    slots = [EMPTY_STICKER] * MAX_STICKERS
+    next_slot = 0
+    for row in fields["stickers"][:MAX_STICKERS]:
+        sticker_id = int(row["id"])
+        if not sticker_id:
+            continue
+        if row["slot"] is not None:
+            slot = int(row["slot"])
+        else:
+            slot = next_slot
+        if not 0 <= slot < MAX_STICKERS:
+            raise LoadoutError(f"Sticker slot must be between 0 and {MAX_STICKERS - 1}, got {slot}.")
+        next_slot = slot + 1
+        wear = float(row["wear"])
+        if not math.isfinite(wear):
+            wear = 0.0
+        scale = float(row["scale"])
+        if not math.isfinite(scale):
+            scale = 1.0
+        x = float(row["x"]) if math.isfinite(float(row["x"])) else 0.0
+        y = float(row["y"]) if math.isfinite(float(row["y"])) else 0.0
+        rotation = float(row["rotation"]) if math.isfinite(float(row["rotation"])) else 0.0
+        slots[slot] = _placed_sticker(
+            sticker_id,
+            max(0.0, min(1.0, wear)),
+            x=x,
+            y=y,
+            rotation=rotation,
+            scale=scale,
+        )
+    wear = float(fields["wear"])
+    if not math.isfinite(wear):
+        wear = 0.0
+    wear = max(0.0, min(1.0, wear))
+    return _finalize_code(
+        item,
+        int(fields["paintindex"]),
+        int(fields["seed"]),
+        wear,
+        slots,
+        "gengl" if item.is_glove else "gen",
+        paints=paints,
+        stickers=stickers,
+    )
+
+
+def _item_from_paint(paint_id: int, paints, table: DefindexTable) -> ItemDef | None:
+    """A cs2inspects !g code names its own code id first; the paint kit still names the weapon."""
+    if not paint_id or not hasattr(paints, "get"):
+        return None
+    kit = paints.get(paint_id)
+    if kit is None:
+        return None
+    matches = {}
+    for class_name in getattr(kit, "weapons", ()) or ():
+        name = str(class_name)
+        item = table.for_glove(name)
+        if item is None:
+            key = weapon_key(name)
+            if key:
+                item = table.for_weapon(key)
+        if item is not None:
+            matches[item.defindex] = item
+    if len(matches) == 1:
+        return next(iter(matches.values()))
+    return None
+
+
+def _item_for_code(defindex: int, paint_id: int, table: DefindexTable, paints) -> ItemDef:
+    item = table.get(defindex)
+    if item is not None:
+        return item
+    inferred = _item_from_paint(paint_id, paints, table)
+    if inferred is not None:
+        return inferred
+    hint = f"Glove defindexes are {GLOVE_DEFINDEXES[0]} and {GLOVE_DEFINDEXES[1]}-{GLOVE_DEFINDEXES[-1]}."
+    if paints is not None and defindex > 100000:
+        hint = "This looks like a cs2inspects !g code id. Paste the code's inspect link or !gens code instead."
+    raise LoadoutError(
+        f"Unknown item defindex {defindex}. This is the weapon number, such as 7 for an AK-47, 9 for an AWP, "
+        f"16 for an M4A4 or 60 for an M4A1-S. {hint}"
+    )
+
+
+def _placed_sticker(
+    sticker_id: int,
+    wear: float,
+    *,
+    x: float = 0.0,
+    y: float = 0.0,
+    rotation: float = 0.0,
+    scale: float = 1.0,
+) -> GenSticker:
+    if sticker_id == 0:
+        return EMPTY_STICKER
+    return GenSticker(
+        id=sticker_id,
+        wear=wear,
+        offset=(x, y) if (x or y) else None,
+        rotation=rotation or None,
+        scale=scale if (scale > 1e-6 and abs(scale - 1.0) > 1e-4) else None,
+    )
+
+
+def _finalize_code(
+    item: ItemDef,
+    paint_id: int,
+    seed: int,
+    wear: float,
+    slots: list[GenSticker],
+    command: str,
+    *,
+    paints: dict[int, object] | set[int] | None = None,
+    stickers: dict[int, object] | set[int] | None = None,
+    extended: bool = False,
+) -> GenCode:
+    if paint_id and paints is not None and paint_id not in paints:
+        raise LoadoutError(f"Unknown paint kit id {paint_id}. Use the paint id a !gen generator shows for the finish.")
+    if seed < SEED_MIN:
+        raise LoadoutError(f"Pattern seed must be at least {SEED_MIN}, got {seed}.")
+    if seed > SEED_MAX:
+        raise LoadoutError(f"Pattern seed must be at most {SEED_MAX}, got {seed}.")
+    if not math.isfinite(wear) or wear < 0.0 or wear > 1.0:
+        raise LoadoutError(f"Wear must be between 0 and 1, got {wear:g}.")
+    padded = list(slots[:MAX_STICKERS]) + [EMPTY_STICKER] * (MAX_STICKERS - len(slots))
+    for index, sticker in enumerate(padded):
+        if sticker.id and stickers is not None and sticker.id not in stickers:
+            raise LoadoutError(f"Unknown sticker id {sticker.id} in slot {index + 1}.")
+    if item.is_glove:
+        if any(sticker.id for sticker in padded):
+            raise LoadoutError("Glove codes do not carry stickers; remove the extra numbers.")
+        padded = [EMPTY_STICKER] * MAX_STICKERS
+    return GenCode(
+        defindex=item.defindex,
+        paint_id=paint_id,
+        seed=seed,
+        wear=wear,
+        item=item,
+        stickers=tuple(padded),
+        command=command,
+        extended=extended,
+    )
+
+
+def _all_zero(tokens: list[str]) -> bool:
+    for token in tokens:
+        try:
+            if float(token) != 0.0:
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+def _sticker_pair_slots(trailing: list[str], stickers) -> list[GenSticker]:
+    slots = []
+    for index in range(0, len(trailing), 2):
+        slot = index // 2 + 1
+        sticker_id = _integer(trailing[index], f"Sticker {slot} id", minimum=0)
+        scrape = _wear(trailing[index + 1], f"Sticker {slot} wear")
+        if stickers is not None and sticker_id and sticker_id not in stickers:
+            raise LoadoutError(f"Unknown sticker id {sticker_id} in slot {slot}.")
+        slots.append(_sticker(sticker_id, scrape))
+    return slots
+
+
+def _placed_sticker_slots(trailing: list[str], stickers) -> list[GenSticker]:
+    slots = []
+    for index in range(0, len(trailing), 6):
+        slot = index // 6 + 1
+        sticker_id = _integer(trailing[index], f"Sticker {slot} id", minimum=0)
+        scrape = _wear(trailing[index + 1], f"Sticker {slot} wear")
+        x = _number(
+            trailing[index + 2],
+            f"Sticker {slot} X offset",
+            minimum=-STICKER_OFFSET_LIMIT,
+            maximum=STICKER_OFFSET_LIMIT,
+        )
+        y = _number(
+            trailing[index + 3],
+            f"Sticker {slot} Y offset",
+            minimum=-STICKER_OFFSET_LIMIT,
+            maximum=STICKER_OFFSET_LIMIT,
+        )
+        rotation = _number(
+            trailing[index + 4],
+            f"Sticker {slot} rotation",
+            minimum=-STICKER_ROTATION_LIMIT,
+            maximum=STICKER_ROTATION_LIMIT,
+        )
+        scale = _number(trailing[index + 5], f"Sticker {slot} scale", minimum=0.0, maximum=STICKER_SCALE_LIMIT)
+        if stickers is not None and sticker_id and sticker_id not in stickers:
+            raise LoadoutError(f"Unknown sticker id {sticker_id} in slot {slot}.")
+        slots.append(_sticker(sticker_id, scrape, x=x, y=y, rotation=rotation, scale=scale))
+    return slots
+
+
+def _parse_numeric(
+    tokens: list[str],
+    command: str,
+    table: DefindexTable,
+    *,
+    paints=None,
+    stickers=None,
+) -> GenCode:
+    if len(tokens) < 4:
+        raise LoadoutError(
+            "A !gen code needs at least 4 numbers: item defindex, paint id, pattern seed and wear."
+        )
+    defindex = _integer(tokens[0], "Item defindex", minimum=1)
+    paint_id = _integer(tokens[1], "Paint kit id", minimum=0)
+    seed = _integer(tokens[2], "Pattern seed", minimum=SEED_MIN, maximum=SEED_MAX)
+    wear = _wear(tokens[3])
+    item = _item_for_code(defindex, paint_id, table, paints)
+    if command in GLOVE_COMMANDS and not item.is_glove:
+        raise LoadoutError(
+            f"!{command} takes a glove defindex ({GLOVE_DEFINDEXES[0]} or "
+            f"{GLOVE_DEFINDEXES[1]}-{GLOVE_DEFINDEXES[-1]}), not {defindex} ({item.item_name})."
+        )
+    trailing = tokens[4:]
+    if item.is_glove:
+        if trailing and not _all_zero(trailing):
+            raise LoadoutError("Glove codes do not carry stickers; remove the extra numbers.")
+        return _finalize_code(item, paint_id, seed, wear, [], command, paints=paints, stickers=stickers)
+    if not trailing:
+        return _finalize_code(item, paint_id, seed, wear, [], command, paints=paints, stickers=stickers)
+    if len(trailing) in (8, 10):
+        slots = _sticker_pair_slots(trailing, stickers)
+        return _finalize_code(item, paint_id, seed, wear, slots, command, paints=paints, stickers=stickers)
+    if len(trailing) == 12 and command in ("g", "gl", "gengl"):
+        # cs2inspects !g: five sticker pairs followed by keychain id and pattern.
+        classic = None
+        try:
+            _integer(trailing[10], "Charm id", minimum=0)
+            _integer(trailing[11], "Charm pattern", minimum=0)
+            classic = _sticker_pair_slots(trailing[:10], stickers)
+        except LoadoutError:
+            classic = None
+        if classic is not None:
+            return _finalize_code(item, paint_id, seed, wear, classic, command, paints=paints, stickers=stickers)
+    if trailing and len(trailing) % 6 == 0 and len(trailing) <= MAX_STICKERS * 6:
+        slots = _placed_sticker_slots(trailing, stickers)
+        return _finalize_code(
+            item, paint_id, seed, wear, slots, command, paints=paints, stickers=stickers, extended=True
+        )
+    raise LoadoutError(
+        "After the 4 code numbers, give either 4 or 5 sticker pairs (8 or 10 numbers), "
+        "or up to 5 extended sticker records of 6 numbers (id, wear, X, Y, rotation, scale)."
+    )
+
+
+def _parse_gens(
+    tokens: list[str],
+    table: DefindexTable,
+    *,
+    paints=None,
+    stickers=None,
+) -> GenCode:
+    """Parse cs2inspects !gens: five placed stickers, StatTrak, keychain and optional name tag."""
+    if len(tokens) < 4:
+        raise LoadoutError(
+            "A !gens code needs at least 4 numbers: item defindex, paint id, pattern seed and wear."
+        )
+    defindex = _integer(tokens[0], "Item defindex", minimum=1)
+    paint_id = _integer(tokens[1], "Paint kit id", minimum=0)
+    seed = _integer(tokens[2], "Pattern seed", minimum=SEED_MIN, maximum=SEED_MAX)
+    wear = _wear(tokens[3])
+    item = _item_for_code(defindex, paint_id, table, paints)
+    trailing = tokens[4:]
+    if len(trailing) < GENS_TRAILING:
+        raise LoadoutError(
+            f"A !gens code needs {GENS_TRAILING} numbers after the 4 code numbers: five sticker records, "
+            "StatTrak flag and kills, and five keychain numbers."
+        )
+    slots = [EMPTY_STICKER] * MAX_STICKERS
+    for record in range(MAX_STICKERS):
+        base = record * 6
+        slot = _integer(trailing[base], f"Sticker {record + 1} slot", minimum=0, maximum=MAX_STICKERS - 1)
+        sticker_id = _integer(trailing[base + 1], f"Sticker {record + 1} id", minimum=0)
+        scrape = _wear(trailing[base + 2], f"Sticker {record + 1} wear")
+        rotation = _number(
+            trailing[base + 3],
+            f"Sticker {record + 1} rotation",
+            minimum=-STICKER_ROTATION_LIMIT,
+            maximum=STICKER_ROTATION_LIMIT,
+        )
+        x = _number(
+            trailing[base + 4],
+            f"Sticker {record + 1} X offset",
+            minimum=-STICKER_OFFSET_LIMIT,
+            maximum=STICKER_OFFSET_LIMIT,
+        )
+        y = _number(
+            trailing[base + 5],
+            f"Sticker {record + 1} Y offset",
+            minimum=-STICKER_OFFSET_LIMIT,
+            maximum=STICKER_OFFSET_LIMIT,
+        )
+        if not sticker_id:
+            continue
+        slots[slot] = _sticker(sticker_id, scrape, x=x, y=y, rotation=rotation)
+    _integer(trailing[30], "StatTrak flag", minimum=0, maximum=1)
+    _integer(trailing[31], "StatTrak kills", minimum=0, maximum=1048575)
+    _integer(trailing[32], "Charm id", minimum=0)
+    for offset_index, label in ((33, "Charm X offset"), (34, "Charm Y offset"), (35, "Charm Z offset")):
+        _number(trailing[offset_index], label)
+    _integer(trailing[36], "Charm pattern", minimum=0)
+    return _finalize_code(
+        item, paint_id, seed, wear, slots, "gen", paints=paints, stickers=stickers, extended=True
+    )
+
+
 def parse_gen_code(
     text: str,
     table: DefindexTable,
@@ -310,132 +1054,56 @@ def parse_gen_code(
     paints: dict[int, object] | set[int] | None = None,
     stickers: dict[int, object] | set[int] | None = None,
 ) -> GenCode:
-    """Parse a !gen, !g, !s, !gengl or !gl code into its item, finish and stickers."""
+    """Parse a !gen, !g, !s, !gengl, !gl, !gens, G2 or inspect code into its item, finish and stickers."""
     body = _clean(text)
     if not body:
         raise LoadoutError("Paste a !gen code first.")
+    from_url = _paste_url_code(body)
+    if from_url is not None:
+        body = from_url
+    body = _unquote_if_needed(body)
+
+    if "G2:" in body:
+        return _parse_g2_code(body, table, paints=paints, stickers=stickers)
+
+    inspect_command, inspect_body = _strip_inspect_command(body)
+    if (
+        inspect_command
+        or "csgo_econ_action_preview" in body.lower()
+        or "csgo_econ_action_preview" in inspect_body.lower()
+        or _LEGACY_INSPECT.search(inspect_body)
+    ):
+        if _LEGACY_INSPECT.search(inspect_body):
+            raise LoadoutError(
+                "This is an old Steam S...A...D... inspect link. It needs Steam's servers, so paste the "
+                "inspect link's hex code or a !gen / G2 code instead."
+            )
+        hex_code = _extract_inspect_hex(inspect_body)
+        if hex_code is not None:
+            return _parse_inspect_hex(hex_code, table, paints=paints, stickers=stickers)
+        if inspect_command:
+            if not inspect_body:
+                raise LoadoutError("Paste an inspect link or CS2 inspect hex code after !i.")
+            raise LoadoutError("That !i code is not a CS2 inspect link or CS2 inspect hex code.")
+
+    if re.fullmatch(r"[Ss]?[0-9A-Fa-f]{10,}", body) and len(body.lstrip("Ss")) % 2 == 0:
+        return _parse_inspect_hex(_extract_inspect_hex(body), table, paints=paints, stickers=stickers)
 
     tokens = body.split()
     first = tokens[0].lower()
     if first.startswith("!"):
         command = first[1:]
         tokens = tokens[1:]
-    elif first in GEN_COMMANDS:
+    elif first in GEN_COMMANDS or first == GENS_COMMAND:
         command = first
         tokens = tokens[1:]
     else:
         command = "gen"
+    if command == GENS_COMMAND:
+        return _parse_gens(tokens, table, paints=paints, stickers=stickers)
     if command not in GEN_COMMANDS:
         raise LoadoutError(f"Unsupported command '!{command}'. Use !gen, !g, !s or !gengl.")
-
-    if len(tokens) < 4:
-        raise LoadoutError(
-            "A !gen code needs at least 4 numbers: item defindex, paint id, pattern seed and wear."
-        )
-
-    defindex = _integer(tokens[0], "Item defindex", minimum=1)
-    item = table.get(defindex)
-    if item is None:
-        hint = f"Glove defindexes are {GLOVE_DEFINDEXES[0]} and {GLOVE_DEFINDEXES[1]}-{GLOVE_DEFINDEXES[-1]}."
-        raise LoadoutError(
-            f"Unknown item defindex {defindex}. This is the weapon number, such as 7 for an AK-47, 9 for an AWP, "
-            f"16 for an M4A4 or 60 for an M4A1-S. {hint}"
-        )
-    if command in GLOVE_COMMANDS and not item.is_glove:
-        raise LoadoutError(
-            f"!{command} takes a glove defindex ({GLOVE_DEFINDEXES[0]} or "
-            f"{GLOVE_DEFINDEXES[1]}-{GLOVE_DEFINDEXES[-1]}), not {defindex} ({item.item_name})."
-        )
-
-    paint_id = _integer(tokens[1], "Paint kit id", minimum=0)
-    if paint_id and paints is not None and paint_id not in paints:
-        raise LoadoutError(f"Unknown paint kit id {paint_id}. Use the paint id a !gen generator shows for the finish.")
-    seed = _integer(tokens[2], "Pattern seed", minimum=SEED_MIN, maximum=SEED_MAX)
-    wear = _wear(tokens[3])
-
-    trailing = tokens[4:]
-    if item.is_glove:
-        if trailing:
-            raise LoadoutError("Glove codes do not carry stickers; remove the extra numbers.")
-        return GenCode(
-            defindex=defindex,
-            paint_id=paint_id,
-            seed=seed,
-            wear=wear,
-            item=item,
-            command=command,
-        )
-
-    if len(trailing) in (8, 10):
-        slots = []
-        for index in range(0, len(trailing), 2):
-            sticker_id = _integer(trailing[index], f"Sticker {index // 2 + 1} id", minimum=0)
-            scrape = _wear(trailing[index + 1], f"Sticker {index // 2 + 1} wear")
-            if stickers is not None and sticker_id and sticker_id not in stickers:
-                raise LoadoutError(f"Unknown sticker id {sticker_id} in slot {index // 2 + 1}.")
-            slots.append(_sticker(sticker_id, scrape))
-        return GenCode(
-            defindex=defindex,
-            paint_id=paint_id,
-            seed=seed,
-            wear=wear,
-            item=item,
-            stickers=tuple(slots),
-            command=command,
-        )
-
-    if trailing and len(trailing) % 6 == 0 and len(trailing) <= MAX_STICKERS * 6:
-        slots = []
-        for index in range(0, len(trailing), 6):
-            slot = index // 6 + 1
-            sticker_id = _integer(trailing[index], f"Sticker {slot} id", minimum=0)
-            scrape = _wear(trailing[index + 1], f"Sticker {slot} wear")
-            x = _number(
-                trailing[index + 2],
-                f"Sticker {slot} X offset",
-                minimum=-STICKER_OFFSET_LIMIT,
-                maximum=STICKER_OFFSET_LIMIT,
-            )
-            y = _number(
-                trailing[index + 3],
-                f"Sticker {slot} Y offset",
-                minimum=-STICKER_OFFSET_LIMIT,
-                maximum=STICKER_OFFSET_LIMIT,
-            )
-            rotation = _number(
-                trailing[index + 4],
-                f"Sticker {slot} rotation",
-                minimum=-STICKER_ROTATION_LIMIT,
-                maximum=STICKER_ROTATION_LIMIT,
-            )
-            scale = _number(trailing[index + 5], f"Sticker {slot} scale", minimum=0.0, maximum=STICKER_SCALE_LIMIT)
-            if stickers is not None and sticker_id and sticker_id not in stickers:
-                raise LoadoutError(f"Unknown sticker id {sticker_id} in slot {slot}.")
-            slots.append(_sticker(sticker_id, scrape, x=x, y=y, rotation=rotation, scale=scale))
-        return GenCode(
-            defindex=defindex,
-            paint_id=paint_id,
-            seed=seed,
-            wear=wear,
-            item=item,
-            stickers=tuple(slots),
-            command=command,
-            extended=True,
-        )
-
-    if trailing:
-        raise LoadoutError(
-            "After the 4 code numbers, give either 4 or 5 sticker pairs (8 or 10 numbers), "
-            "or up to 5 extended sticker records of 6 numbers (id, wear, X, Y, rotation, scale)."
-        )
-    return GenCode(
-        defindex=defindex,
-        paint_id=paint_id,
-        seed=seed,
-        wear=wear,
-        item=item,
-        command=command,
-    )
+    return _parse_numeric(tokens, command, table, paints=paints, stickers=stickers)
 
 
 def format_number(value: float) -> str:
