@@ -15,6 +15,7 @@ import bpy
 from .core import log as log_mod
 from .core import maplib, maplights, proc
 from .core.catalog import GameMap
+from .core.maplive import ENV_ONLY_PROP
 from .core.converter import failure_message
 from .map_build import (
     MAP_NAME_PROP,
@@ -332,8 +333,10 @@ def remove_map(scene: bpy.types.Scene, name: str) -> None:
     if top is None:
         return
     from . import mapcrop as mapcrop_mod
+    from . import maplive as maplive_mod
 
     mapcrop_mod.forget_map(scene, name)
+    maplive_mod.forget_map(scene, name)
     map_world = scene.world if scene.world is not None and scene.world.get(MAP_NAME_PROP) == name else None
     if map_world is not None:
         scene.world = None
@@ -352,6 +355,24 @@ def remove_map(scene: bpy.types.Scene, name: str) -> None:
             world.users == 0 or (world.users == 1 and world.use_fake_user)
         ):
             bpy.data.worlds.remove(world)
+    # Environment-only maps pack local sky and probe images; drop the ones just freed.
+    for image in list(bpy.data.images):
+        if image.library is not None or image.users != 0:
+            continue
+        if image.name == f"CS2 Sky {name}" or image.name.startswith(f"CS2 Probe {name} "):
+            bpy.data.images.remove(image)
+
+
+def is_environment_only(collection: bpy.types.Collection | None) -> bool:
+    """True for a Map Environment Only collection (sky, lights, fog, probes; no geometry)."""
+    return bool(collection is not None and collection.get(ENV_ONLY_PROP))
+
+
+def create_environment_map(context: bpy.types.Context, session: Session, game_map: GameMap) -> bpy.types.Collection:
+    """Add a map's real sky, sun, lamps, fog, indoor probes and spots in a few seconds."""
+    from . import maplive as maplive_mod
+
+    return maplive_mod.add_map_environment(context, session, game_map)
 
 
 def sky_world_name(name: str) -> str:
@@ -389,6 +410,20 @@ def show_map_lights(collection: bpy.types.Collection, on: bool) -> bool:
     its own hide flags when a saved scene is reopened. The view layer's entry for the
     lights collection is local to the scene, and excluding it there is saved.
     """
+    from . import mapcrop as mapcrop_mod
+    from . import maplive as maplive_mod
+
+    if maplive_mod.has_live_lights(collection):
+        # Live Lights drive the lighting; never re-enable the map's own lamps as well.
+        maplive_mod.set_live_lights_visible(collection, on)
+        lights = lights_collection(collection)
+        if lights is not None:
+            for view_layer in _view_layers_using(lights):
+                layer = _layer_collection_for(view_layer, lights)
+                if layer is not None:
+                    layer.exclude = True
+        mapcrop_mod.set_lights_visible(collection[MAP_NAME_PROP], False, collection)
+        return True
     lights = lights_collection(collection)
     if lights is None:
         return False
@@ -409,14 +444,17 @@ def show_map_lights(collection: bpy.types.Collection, on: bool) -> bool:
         lights.hide_viewport = not on
         lights.hide_render = not on
     # A cropped map keeps its lights in a local collection of their own.
-    from . import mapcrop as mapcrop_mod
-
     mapcrop_mod.set_lights_visible(collection[MAP_NAME_PROP], on, collection)
     return True
 
 
 def map_lights_visible(collection: bpy.types.Collection) -> bool:
     """True when a map's own lights are shown in the view layer that holds them."""
+    from . import maplive as maplive_mod
+
+    live = maplive_mod.live_lights_for_collection(collection)
+    if live is not None:
+        return not live.hide_viewport
     lights = lights_collection(collection)
     if lights is None:
         return False
@@ -518,6 +556,8 @@ def apply_map_probes(
     Returns the probe's array index, or None when the map was built without
     probes. `index` picks a probe; without it the most indoor one is used.
     """
+    from . import maplive as maplive_mod
+
     probes = probe_worlds(collection)
     if not probes:
         return None
@@ -527,9 +567,12 @@ def apply_map_probes(
         return None
     link = collection.library is not None
     source = Path(bpy.path.abspath(collection.library.filepath)) if collection.library is not None else library
+    if source is None and is_environment_only(collection):
+        source = maplive_mod.env_library(collection)
     world = _stored_world(name, "probe", int(chosen["index"]), str(chosen["world"]), source, link)
     if world is None:
         return None
+    maplive_mod.reset(scene, name, collection)
     scene.world = world
     show_map_lights(collection, True)
     return int(chosen["index"])
@@ -585,6 +628,10 @@ def add_sky(
     if world is None:
         world = _plain_world()
     scene.world = world
+    if use_map and collection is not None and name and world is not None and world.get(MAP_NAME_PROP) == name:
+        from . import maplive as maplive_mod
+
+        maplive_mod.initialize(scene, name, collection)
     return True
 
 
@@ -595,9 +642,16 @@ def apply_map_sky(
     collection: bpy.types.Collection,
 ) -> bool:
     """Put this map's real sky in the scene and show its lights again."""
-    world = _map_world(name, library, collection, collection.library is not None)
+    from . import maplive as maplive_mod
+
+    maplive_mod.reset(scene, name, collection)
+    source = library
+    if source is None and is_environment_only(collection):
+        source = maplive_mod.env_library(collection)
+    world = _map_world(name, source, collection, collection.library is not None)
     if world is None:
         return False
     scene.world = world
     show_map_lights(collection, True)
+    maplive_mod.initialize(scene, name, collection)
     return True

@@ -11,12 +11,12 @@ import tomllib
 from pathlib import Path
 
 import bpy
-from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
 
 from . import attachments as attachment_mod
 from . import campath as campath_mod
-from . import clip_browser, clip_previews, eyes, fp_rig, gloves, hdri, importer, loadouts, mapcrop as mapcrop_mod, mapnav, maps, nla, paint, patches, props as props_mod, rig, session, stickers, studio, updater, viewmodel, weapon_rig
+from . import clip_browser, clip_previews, eyes, fp_rig, gloves, hdri, importer, loadouts, mapcrop as mapcrop_mod, maplive as maplive_mod, mapnav, maps, nla, paint, patches, props as props_mod, rig, session, stickers, studio, updater, viewmodel, weapon_rig
 from .core import attachments as attachments_core
 from .core import cache as cache_mod
 from .core import campath as campath_core
@@ -26,6 +26,7 @@ from .core import log as log_mod
 from .core import catalog as catalog_mod
 from .core import gloves as gloves_mod
 from .core import mapcrop as crop_core
+from .core import maplive as maplive_core
 from .core import nla as nla_core
 from .core import patches as patches_core
 from .core import proc
@@ -76,6 +77,7 @@ _syncing_sticker = False
 _syncing_attachment = False
 _syncing_hdri = False
 _syncing_prop = False
+_syncing_live = False
 _sticker_slot_items: list[tuple[str, str, str]] = [
     (str(i), f"Slot {i + 1}", f"Weapon sticker slot {i + 1}")
     for i in range(stickers_mod.MAX_SLOTS)
@@ -87,6 +89,10 @@ _studio_preset_items: list[tuple[str, str, str]] = [
 _pov_preset_items: list[tuple[str, str, str]] = [
     (vm_core.PRESETS[key].key, vm_core.PRESETS[key].label, vm_core.PRESETS[key].description)
     for key in vm_core.PRESET_ORDER
+]
+_live_preset_items: list[tuple[str, str, str]] = [
+    (maplive_core.PRESETS[key].key, maplive_core.PRESETS[key].label, maplive_core.PRESETS[key].description)
+    for key in maplive_core.PRESET_ORDER
 ]
 _probe_enum_items: list[tuple[str, str, str]] = []
 _spot_enum_items: list[tuple[str, str, str]] = []
@@ -115,6 +121,164 @@ def _on_hdri_rotation_changed(self, context) -> None:
         return
     if hdri.has_hdri(context.scene):
         hdri.set_rotation(context.scene, self.cs2rig_hdri_rotation)
+
+
+def _target_live_map(context) -> str:
+    """The map the Live Environment controls act on: the chosen location's map, else the crop target."""
+    if context is None or getattr(context, "scene", None) is None:
+        return ""
+    chosen = _chosen_spot(context)
+    preferred = chosen[0] if chosen is not None else ""
+    return mapcrop_mod.target_map_name(context, preferred=preferred)
+
+
+def _live_controls(wm) -> dict:
+    """The Live Environment slider values as live state keys."""
+    return {
+        "azimuth": float(wm.cs2rig_sun_azimuth),
+        "elevation": float(wm.cs2rig_sun_elevation),
+        "sun_strength": float(wm.cs2rig_sun_strength),
+        "kelvin": float(wm.cs2rig_sun_temperature),
+        "sky_strength": float(wm.cs2rig_sky_strength),
+        "interior": float(wm.cs2rig_interior_lights),
+        "fog_on": bool(wm.cs2rig_fog_on),
+        "fog_density": float(wm.cs2rig_fog_density),
+        "fog_max_opacity": float(wm.cs2rig_fog_max_opacity),
+        "fog_start": float(wm.cs2rig_fog_start),
+        "fog_end": float(wm.cs2rig_fog_end),
+        "fog_color": tuple(float(channel) for channel in wm.cs2rig_fog_color),
+    }
+
+
+def _sync_live_controls(context, name: str = "") -> None:
+    """Point the Live Environment sliders at the target map's stored state (no converter calls)."""
+    global _syncing_live
+    if context is None or getattr(context, "scene", None) is None:
+        return
+    wm = context.window_manager
+    target = name or _target_live_map(context)
+    if not target:
+        return
+    collection = maps.maps_in_scene(context.scene).get(target)
+    if collection is None:
+        return
+    st = maplive_mod.state(context.scene, target, collection)
+    _syncing_live = True
+    try:
+        preset = str(st.get("preset") or "default")
+        if preset not in maplive_core.PRESETS:
+            preset = "default"
+        wm.cs2rig_live_preset = preset
+        wm.cs2rig_sun_azimuth = float(st.get("azimuth", 0.0))
+        wm.cs2rig_sun_elevation = float(st.get("elevation", 35.0))
+        wm.cs2rig_sun_strength = float(st.get("sun_strength", 1.0))
+        wm.cs2rig_sun_temperature = float(st.get("kelvin", 6500.0))
+        wm.cs2rig_sky_strength = float(st.get("sky_strength", 1.0))
+        wm.cs2rig_interior_lights = float(st.get("interior", 1.0))
+        wm.cs2rig_fog_on = bool(st.get("fog_on", False))
+        wm.cs2rig_fog_density = float(st.get("fog_density", 1.0))
+        wm.cs2rig_fog_max_opacity = float(st.get("fog_max_opacity", 0.5))
+        wm.cs2rig_fog_start = float(st.get("fog_start", 10.0))
+        wm.cs2rig_fog_end = float(st.get("fog_end", 250.0))
+        fog_color = tuple(
+            float(channel) for channel in st.get("fog_color", maplive_core.FOG_FALLBACK_COLOR)
+        )
+        wm.cs2rig_fog_color = fog_color
+        wm.cs2rig_fog_red, wm.cs2rig_fog_green, wm.cs2rig_fog_blue = fog_color
+        wm.cs2rig_wetness = maplive_mod.wetness(context.scene)
+        wm.cs2rig_props_on = bool(st.get("props_on", True))
+        wm.cs2rig_props_speed = float(st.get("props_speed", 1.0))
+    finally:
+        _syncing_live = False
+
+
+def _on_live_changed(self, context) -> None:
+    """Apply a Live Environment slider change to the target map immediately."""
+    if _syncing_live or context is None or getattr(context, "scene", None) is None:
+        return
+    scene = context.scene
+    wm = context.window_manager
+    name = _target_live_map(context)
+    collection = maps.maps_in_scene(scene).get(name) if name else None
+    if collection is None:
+        return
+    try:
+        maplive_mod.apply_live(scene, name, collection, **_live_controls(wm))
+    except Exception as exc:
+        log_mod.logger.exception("applying live map controls for %s failed", name)
+        wm.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not apply live map controls."
+        try:
+            maplive_mod.reset(scene, name, collection)
+        except Exception:
+            pass
+    _sync_live_controls(context, name)
+    _sync_hdri_controls(context)
+
+
+def _on_live_preset_changed(self, context) -> None:
+    """Apply a time-of-day preset when the Preset dropdown changes."""
+    if _syncing_live or context is None or getattr(context, "scene", None) is None:
+        return
+    scene = context.scene
+    wm = context.window_manager
+    name = _target_live_map(context)
+    collection = maps.maps_in_scene(scene).get(name) if name else None
+    if collection is None:
+        return
+    try:
+        maplive_mod.apply_preset(scene, name, str(self.cs2rig_live_preset), collection)
+    except Exception as exc:
+        log_mod.logger.exception("applying live preset for %s failed", name)
+        wm.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not apply the lighting preset."
+        try:
+            maplive_mod.reset(scene, name, collection)
+        except Exception:
+            pass
+    _sync_live_controls(context, name)
+    _sync_hdri_controls(context)
+
+
+def _on_wetness_changed(self, context) -> None:
+    """Drive the shared CS2_Live_Wetness shader group through the view layer attribute."""
+    if _syncing_live or context is None or getattr(context, "scene", None) is None:
+        return
+    maplive_mod.set_wetness(context.scene, self.cs2rig_wetness)
+
+
+def _on_fog_part_changed(self, context) -> None:
+    """Combine the three compact fog colour sliders into the fog colour property."""
+    if _syncing_live:
+        return
+    self.cs2rig_fog_color = (
+        float(self.cs2rig_fog_red),
+        float(self.cs2rig_fog_green),
+        float(self.cs2rig_fog_blue),
+    )
+
+
+def _on_props_changed(self, context) -> None:
+    """Pause/show animated map props or change their playback speed."""
+    if _syncing_live or context is None or getattr(context, "scene", None) is None:
+        return
+    scene = context.scene
+    wm = context.window_manager
+    name = _target_live_map(context)
+    collection = maps.maps_in_scene(scene).get(name) if name else None
+    if collection is None:
+        return
+    ok = maplive_mod.set_props(
+        scene, name, collection, bool(wm.cs2rig_props_on), float(wm.cs2rig_props_speed)
+    )
+    if not ok:
+        wm.cs2rig_error = f"Rebuild {name} to enable animated props."
+    _sync_live_controls(context, name)
+
+
+def _on_live_target_changed(self, context) -> None:
+    """Show the newly chosen map's live settings in the sliders."""
+    if _syncing_live or context is None or getattr(context, "scene", None) is None:
+        return
+    _sync_live_controls(context)
 
 
 def _hdri_enum(self, context):
@@ -802,6 +966,8 @@ def _sync_to_scene(context: bpy.types.Context) -> None:
         _sync_attachment_controls(context)
     if props_mod.find_prop(context) is not None:
         _sync_prop_controls(context)
+    maplive_mod.validate(context.scene)
+    _sync_live_controls(context)
 
 
 @bpy.app.handlers.persistent
@@ -2675,9 +2841,13 @@ class CS2RIG_OT_add_map(bpy.types.Operator):
             if mapcrop_mod.crop_state(context, game_map.name) is not None:
                 # The crop links objects from the library that is about to reload.
                 mapcrop_mod.reset_crop(context, game_map.name)
+            maplive_mod.reset(context.scene, game_map.name)
             if not maps.reload_map(game_map.name):
                 self.report({"WARNING"}, f"Rebuilt {game_map.name}. The copy in this scene is unchanged.")
                 return {"FINISHED"}
+            maplive_mod.initialize(context.scene, game_map.name)
+            _sync_live_controls(context)
+            _sync_hdri_controls(context)
             self.report({"INFO"}, f"Rebuilt {game_map.name}.")
             return {"FINISHED"}
         link = context.window_manager.cs2rig_map_link
@@ -2685,6 +2855,7 @@ class CS2RIG_OT_add_map(bpy.types.Operator):
         collection = maps.add_map(context, library, game_map.name, link)
         if collection is None:
             self.report({"INFO"}, f"Linked {game_map.name} to its new file.")
+            _sync_live_controls(context)
             return {"FINISHED"}
         maps.add_sky(context.scene, game_map.name, library, collection, link, use_map)
         try:
@@ -2694,6 +2865,7 @@ class CS2RIG_OT_add_map(bpy.types.Operator):
         probes = maps.probe_worlds(collection)
         if probes:
             context.window_manager.cs2rig_map_probe = f"{game_map.name}|{int(probes[0]['index'])}"
+        _sync_live_controls(context)
         _sync_hdri_controls(context)
         world = context.scene.world
         real = world is not None and world.get(MAP_NAME_PROP) == game_map.name
@@ -2765,6 +2937,69 @@ class CS2RIG_OT_add_map(bpy.types.Operator):
             return {"CANCELLED"}
 
 
+class CS2RIG_OT_add_map_environment(bpy.types.Operator):
+    bl_idname = "cs2rig.add_map_environment"
+    bl_label = "Add Map Environment"
+    bl_description = (
+        "Add this map's real HDR sky, sun, interior lights, distance fog, indoor cubemap probes "
+        "and teleport locations in a few seconds, without building map geometry"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return _building() is None and bool(_maps)
+
+    @_reports_errors
+    def execute(self, context):
+        game_map = _maps.get(context.window_manager.cs2rig_map)
+        if game_map is None:
+            raise RuntimeError("Choose a map first.")
+        started = time.monotonic()
+        top = maplive_mod.add_map_environment(context, session.get(), game_map)
+        seconds = time.monotonic() - started
+        log_mod.logger.info("added %s environment in %.1f s", game_map.name, seconds)
+        probes = maps.probe_worlds(top)
+        if probes:
+            context.window_manager.cs2rig_map_probe = f"{game_map.name}|{int(probes[0]['index'])}"
+        _sync_hdri_controls(context)
+        _sync_live_controls(context)
+        self.report(
+            {"INFO"},
+            f"Added {game_map.name} environment: {int(top.get('cs2rig_light_count', 0))} lights, "
+            f"{len(probes)} indoor cubemaps in {seconds:.1f} s.",
+        )
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_reset_map_default(bpy.types.Operator):
+    bl_idname = "cs2rig.reset_map_default"
+    bl_label = "Reset to Default"
+    bl_description = (
+        "Remove live lighting, fog, animated prop and wetness changes for this map "
+        "and put its own sky, sun and lights back"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    name: StringProperty(default="")
+
+    @classmethod
+    def poll(cls, context):
+        return bool(maps.maps_in_scene(context.scene))
+
+    @_reports_errors
+    def execute(self, context):
+        name = self.name or _target_live_map(context)
+        collection = maps.maps_in_scene(context.scene).get(name)
+        if collection is None:
+            raise RuntimeError("No map in this scene to reset.")
+        maplive_mod.reset(context.scene, name, collection)
+        _sync_live_controls(context, name)
+        _sync_hdri_controls(context)
+        self.report({"INFO"}, f"Restored {name} to its map default.")
+        return {"FINISHED"}
+
+
 class CS2RIG_OT_remove_map(bpy.types.Operator):
     bl_idname = "cs2rig.remove_map"
     bl_label = "Remove Map"
@@ -2779,6 +3014,7 @@ class CS2RIG_OT_remove_map(bpy.types.Operator):
             maps.remove_map(context.scene, self.name)
         else:
             maps.remove_missing_map(self.name)
+        _sync_live_controls(context)
         return {"FINISHED"}
 
 
@@ -2800,6 +3036,7 @@ class CS2RIG_OT_apply_map_sky(bpy.types.Operator):
         if not maps.apply_map_sky(context.scene, self.name, library, collection):
             _report_error(self, context, f"{self.name} was built without a sky. Rebuild it to get one.")
             return {"CANCELLED"}
+        _sync_live_controls(context)
         _sync_hdri_controls(context)
         self.report({"INFO"}, f"Applied {self.name}'s sky and lights.")
         return {"FINISHED"}
@@ -2833,6 +3070,7 @@ class CS2RIG_OT_apply_map_probes(bpy.types.Operator):
             _report_error(self, context, f"{self.name}'s cubemap probe could not be loaded. Rebuild the map.")
             return {"CANCELLED"}
         context.window_manager.cs2rig_map_probe = f"{self.name}|{applied}"
+        _sync_live_controls(context)
         _sync_hdri_controls(context)
         self.report({"INFO"}, f"Applied {self.name}'s indoor cubemap {applied}.")
         return {"FINISHED"}
@@ -3842,9 +4080,13 @@ def _draw_map(layout, context) -> None:
         row.operator("cs2rig.cancel_map_build", text="Cancel", icon="X")
     else:
         body.operator("cs2rig.add_map", icon="WORLD")
+        body.operator("cs2rig.add_map_environment", icon="WORLD")
     for name, collection in collections.items():
         row = body.row(align=True)
-        kind = "linked" if collection.library is not None else "copied"
+        if maps.is_environment_only(collection):
+            kind = "environment"
+        else:
+            kind = "linked" if collection.library is not None else "copied"
         row.label(text=f"{name} · {kind}", icon="OUTLINER_COLLECTION")
         row.operator("cs2rig.apply_map_sky", text="", icon="LIGHT").name = name
         if maps.probe_worlds(collection):
@@ -3884,6 +4126,48 @@ def _draw_map(layout, context) -> None:
         if state is not None:
             body.label(text=state.status_line(), icon="MESH_CUBE")
             body.label(text=state.detail_line())
+        target = _target_live_map(context)
+        if target:
+            target_collection = collections.get(target)
+            box = body.box()
+            live_col = box.column(use_property_split=True)
+            header = live_col.row(align=True)
+            header.label(text="Live Environment", icon="LIGHT_SUN")
+            header.operator("cs2rig.reset_map_default", text="Reset to Default", icon="X").name = target
+            live_col.prop(wm, "cs2rig_live_preset")
+            live_col.prop(wm, "cs2rig_sun_azimuth")
+            live_col.prop(wm, "cs2rig_sun_elevation")
+            live_col.prop(wm, "cs2rig_sun_strength")
+            live_col.prop(wm, "cs2rig_sun_temperature")
+            live_col.prop(wm, "cs2rig_sky_strength")
+            live_col.prop(wm, "cs2rig_interior_lights")
+            live_col.prop(wm, "cs2rig_fog_on")
+            fog_col = live_col.column(use_property_split=True)
+            fog_col.enabled = bool(wm.cs2rig_fog_on)
+            for prop_name in (
+                "cs2rig_fog_density",
+                "cs2rig_fog_max_opacity",
+                "cs2rig_fog_start",
+                "cs2rig_fog_end",
+            ):
+                fog_col.prop(wm, prop_name)
+            fog_col.label(text="Color")
+            color_row = fog_col.row(align=True)
+            for part in ("cs2rig_fog_red", "cs2rig_fog_green", "cs2rig_fog_blue"):
+                color_row.prop(wm, part, text="")
+            env_only = maps.is_environment_only(target_collection)
+            if not env_only:
+                if maplive_mod.has_wetness(target_collection):
+                    live_col.prop(wm, "cs2rig_wetness")
+                else:
+                    live_col.label(text="Rebuild map to enable wetness", icon="INFO")
+                if maplive_mod.has_animated_props(target_collection):
+                    live_col.prop(wm, "cs2rig_props_on")
+                    speed_row = live_col.row(align=True)
+                    speed_row.enabled = bool(wm.cs2rig_props_on)
+                    speed_row.prop(wm, "cs2rig_props_speed")
+                else:
+                    live_col.label(text="Rebuild map to enable animated props", icon="INFO")
     body.operator("cs2rig.import_campath", icon="IMPORT")
     for name in maps.missing_maps():
         row = body.row(align=True)
@@ -3904,7 +4188,7 @@ def _draw_studio(layout, context) -> None:
     row.operator("cs2rig.remove_hdri", text="", icon="X")
     sliders = body.column()
     sliders.use_property_split = True
-    sliders.enabled = hdri.has_hdri(context.scene)
+    sliders.enabled = hdri.has_hdri(context.scene) and not maplive_mod.is_live_world(context.scene.world)
     sliders.prop(wm, "cs2rig_hdri_strength")
     sliders.prop(wm, "cs2rig_hdri_rotation")
     body.prop(wm, "cs2rig_studio_preset")
@@ -4095,6 +4379,8 @@ _classes = (
     CS2RIG_OT_part_clip_mode,
     CS2RIG_OT_select_parts,
     CS2RIG_OT_add_map,
+    CS2RIG_OT_add_map_environment,
+    CS2RIG_OT_reset_map_default,
     CS2RIG_OT_remove_map,
     CS2RIG_OT_apply_map_sky,
     CS2RIG_OT_apply_map_probes,
@@ -4365,6 +4651,7 @@ def register():
         name="Map Location",
         description="A spawn, bombsite, map camera or callout of a map in this scene. Teleport moves the active subject there",
         items=_spot_items,
+        update=_on_live_target_changed,
     )
     wm.cs2rig_crop_radius = FloatProperty(
         name="Crop Radius",
@@ -4379,6 +4666,177 @@ def register():
         step=10,
         precision=1,
         update=_on_crop_radius_changed,
+    )
+    wm.cs2rig_live_preset = EnumProperty(
+        name="Preset",
+        description="Time-of-day lighting preset based on this map's own sun and sky",
+        items=_live_preset_items,
+        default="default",
+        update=_on_live_preset_changed,
+    )
+    wm.cs2rig_sun_azimuth = FloatProperty(
+        name="Sun Azimuth",
+        description="Turn the sun around the map in degrees. The HDR sky turns with it",
+        min=-180.0,
+        max=180.0,
+        default=0.0,
+        step=10,
+        precision=1,
+        update=_on_live_changed,
+    )
+    wm.cs2rig_sun_elevation = FloatProperty(
+        name="Sun Elevation",
+        description="Height of the sun above the horizon in degrees",
+        min=-5.0,
+        max=85.0,
+        default=35.0,
+        step=10,
+        precision=1,
+        update=_on_live_changed,
+    )
+    wm.cs2rig_sun_strength = FloatProperty(
+        name="Sun Strength",
+        description="Brightness of the sun relative to the map's own sun",
+        min=0.0,
+        max=10.0,
+        soft_max=3.0,
+        default=1.0,
+        precision=2,
+        update=_on_live_changed,
+    )
+    wm.cs2rig_sun_temperature = FloatProperty(
+        name="Warmth (K)",
+        description="Colour temperature of the sun in Kelvin: 6500 is the map's own neutral sun, lower is warmer",
+        min=2000.0,
+        max=12000.0,
+        default=6500.0,
+        step=100,
+        precision=0,
+        update=_on_live_changed,
+    )
+    wm.cs2rig_sky_strength = FloatProperty(
+        name="Sky Strength",
+        description="Brightness of the map's HDR sky relative to its own",
+        min=0.0,
+        max=10.0,
+        soft_max=3.0,
+        default=1.0,
+        precision=2,
+        update=_on_live_changed,
+    )
+    wm.cs2rig_interior_lights = FloatProperty(
+        name="Interior Lights",
+        description="Brightness multiplier for the map's non-sun lamps",
+        min=0.0,
+        max=5.0,
+        default=1.0,
+        precision=2,
+        update=_on_live_changed,
+    )
+    wm.cs2rig_fog_on = BoolProperty(
+        name="Distance Fog",
+        description="Blend distant map geometry into the map's real CS2 fog. The HDR sky stays untouched",
+        default=False,
+        update=_on_live_changed,
+    )
+    wm.cs2rig_fog_density = FloatProperty(
+        name="Fog Density",
+        description="Multiplier on the map's fog strength",
+        min=0.0,
+        max=5.0,
+        default=1.0,
+        precision=2,
+        update=_on_live_changed,
+    )
+    wm.cs2rig_fog_max_opacity = FloatProperty(
+        name="Fog Opacity",
+        description="Strongest fog opacity at the far end of the fog range",
+        min=0.0,
+        max=1.0,
+        default=0.5,
+        precision=2,
+        update=_on_live_changed,
+    )
+    wm.cs2rig_fog_start = FloatProperty(
+        name="Fog Start",
+        description="Distance in metres where fog begins",
+        min=0.0,
+        max=5000.0,
+        default=10.0,
+        step=100,
+        precision=1,
+        update=_on_live_changed,
+    )
+    wm.cs2rig_fog_end = FloatProperty(
+        name="Fog End",
+        description="Distance in metres where fog reaches full strength",
+        min=1.0,
+        max=5000.0,
+        default=250.0,
+        step=100,
+        precision=1,
+        update=_on_live_changed,
+    )
+    wm.cs2rig_fog_color = FloatVectorProperty(
+        name="Fog Color",
+        description="Linear RGB colour distant geometry blends into",
+        subtype="COLOR",
+        size=3,
+        min=0.0,
+        max=1.0,
+        default=maplive_core.FOG_FALLBACK_COLOR,
+        update=_on_live_changed,
+    )
+    wm.cs2rig_fog_red = FloatProperty(
+        name="Fog Red",
+        description="Red channel of the distance fog colour",
+        min=0.0,
+        max=1.0,
+        default=maplive_core.FOG_FALLBACK_COLOR[0],
+        precision=3,
+        update=_on_fog_part_changed,
+    )
+    wm.cs2rig_fog_green = FloatProperty(
+        name="Fog Green",
+        description="Green channel of the distance fog colour",
+        min=0.0,
+        max=1.0,
+        default=maplive_core.FOG_FALLBACK_COLOR[1],
+        precision=3,
+        update=_on_fog_part_changed,
+    )
+    wm.cs2rig_fog_blue = FloatProperty(
+        name="Fog Blue",
+        description="Blue channel of the distance fog colour",
+        min=0.0,
+        max=1.0,
+        default=maplive_core.FOG_FALLBACK_COLOR[2],
+        precision=3,
+        update=_on_fog_part_changed,
+    )
+    wm.cs2rig_wetness = FloatProperty(
+        name="Wetness",
+        description="Puddles and wet, darker, glossier floors. Needs a rebuilt map",
+        min=0.0,
+        max=1.0,
+        default=0.0,
+        precision=2,
+        update=_on_wetness_changed,
+    )
+    wm.cs2rig_props_on = BoolProperty(
+        name="Animated Props",
+        description="Play the map's animated props (ceiling fans, cloth and flags). Needs a rebuilt map",
+        default=True,
+        update=_on_props_changed,
+    )
+    wm.cs2rig_props_speed = FloatProperty(
+        name="Prop Speed",
+        description="Playback speed of the map's animated props",
+        min=0.05,
+        max=5.0,
+        default=1.0,
+        precision=2,
+        update=_on_props_changed,
     )
     wm.cs2rig_clips = CollectionProperty(type=CS2RIG_ClipName)
     wm.cs2rig_clip = StringProperty(name="Clip", description="The game animation to load on the selected agent")
@@ -4514,6 +4972,25 @@ def unregister():
     wm = bpy.types.WindowManager
     for name in (
         "cs2rig_error",
+        "cs2rig_props_speed",
+        "cs2rig_props_on",
+        "cs2rig_wetness",
+        "cs2rig_fog_blue",
+        "cs2rig_fog_green",
+        "cs2rig_fog_red",
+        "cs2rig_fog_color",
+        "cs2rig_fog_end",
+        "cs2rig_fog_start",
+        "cs2rig_fog_max_opacity",
+        "cs2rig_fog_density",
+        "cs2rig_fog_on",
+        "cs2rig_interior_lights",
+        "cs2rig_sky_strength",
+        "cs2rig_sun_temperature",
+        "cs2rig_sun_strength",
+        "cs2rig_sun_elevation",
+        "cs2rig_sun_azimuth",
+        "cs2rig_live_preset",
         "cs2rig_patch_slot",
         "cs2rig_patch",
         "cs2rig_patches",

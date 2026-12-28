@@ -50,6 +50,8 @@ import bpy
 from mathutils import Vector
 
 from .core import mapcrop as crop_core
+from .core import maplive as maplive_core
+from .core.maplive import ENV_ONLY_PROP
 from .map_build import MAP_NAME_PROP
 
 CROP_SUFFIX = " Crop"
@@ -90,6 +92,21 @@ def map_collection(scene: bpy.types.Scene, map_name: str) -> bpy.types.Collectio
         if collection.get(MAP_NAME_PROP) == map_name:
             return collection
     return None
+
+
+def _skipped_objects(scene: bpy.types.Scene, collection: bpy.types.Collection) -> set:
+    """Objects a crop must leave out: animated props and anything in a local Live * collection."""
+    skipped = set()
+    for child in collection.children_recursive:
+        if child is collection:
+            continue
+        if maplive_core.is_animated_collection(child) or child.get("cs2rig_live_map"):
+            skipped.update(child.all_objects)
+    map_name = collection.get(MAP_NAME_PROP)
+    for top in scene.collection.children:
+        if top is not collection and top.get("cs2rig_live_map") == map_name:
+            skipped.update(top.all_objects)
+    return skipped
 
 
 def crop_collection(scene: bpy.types.Scene, map_name: str) -> bpy.types.Collection | None:
@@ -233,6 +250,8 @@ def crop_map_at(
     collection = map_collection(scene, map_name)
     if collection is None:
         raise RuntimeError(f"{map_name} is not in this scene.")
+    if collection.get(ENV_ONLY_PROP):
+        raise RuntimeError(f"{map_name} is an environment-only map with no geometry to crop.")
     if _live_session is not None and _live_session.map_name == map_name:
         stop_live_crop(context, restore=False)
     radius = crop_core.clamp_radius(radius)
@@ -242,6 +261,7 @@ def crop_map_at(
 
     centre = Vector((float(center[0]), float(center[1]), float(center[2])))
     volume = crop_core.crop_volume(centre, radius)
+    skipped = _skipped_objects(scene, collection)
 
     crop = _make_crop_collection(scene, map_name)
     lights = _make_lights_collection(crop, map_name)
@@ -260,7 +280,7 @@ def crop_map_at(
         kept = cut = kept_triangles = total_triangles = 0
         total = 0
         for obj in list(collection.all_objects):
-            if obj.type != "MESH" or obj.data is None:
+            if obj in skipped or obj.type != "MESH" or obj.data is None:
                 continue
             total += 1
             faces = len(obj.data.polygons)
@@ -287,7 +307,7 @@ def crop_map_at(
         kept_lights = 0
         total_lights = 0
         for obj in list(collection.all_objects):
-            if obj.type != "LIGHT" or obj.data is None:
+            if obj in skipped or obj.type != "LIGHT" or obj.data is None:
                 continue
             total_lights += 1
             if not crop_core.keep_light(obj.data.type, obj.matrix_world.translation, centre, radius):
@@ -316,6 +336,9 @@ def crop_map_at(
         )
         crop[CROP_STATE_PROP] = state.to_json()
         _store_state(scene, state)
+        from . import maplive as maplive_mod
+
+        maplive_mod.sync_crop_sources(scene, map_name, collection)
         context.view_layer.update()
         return state
     except Exception:
@@ -423,6 +446,8 @@ def start_live_crop(
     collection = map_collection(scene, map_name)
     if collection is None:
         raise RuntimeError(f"{map_name} is not in this scene.")
+    if collection.get(ENV_ONLY_PROP):
+        raise RuntimeError(f"{map_name} is an environment-only map with no geometry to crop.")
     if _live_session is not None:
         stop_live_crop(context, restore=True)
     if crop_collection(scene, map_name) is not None or crop_state(context, map_name) is not None:
@@ -430,12 +455,15 @@ def start_live_crop(
     context.view_layer.update()
 
     radius = crop_core.clamp_radius(radius)
+    skipped = _skipped_objects(scene, collection)
     meshes: list[tuple[bpy.types.Object, crop_core.AABB, int]] = []
     lights_index: list[tuple[bpy.types.Object, str, tuple[float, float, float]]] = []
     total_objects = 0
     total_triangles = 0
     total_lights = 0
     for obj in list(collection.all_objects):
+        if obj in skipped:
+            continue
         if obj.type == "MESH" and obj.data is not None:
             total_objects += 1
             faces = len(obj.data.polygons)
@@ -477,6 +505,9 @@ def start_live_crop(
         update_live_crop(context, radius=radius, force=True, center_override=center_override)
         if not bpy.app.timers.is_registered(_live_timer_tick):
             bpy.app.timers.register(_live_timer_tick, first_interval=LIVE_INTERVAL, persistent=False)
+        from . import maplive as maplive_mod
+
+        maplive_mod.sync_crop_sources(scene, map_name, collection)
         state = crop_state(context, map_name)
         assert state is not None
         return state
@@ -587,6 +618,10 @@ def update_live_crop(
     )
     crop[CROP_STATE_PROP] = state.to_json()
     _store_state(scene, state)
+    if lights_add or lights_remove:
+        from . import maplive as maplive_mod
+
+        maplive_mod.sync_crop_sources(scene, session.map_name, map_collection(scene, session.map_name))
     return True
 
 
@@ -628,6 +663,9 @@ def reset_crop(context: bpy.types.Context, map_name: str) -> bool:
             top.exclude = excluded
     _drop_crop_collections(crop)
     _forget_state(scene, map_name)
+    from . import maplive as maplive_mod
+
+    maplive_mod.sync_crop_sources(scene, map_name, collection)
     context.view_layer.update()
     return True
 
