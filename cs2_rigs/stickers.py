@@ -1,11 +1,16 @@
 """UV1/UV2 shader-node sticker layering on held and standalone CS2 weapons.
 
-Matches Valve's csgo_weapon_vulkan_50_ps.glsl sticker pipeline:
+Matches Valve's csgo_weapon_sticker.vfx and the csgo_weapon_vulkan_50_ps.glsl
+inline sticker pipeline:
 - Playside UV1 gate (u1 > -1.0) + per-body g_tStickerWepInputs mask & cavity
 - CHANNEL_PACKED alpha cutout + exact scrape/wear math with paper backing reveal
-- Metallic foil normal/roughness and view-dependent Holographic spectrum shift
-- Glitter micro-flakes from the sticker's glitter mask and normal map
-- Lenticular two-frame spectrum blending with lens-ridge parallax
+- Raw HemiOct normal (RG), roughness (B) and self-illum (A) decoding
+- Automatic PBR Color Fitting (g_vAlbedoLevels / metallic levels, linear tint, boost)
+- Foil/Gold metallic normal-map embossing
+- Holo/Lenticular spectrum lookup U = mask.G + dot(V, N) + dot(V, L), V = mask.B
+- Glitter: HemiOct facet normals from g_tGlitterNormalSticker0 tiled at
+  g_flGlitterScaleSticker0 * 1.75, sin(reflect(V, facet) * 12) additive sparkle
+  tinted by the fitted albedo and masked by 1 - g_tSfxMaskSticker0.A
 - Seamless sticker_gaps mesh bridging
 - Orthogonal to paint.py: survives finish swaps, pearlescence and legacy <-> HD body changes
 """
@@ -227,7 +232,19 @@ def build_sticker_layer_nodegroup(
     uv1_name: str = "UVMap.001",
     is_gap_mat: bool = False,
 ) -> bpy.types.ShaderNodeTree:
-    """Create a ShaderNodeTree matching Valve's csgo_weapon_vulkan_50_ps.glsl sticker layer."""
+    """Create a ShaderNodeTree matching csgo_weapon_sticker.vfx / csgo_weapon_vulkan_50_ps.glsl.
+
+    Every finish follows the same CS2 sticker pipeline:
+    - UV1 sticker transform, playside/wep-input gate, CHANNEL_PACKED alpha cutout
+    - HemiOct normal + roughness + self-illum from the raw RGBA normal/roughness texture
+    - Automatic PBR colour fitting (g_vAlbedoLevels / metallic levels / tint / boost)
+    - View-dependent holographic spectrum lookup U = mask.G + dot(V, N) + dot(V, L)
+    - CS2 glitter: HemiOct facet normals from g_tGlitterNormalSticker0 tiled at
+      g_flGlitterScaleSticker0 * 1.75, sin(reflect(V, facet) * 12) additive sparkle
+      tinted by the fitted sticker albedo and masked by 1 - sfxMask.A
+    - Exact scrape/wear math with paper backing reveal and scratch roughness
+    - Additive emission (glitter + self-illum) composited over the weapon base
+    """
     ng = bpy.data.node_groups.new(name, "ShaderNodeTree")
 
     iface = ng.interface
@@ -239,6 +256,7 @@ def build_sticker_layer_nodegroup(
     iface.new_socket("Base Coat Weight", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 0.0
     iface.new_socket("Base Coat Tint", in_out="INPUT", socket_type="NodeSocketColor").default_value = (1.0, 1.0, 1.0, 1.0)
     iface.new_socket("Base Thin Film", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 0.0
+    iface.new_socket("Base Emission", in_out="INPUT", socket_type="NodeSocketColor").default_value = (0.0, 0.0, 0.0, 1.0)
     iface.new_socket("Offset X", in_out="INPUT", socket_type="NodeSocketFloat").default_value = float(offset[0])
     iface.new_socket("Offset Y", in_out="INPUT", socket_type="NodeSocketFloat").default_value = float(offset[1])
     iface.new_socket("Scale", in_out="INPUT", socket_type="NodeSocketFloat").default_value = float(scale)
@@ -253,6 +271,7 @@ def build_sticker_layer_nodegroup(
     iface.new_socket("Coat Weight", in_out="OUTPUT", socket_type="NodeSocketFloat")
     iface.new_socket("Coat Tint", in_out="OUTPUT", socket_type="NodeSocketColor")
     iface.new_socket("Thin Film Thickness", in_out="OUTPUT", socket_type="NodeSocketFloat")
+    iface.new_socket("Emission", in_out="OUTPUT", socket_type="NodeSocketColor")
 
     nodes = ng.nodes
     links = ng.links
@@ -330,20 +349,129 @@ def build_sticker_layer_nodegroup(
         else:
             links.new(fac, n.inputs["Factor"])
         if isinstance(a, tuple):
-            n.inputs["A"].default_value = a
+            n.inputs["A"].default_value = (tuple(a) + (1.0,))[:4] if len(a) < 4 else a
         else:
             links.new(a, n.inputs["A"])
         if isinstance(b, tuple):
-            n.inputs["B"].default_value = b
+            n.inputs["B"].default_value = (tuple(b) + (1.0,))[:4] if len(b) < 4 else b
         else:
             links.new(b, n.inputs["B"])
         return n.outputs["Result"]
 
+    def vmath(op: str, a, b=None):
+        n = nodes.new("ShaderNodeVectorMath")
+        n.operation = op
+        for index, item in enumerate((a, b)):
+            if item is None:
+                continue
+            if isinstance(item, (int, float)):
+                n.inputs[index].default_value = (float(item), float(item), float(item))
+            elif isinstance(item, tuple):
+                values = tuple(float(v) for v in item[:3])
+                n.inputs[index].default_value = (values + (0.0, 0.0, 0.0))[:3]
+            else:
+                links.new(item, n.inputs[index])
+        return n.outputs["Vector"]
+
+    def vvalue(op: str, a, b=None):
+        n = nodes.new("ShaderNodeVectorMath")
+        n.operation = op
+        for index, item in enumerate((a, b)):
+            if item is None:
+                continue
+            if isinstance(item, (int, float)):
+                n.inputs[index].default_value = (float(item), float(item), float(item))
+            elif isinstance(item, tuple):
+                values = tuple(float(v) for v in item[:3])
+                n.inputs[index].default_value = (values + (0.0, 0.0, 0.0))[:3]
+            else:
+                links.new(item, n.inputs[index])
+        return n.outputs["Value"]
+
+    def vscale(value, factor):
+        n = nodes.new("ShaderNodeVectorMath")
+        n.operation = "SCALE"
+        if isinstance(value, tuple):
+            n.inputs[0].default_value = value
+        else:
+            links.new(value, n.inputs[0])
+        if isinstance(factor, (int, float)):
+            n.inputs["Scale"].default_value = float(factor)
+        else:
+            links.new(factor, n.inputs["Scale"])
+        return n.outputs["Vector"]
+
+    def splat(value):
+        if isinstance(value, (int, float)):
+            return (float(value), float(value), float(value))
+        n = nodes.new("ShaderNodeCombineXYZ")
+        for name in ("X", "Y", "Z"):
+            links.new(value, n.inputs[name])
+        return n.outputs["Vector"]
+
+    def combine_xyz(x, y, z):
+        n = nodes.new("ShaderNodeCombineXYZ")
+        for name, item in zip(("X", "Y", "Z"), (x, y, z)):
+            if isinstance(item, (int, float)):
+                n.inputs[name].default_value = float(item)
+            else:
+                links.new(item, n.inputs[name])
+        return n.outputs["Vector"]
+
+    def separate_xyz(value):
+        n = nodes.new("ShaderNodeSeparateXYZ")
+        links.new(value, n.inputs[0])
+        return n.outputs
+
+    def clamp01(value):
+        return math_node("ADD", value, 0.0, clamp=True)
+
+    def clamp_vector(value, low=0.0, high=1.0):
+        top = vmath("MINIMUM", vmath("MAXIMUM", value, low), high)
+        return top
+
+    def luma_of(value):
+        return vvalue("DOT_PRODUCT", value, stickers_mod.LUMA)
+
+    def tangent_normal_map(encoded_color, uv_map):
+        n = nodes.new("ShaderNodeNormalMap")
+        n.space = "TANGENT"
+        n.uv_map = uv_map
+        n.inputs["Strength"].default_value = 1.0
+        links.new(encoded_color, n.inputs["Color"])
+        return n.outputs["Normal"]
+
+    def encode_normal(vector):
+        return vmath("ADD", vscale(vector, 0.5), (0.5, 0.5, 0.5))
+
+    ZERO = (0.0, 0.0, 0.0)
+    ONE = (1.0, 1.0, 1.0)
+
+    is_metallic = bool(spec["is_metallic"])
+    is_holo = bool(spec["is_holo"] or spec["is_lenticular"])
+    is_glitter = bool(spec["is_glitter"])
+    paper_backing = bool(spec["paper_backing"])
+    preserve_rough = bool(spec["preserve_roughness"])
+    automatic_pbr = bool(spec["automatic_pbr"])
+    legacy_tint = bool(spec["legacy_tint_multiply"])
+    self_illum = bool(spec["self_illum"])
+    foil_uses_glitter = bool(spec["foil_uses_glitter_mask"])
+    color_tint = tuple(spec["color_tint"])
+    color_boost = float(spec["color_boost"])
+    sfx_boost = float(spec["sfx_color_boost"])
+    tint_saturate = float(spec["tint_saturate"])
+    glitter_scale = float(spec["glitter_scale"])
+    wear_bias = tuple(spec["wear_bias"])
+    wear_scratches = float(spec["wear_scratches"])
+    clamp_spec_v = bool(spec["clamp_spectrum_v"])
+
+    # ------------------------------------------------------------------
     # 1. UV1 (TEXCOORD_1) -> Source 2 top-down space & sticker transform
+    # ------------------------------------------------------------------
     uv1 = nodes.new("ShaderNodeUVMap")
     uv1.uv_map = uv1_name
     sep1 = nodes.new("ShaderNodeSeparateXYZ")
-    links.new(uv1.outputs["UV"], sep1.inputs["Vector"])
+    links.new(uv1.outputs["UV"], sep1.inputs[0])
     u1 = sep1.outputs["X"]
     v1_s2 = math_node("SUBTRACT", 1.0, sep1.outputs["Y"])
 
@@ -368,16 +496,15 @@ def build_sticker_layer_nodegroup(
     in_v = math_node("MULTIPLY", math_node("GREATER_THAN", sv_s2, 0.0), math_node("LESS_THAN", sv_s2, 1.0))
     in_bounds = math_node("MULTIPLY", math_node("MULTIPLY", in_u, in_v), is_playside)
 
-    # Clamped Blender texture UV (bottom-up)
-    su_c = math_node("ADD", su, 0.0, clamp=True)
-    sv_c = math_node("ADD", sv_s2, 0.0, clamp=True)
+    # Clamped Source 2 UV (top-down) and Blender UV (bottom-up)
+    su_c = clamp01(su)
+    sv_c = clamp01(sv_s2)
     sv_bl = math_node("SUBTRACT", 1.0, sv_c)
-    comb_uv = nodes.new("ShaderNodeCombineXYZ")
-    links.new(su_c, comb_uv.inputs["X"])
-    links.new(sv_bl, comb_uv.inputs["Y"])
-    sticker_uv = comb_uv.outputs["Vector"]
+    sticker_uv = combine_xyz(su_c, sv_bl, 0.0)
 
-    # 2. Weapon Sticker Inputs (g_tStickerWepInputs on UV0): R=stickerMask, G=stickerCavity
+    # ------------------------------------------------------------------
+    # 2. Weapon Sticker Inputs (g_tStickerWepInputs on UV0): R=mask, G=cavity
+    # ------------------------------------------------------------------
     if wep_inputs_img is not None and not is_gap_mat:
         uv0 = nodes.new("ShaderNodeUVMap")
         uv0.uv_map = uv0_name
@@ -392,221 +519,277 @@ def build_sticker_layer_nodegroup(
         sticker_mask = 1.0
         sticker_cavity = 0.5
 
-    # 3. Sticker Albedo + WearMask (Alpha, CHANNEL_PACKED)
+    # ------------------------------------------------------------------
+    # 3. Sticker Albedo + WearMask (Alpha, CHANNEL_PACKED, sRGB colour)
+    # ------------------------------------------------------------------
     alb_tex = nodes.new("ShaderNodeTexImage")
     alb_tex.image = albedo_img
     alb_tex.extension = "EXTEND"
     links.new(sticker_uv, alb_tex.inputs["Vector"])
-    sticker_rgb = alb_tex.outputs["Color"]
+    albedo_raw = alb_tex.outputs["Color"]
     wear_mask = alb_tex.outputs["Alpha"]
 
     cutout = math_node("MULTIPLY", wear_mask, 12.75, clamp=True)
     base_alpha = math_node("MULTIPLY", math_node("MULTIPLY", cutout, sticker_mask), in_bounds)
 
-    # 4. Sticker Normal + Roughness (decoded RGB = tangent normal, Alpha = roughness)
+    # ------------------------------------------------------------------
+    # 4. Normal + Roughness (+ self-illum mask): raw RGBA texture
+    #    RG = HemiOct tangent normal, B = roughness, A = self-illum mask
+    # ------------------------------------------------------------------
     nrm_tex = nodes.new("ShaderNodeTexImage")
     nrm_tex.image = nrm_rough_img
     nrm_tex.extension = "EXTEND"
     links.new(sticker_uv, nrm_tex.inputs["Vector"])
-    sticker_rough = nrm_tex.outputs["Alpha"]
-
-    # Source 2 DirectX normal (-Y) -> Blender OpenGL (+Y)
     nrm_sep = nodes.new("ShaderNodeSeparateColor")
     links.new(nrm_tex.outputs["Color"], nrm_sep.inputs["Color"])
-    nrm_comb = nodes.new("ShaderNodeCombineColor")
-    links.new(nrm_sep.outputs["Red"], nrm_comb.inputs["Red"])
-    links.new(math_node("SUBTRACT", 1.0, nrm_sep.outputs["Green"]), nrm_comb.inputs["Green"])
-    links.new(nrm_sep.outputs["Blue"], nrm_comb.inputs["Blue"])
+    nr_r = nrm_sep.outputs["Red"]
+    nr_g = nrm_sep.outputs["Green"]
+    sticker_rough = nrm_sep.outputs["Blue"]
+    selfillum_mask = nrm_tex.outputs["Alpha"]
 
-    nrm_map = nodes.new("ShaderNodeNormalMap")
-    nrm_map.space = "TANGENT"
-    nrm_map.uv_map = uv1_name
-    nrm_map.inputs["Strength"].default_value = 1.0
-    links.new(nrm_comb.outputs["Color"], nrm_map.inputs["Color"])
-    sticker_normal = nrm_map.outputs["Normal"]
+    # HemiOct decode (matches Source2Viewer's auto-decoded OpenGL normal, no G flip):
+    #   x = R + G - 256/255, y = R - G, z = 1 - |x| - |y|
+    nh_x = math_node("SUBTRACT", math_node("ADD", nr_r, nr_g), 1.00392162799835205)
+    nh_y = math_node("SUBTRACT", nr_r, nr_g)
+    nh_z = math_node("SUBTRACT", math_node("SUBTRACT", 1.0, math_node("ABSOLUTE", nh_x)), math_node("ABSOLUTE", nh_y))
+    sticker_ts = vmath("NORMALIZE", combine_xyz(nh_x, nh_y, nh_z))
 
-    # 5. Metallic / Foil & Color Tint
-    is_metallic = spec["is_metallic"]
-    is_holo = spec["is_holo"]
-    is_glitter = spec["is_glitter"]
-    is_lenticular = spec["is_lenticular"]
-    paper_backing = spec["paper_backing"]
-    preserve_rough = spec["preserve_roughness"]
-    color_tint = spec["color_tint"]
-    color_boost = spec["color_boost"]
-    sfx_boost = spec["sfx_color_boost"]
-    glitter_scale = spec["glitter_scale"]
-    wear_bias = spec["wear_bias"]
-    wear_scratches = spec["wear_scratches"]
-    clamp_spec_v = spec["clamp_spectrum_v"]
-
-    sticker_rough_eff = sticker_rough
-    sticker_metal = 1.0 if is_metallic else 0.0
-    if is_metallic:
-        tint_rgba = (color_tint[0], color_tint[1], color_tint[2], 1.0)
-        sticker_rgb = mix_color(sticker_rgb, tint_rgba, 1.0, blend="MULTIPLY")
-        if color_boost > 1.01:
-            boost_n = nodes.new("ShaderNodeVectorMath")
-            boost_n.operation = "SCALE"
-            links.new(sticker_rgb, boost_n.inputs[0])
-            boost_n.inputs["Scale"].default_value = min(color_boost, 1.25)
-            sticker_rgb = boost_n.outputs["Vector"]
-
-    # 5b. Glitter micro-flakes: the game's glitter mask (its alpha channel) and
-    # `g_tGlitterNormalSticker0` supply the real flake coverage and facets; two
-    # procedural Voronoi layers add crisp, light-catching flecks between them.
-    if is_glitter and sfx_mask_img is not None:
-        gm_tex = nodes.new("ShaderNodeTexImage")
-        gm_tex.image = sfx_mask_img
-        gm_tex.extension = "EXTEND"
-        links.new(sticker_uv, gm_tex.inputs["Vector"])
-        glitter_mask = gm_tex.outputs["Alpha"]
-
-        gn_tex = nodes.new("ShaderNodeTexImage")
-        gn_tex.image = glitter_normal_img if glitter_normal_img is not None else nrm_rough_img
-        gn_tex.extension = "REPEAT"
-        links.new(sticker_uv, gn_tex.inputs["Vector"])
-        gn_sep = nodes.new("ShaderNodeSeparateColor")
-        links.new(gn_tex.outputs["Color"], gn_sep.inputs["Color"])
-        gnx = madd(gn_sep.outputs["Red"], 2.0, -1.0)
-        gny = madd(gn_sep.outputs["Green"], -2.0, 1.0)
-        gnz = math_node("SQRT", math_node("MAXIMUM", math_node("SUBTRACT", 1.0, math_node("ADD", math_node("MULTIPLY", gnx, gnx), math_node("MULTIPLY", gny, gny))), 0.0))
-        gn_col = nodes.new("ShaderNodeCombineColor")
-        links.new(madd(gnx, 0.5, 0.5), gn_col.inputs["Red"])
-        links.new(madd(gny, 0.5, 0.5), gn_col.inputs["Green"])
-        links.new(madd(gnz, 0.5, 0.5), gn_col.inputs["Blue"])
-        gn_map = nodes.new("ShaderNodeNormalMap")
-        gn_map.space = "TANGENT"
-        gn_map.uv_map = uv1_name
-        gn_map.inputs["Strength"].default_value = 1.35
-        links.new(gn_col.outputs["Color"], gn_map.inputs["Color"])
-        glitter_normal = gn_map.outputs["Normal"]
-
-        def flake_layer(scale):
-            vor = nodes.new("ShaderNodeTexVoronoi")
-            vor.voronoi_dimensions = "2D"
-            vor.feature = "F1"
-            vor.distance = "EUCLIDEAN"
-            vor.inputs["Scale"].default_value = scale
-            links.new(sticker_uv, vor.inputs["Vector"])
-            vsep = nodes.new("ShaderNodeSeparateColor")
-            links.new(vor.outputs["Color"], vsep.inputs["Color"])
-            return map_smoothstep(vsep.outputs["Red"], 0.63, 0.92), vor
-
-        coarse, coarse_vor = flake_layer(45.0 * glitter_scale)
-        fine, _fine_vor = flake_layer(120.0 * glitter_scale)
-        grain = nodes.new("ShaderNodeTexNoise")
-        grain.inputs["Scale"].default_value = 260.0
-        grain.inputs["Detail"].default_value = 2.0
-        links.new(sticker_uv, grain.inputs["Vector"])
-        spark = math_node("MULTIPLY", glitter_mask, math_node("ADD", coarse, math_node("MULTIPLY", fine, 0.55)), clamp=True)
-        spark = math_node("MULTIPLY", spark, madd(grain.outputs["Fac"], 0.55, 0.45), clamp=True)
-
-        tint_rgba = (
-            min(0.95, 0.35 + color_tint[0] * 0.60),
-            min(0.95, 0.35 + color_tint[1] * 0.60),
-            min(0.95, 0.35 + color_tint[2] * 0.60),
-            1.0,
-        )
-        sticker_rgb = mix_color(sticker_rgb, tint_rgba, math_node("MULTIPLY", spark, 0.95))
-        sticker_rough_eff = mix_float(sticker_rough, 0.03, math_node("MULTIPLY", spark, 0.95))
-        sticker_metal = mix_float(sticker_metal, 1.0, math_node("MULTIPLY", spark, 0.95))
-
-        gl_mix = nodes.new("ShaderNodeMix")
-        gl_mix.data_type = "VECTOR"
-        gl_mix.clamp_factor = True
-        links.new(math_node("MULTIPLY", spark, 0.95), gl_mix.inputs["Factor"])
-        links.new(sticker_normal, gl_mix.inputs["A"])
-        links.new(glitter_normal, gl_mix.inputs["B"])
-        gl_norm = nodes.new("ShaderNodeVectorMath")
-        gl_norm.operation = "NORMALIZE"
-        links.new(gl_mix.outputs["Result"], gl_norm.inputs[0])
-        gl_bump = nodes.new("ShaderNodeBump")
-        gl_bump.inputs["Strength"].default_value = 0.8
-        links.new(coarse_vor.outputs["Distance"], gl_bump.inputs["Height"])
-        links.new(gl_norm.outputs["Vector"], gl_bump.inputs["Normal"])
-        sticker_normal = gl_bump.outputs["Normal"]
-
-    # 6. Holographic SFX (view-dependent g_tHoloMask -> g_tHoloSpectrum).
-    # Lenticular stickers use the same textures but blend two spectrum frames
-    # half a spectrum apart and add a ribbed lens bump, so the image flips as
-    # the viewing angle crosses the surface.
-    if (is_holo or is_lenticular) and sfx_mask_img is not None and holo_spec_img is not None:
+    # ------------------------------------------------------------------
+    # 5. SFX mask: R = holo mask, G = spectrum U phase, B = spectrum V,
+    #    A = 1 - glitter coverage (inverted when the vmat was compiled)
+    # ------------------------------------------------------------------
+    sfx_sep = None
+    sfx_smooth = None
+    glitter_amount = None
+    holo_mask = None
+    holo_phase = None
+    holo_v = None
+    if sfx_mask_img is not None and (is_holo or is_glitter or foil_uses_glitter):
         sfx_tex = nodes.new("ShaderNodeTexImage")
         sfx_tex.image = sfx_mask_img
         sfx_tex.extension = "EXTEND"
+        sfx_tex.interpolation = "Linear"
         links.new(sticker_uv, sfx_tex.inputs["Vector"])
+        sfx_pt = nodes.new("ShaderNodeTexImage")
+        sfx_pt.image = sfx_mask_img
+        sfx_pt.extension = "EXTEND"
+        sfx_pt.interpolation = "Closest"
+        links.new(sticker_uv, sfx_pt.inputs["Vector"])
+        sfx_smooth = sfx_pt.outputs["Alpha"]
+        sfx_rgb = mix_color(sfx_pt.outputs["Color"], sfx_tex.outputs["Color"], sfx_smooth)
         sfx_sep = nodes.new("ShaderNodeSeparateColor")
-        links.new(sfx_tex.outputs["Color"], sfx_sep.inputs["Color"])
+        links.new(sfx_rgb, sfx_sep.inputs["Color"])
         holo_mask = sfx_sep.outputs["Red"]
-        holo_phase_u = sfx_sep.outputs["Green"]
+        holo_phase = sfx_sep.outputs["Green"]
         holo_v = sfx_sep.outputs["Blue"]
+        glitter_amount = math_node("SUBTRACT", 1.0, sfx_tex.outputs["Alpha"])
 
-        geom = nodes.new("ShaderNodeNewGeometry")
-        vdotn = nodes.new("ShaderNodeVectorMath")
-        vdotn.operation = "DOT_PRODUCT"
-        links.new(geom.outputs["Incoming"], vdotn.inputs[0])
-        links.new(geom.outputs["Normal"], vdotn.inputs[1])
-        vdotl = nodes.new("ShaderNodeVectorMath")
-        vdotl.operation = "DOT_PRODUCT"
-        links.new(geom.outputs["Incoming"], vdotl.inputs[0])
-        vdotl.inputs[1].default_value = (0.76, 0.38, 0.52)
-        layer = nodes.new("ShaderNodeLayerWeight")
-        layer.inputs["Blend"].default_value = 0.5
-        facing = layer.outputs["Facing"]
+    metal_flag = 1.0 if is_metallic else 0.0
+    if is_glitter and glitter_amount is not None:
+        metal_factor = math_node("MAXIMUM", math_node("MULTIPLY", glitter_amount, stickers_mod.GLITTER_METALLIC), metal_flag)
+    else:
+        metal_factor = metal_flag
+    if foil_uses_glitter and glitter_amount is not None:
+        metal_factor = math_node("MAXIMUM", metal_factor, glitter_amount)
+    metal_factor_socket = metal_factor if not isinstance(metal_factor, float) else None
 
-        spec_v = math_node("ADD", holo_v, 0.0, clamp=clamp_spec_v)
-        spec_v_bl = math_node("SUBTRACT", 1.0, spec_v)
-
-        def spectrum_sample(phase_socket):
-            comb = nodes.new("ShaderNodeCombineXYZ")
-            links.new(phase_socket, comb.inputs["X"])
-            links.new(spec_v_bl, comb.inputs["Y"])
-            tex = nodes.new("ShaderNodeTexImage")
-            tex.image = holo_spec_img
-            tex.extension = "REPEAT"
-            links.new(comb.outputs["Vector"], tex.inputs["Vector"])
-            return tex.outputs["Color"]
-
-        if is_lenticular:
-            shift = math_node("ADD", math_node("ADD", math_node("MULTIPLY", vdotn.outputs["Value"], 2.2), math_node("MULTIPLY", facing, 0.8)), math_node("MULTIPLY", vdotl.outputs["Value"], 1.2))
-            phase_a = math_node("FRACT", math_node("ADD", holo_phase_u, shift))
-            phase_b = math_node("FRACT", math_node("ADD", phase_a, 0.5))
-            parallax = math_node("MULTIPLY", math_node("SUBTRACT", vdotn.outputs["Value"], 0.5), 0.02)
-            frame_a = math_node("ADD", phase_a, parallax)
-            frame_b = math_node("ADD", phase_b, parallax)
-            flip = map_smoothstep(facing, 0.3, 0.7)
-            holo_col = mix_color(spectrum_sample(frame_a), spectrum_sample(frame_b), flip)
+    # ------------------------------------------------------------------
+    # 6. Automatic PBR Color Fitting (g_bAutomaticPBRColorFittingSticker0)
+    # ------------------------------------------------------------------
+    def fit_albedo(albedo_socket, metallic, tint, tint_sat, boost, legacy, automatic):
+        tinted = mix_color((1.0, 1.0, 1.0, 1.0), (tint[0], tint[1], tint[2], 1.0), metallic)
+        if not automatic:
+            if not is_metallic:
+                return albedo_socket
+            gray = splat(luma_of(albedo_socket))
+            tone = mix_color(albedo_socket, gray, float(tint_sat))
+            result = vmath("MULTIPLY", tone, tint)
+            if legacy:
+                result = vscale(result, boost)
+            return result
+        sat_fac = math_node("MULTIPLY", metallic, float(tint_sat)) if not isinstance(metallic, float) else metallic * float(tint_sat)
+        if legacy:
+            gray = splat(luma_of(albedo_socket))
+            mixed = mix_color(albedo_socket, gray, sat_fac)
+            work = clamp_vector(vmath("MULTIPLY", mixed, tinted))
+            source = work
         else:
-            shift = math_node("ADD", math_node("ADD", math_node("MULTIPLY", vdotn.outputs["Value"], 1.6), math_node("MULTIPLY", facing, 0.45)), math_node("MULTIPLY", vdotl.outputs["Value"], 1.2))
-            holo_col = spectrum_sample(math_node("FRACT", math_node("ADD", holo_phase_u, shift)))
+            scaled = vmath("MULTIPLY", tinted, albedo_socket)
+            work = mix_color(scaled, tinted, sat_fac)
+            source = albedo_socket
+        # direction = normalize(max(0.0003, work)) * 1.06
+        direction = vscale(vmath("NORMALIZE", vmath("MAXIMUM", work, 0.0003)), 1.06)
+        l_dir = luma_of(direction)
+        # dark_l = luma(saturate(source * boost))
+        source_boost = vscale(source, boost)
+        dark_l = luma_of(clamp_vector(source_boost))
+        src_xyz = separate_xyz(source)
+        maximum = math_node("MAXIMUM", math_node("MAXIMUM", src_xyz["X"], src_xyz["Y"]), src_xyz["Z"])
+        exponent = math_node("POWER", math_node("MULTIPLY", maximum, boost), stickers_mod.ALBEDO_LEVELS[1], clamp=True)
+        dark_mix = math_node("SUBTRACT", 1.0, map_smoothstep(dark_l, 0.0156, 0.55))
+        metallic_levels = mix_color(
+            (stickers_mod.METALLIC_ALBEDO_LEVELS + (1.0,)),
+            (stickers_mod.DARK_METALLIC_ALBEDO_LEVELS + (1.0,)),
+            dark_mix,
+        )
+        levels = mix_color((stickers_mod.ALBEDO_LEVELS + (1.0,)), metallic_levels, metallic)
+        lv_xyz = separate_xyz(levels)
+        lx = lv_xyz["X"]
+        lz = lv_xyz["Z"]
+        base_x = mix_float(stickers_mod.ALBEDO_LEVELS[0], stickers_mod.DARK_METALLIC_ALBEDO_LEVELS[0], metallic)
+        k1 = math_node("DIVIDE", math_node("MULTIPLY", base_x, stickers_mod.BASE_GAIN), l_dir)
+        term1 = vscale(direction, k1)
+        term2 = vscale(direction, mix_float(lx, lz, exponent))
+        fit = vmath("MAXIMUM", term1, term2)
+        extra = vmath("MINIMUM", vmath("ADD", fit, splat(dark_l)), splat(lz))
+        boost_weight = max(0.0, boost - 1.0) / stickers_mod.COLOR_BOOST_FACTOR
+        inner = mix_color(fit, extra, boost_weight)
+        weight = math_node("POWER", map_smoothstep(dark_l, 0.0003, base_x), 0.5)
+        return mix_color(splat(base_x), inner, weight)
 
-        holo_hsv = nodes.new("ShaderNodeHueSaturation")
-        holo_hsv.inputs["Saturation"].default_value = min(2.0, 1.15 * sfx_boost)
-        holo_hsv.inputs["Value"].default_value = min(1.4, 0.95 * sfx_boost)
-        links.new(holo_col, holo_hsv.inputs["Color"])
+    fitted_albedo = fit_albedo(
+        albedo_raw,
+        metal_factor_socket if metal_factor_socket is not None else float(metal_factor),
+        color_tint,
+        tint_saturate,
+        color_boost,
+        legacy_tint,
+        automatic_pbr,
+    )
 
-        holo_weight = math_node("MULTIPLY", holo_mask, madd(facing, 0.45, 0.55), clamp=True)
-        holo_weight = math_node("MULTIPLY", holo_weight, min(1.5, 0.7 + 0.3 * sfx_boost), clamp=True)
-        sticker_rgb = mix_color(sticker_rgb, holo_hsv.outputs["Color"], holo_weight)
-        sticker_metal = mix_float(sticker_metal, 1.0, math_node("MULTIPLY", holo_weight, 0.85))
-        sticker_rough_eff = mix_float(sticker_rough_eff, 0.1, math_node("MULTIPLY", holo_weight, 0.9))
+    # Self-illum emission (g_bSelfIllumSticker0): fitted albedo * mask * 2
+    if self_illum:
+        self_emission = vscale(vmath("MULTIPLY", fitted_albedo, splat(selfillum_mask)), 2.0)
+    else:
+        self_emission = ZERO
 
-        if is_lenticular:
-            wave = nodes.new("ShaderNodeTexWave")
-            wave.wave_type = "BANDS"
-            wave.bands_direction = "X"
-            wave.inputs["Scale"].default_value = 130.0
-            wave.inputs["Distortion"].default_value = 0.6
-            wave.inputs["Detail"].default_value = 1.0
-            links.new(sticker_uv, wave.inputs["Vector"])
-            lens_bump = nodes.new("ShaderNodeBump")
-            lens_bump.inputs["Strength"].default_value = 0.06
-            links.new(wave.outputs["Fac"], lens_bump.inputs["Height"])
-            links.new(sticker_normal, lens_bump.inputs["Normal"])
-            sticker_normal = lens_bump.outputs["Normal"]
+    # ------------------------------------------------------------------
+    # 7. Holographic / Lenticular spectrum (g_tHoloSpectrumSticker0)
+    #    U = mask.G + dot(V, N) + dot(V, L), V = mask.B
+    # ------------------------------------------------------------------
+    geom = nodes.new("ShaderNodeNewGeometry")
 
-    # 7. Exact CS2 Scrape / Wear Math with Paper Backing Reveal
+    def fit_holo(spectrum):
+        luma_v = luma_of(clamp_vector(vscale(spectrum, sfx_boost)))
+        direction = vscale(vmath("NORMALIZE", vmath("MAXIMUM", spectrum, 0.0003)), 1.06)
+        l_dir = luma_of(direction)
+        sp_xyz = separate_xyz(spectrum)
+        maximum = math_node("MAXIMUM", math_node("MAXIMUM", sp_xyz["X"], sp_xyz["Y"]), sp_xyz["Z"])
+        exponent = math_node("POWER", math_node("MULTIPLY", maximum, sfx_boost), stickers_mod.HOLO_ALBEDO_LEVELS[1], clamp=True)
+        k1 = math_node("DIVIDE", stickers_mod.HOLO_ALBEDO_LEVELS[0] * stickers_mod.BASE_GAIN, l_dir)
+        term1 = vscale(direction, k1)
+        term2 = vscale(direction, mix_float(stickers_mod.HOLO_ALBEDO_LEVELS[0], stickers_mod.HOLO_ALBEDO_LEVELS[2], exponent))
+        fit = vmath("MAXIMUM", term1, term2)
+        extra = vmath("MINIMUM", vmath("ADD", fit, splat(math_node("MULTIPLY", luma_v, sfx_boost))), splat(stickers_mod.HOLO_ALBEDO_LEVELS[2]))
+        inner = mix_color(fit, extra, max(0.0, sfx_boost - 1.0) / stickers_mod.COLOR_BOOST_FACTOR)
+        weight = math_node("POWER", map_smoothstep(luma_v, 0.0003, stickers_mod.HOLO_ALBEDO_LEVELS[0]), 0.5)
+        return mix_color(splat(stickers_mod.HOLO_ALBEDO_LEVELS[0]), inner, weight)
+
+    if is_holo and sfx_sep is not None and holo_spec_img is not None:
+        v_dot_n = vvalue("DOT_PRODUCT", geom.outputs["Incoming"], geom.outputs["Normal"])
+        v_dot_l = vvalue("DOT_PRODUCT", geom.outputs["Incoming"], stickers_mod.HOLO_LIGHT_DIR)
+        phase_u = math_node("ADD", math_node("ADD", holo_phase, v_dot_n), v_dot_l)
+        if clamp_spec_v:
+            tex_h = int(holo_spec_img.size[1]) if len(holo_spec_img.size) > 1 and holo_spec_img.size[1] > 0 else 256
+            eps_v = 0.5 / float(tex_h)
+            phase_v = math_node("MINIMUM", math_node("MAXIMUM", holo_v, eps_v), 1.0 - eps_v)
+        else:
+            phase_v = holo_v
+        spec_uv = combine_xyz(phase_u, math_node("SUBTRACT", 1.0, phase_v), 0.0)
+        spec_tex = nodes.new("ShaderNodeTexImage")
+        spec_tex.image = holo_spec_img
+        spec_tex.extension = "REPEAT"
+        spec_tex.interpolation = "Linear"
+        links.new(spec_uv, spec_tex.inputs["Vector"])
+        spec_pt = nodes.new("ShaderNodeTexImage")
+        spec_pt.image = holo_spec_img
+        spec_pt.extension = "REPEAT"
+        spec_pt.interpolation = "Closest"
+        links.new(spec_uv, spec_pt.inputs["Vector"])
+        spec_col = (
+            mix_color(spec_pt.outputs["Color"], spec_tex.outputs["Color"], sfx_smooth)
+            if sfx_smooth is not None
+            else spec_tex.outputs["Color"]
+        )
+        holo_fit = fit_holo(spec_col) if automatic_pbr else spec_col
+        albedo_shaded = mix_color(fitted_albedo, holo_fit, holo_mask)
+        metal_after = math_node("MULTIPLY", metal_factor, math_node("SUBTRACT", 1.0, holo_mask))
+    else:
+        albedo_shaded = fitted_albedo
+        metal_after = metal_factor
+
+    # ------------------------------------------------------------------
+    # 8. CS2 glitter micro-flakes (additive, view-dependent emission)
+    # ------------------------------------------------------------------
+    glitter_emission = None
+    glint_perturb = None
+    if is_glitter and sfx_sep is not None and glitter_normal_img is not None and glitter_amount is not None:
+        tile = glitter_scale * stickers_mod.GLITTER_TILE_SCALE
+        # Source2 samples g_tGlitterNormalSticker0 at uv*G (point) and (uv+0.5)*G (trilinear).
+        # Blender's image V is bottom-up, so V = 1 - v_source * G keeps the pattern aligned.
+        uv_a = combine_xyz(math_node("MULTIPLY", su_c, tile), math_node("SUBTRACT", 1.0, math_node("MULTIPLY", sv_c, tile)), 0.0)
+        uv_b = combine_xyz(
+            math_node("MULTIPLY", math_node("ADD", su_c, 0.5), tile),
+            math_node("SUBTRACT", 1.0, math_node("MULTIPLY", math_node("ADD", sv_c, 0.5), tile)),
+            0.0,
+        )
+
+        def glitter_sample(uv_socket, interpolation):
+            tex = nodes.new("ShaderNodeTexImage")
+            tex.image = glitter_normal_img
+            tex.interpolation = interpolation
+            tex.extension = "REPEAT"
+            links.new(uv_socket, tex.inputs["Vector"])
+            return tex
+
+        def glitter_spark(sine_vec):
+            # neg = saturate(-s); low = saturate(0.15 - s); hi = max(0, s - 0.99) * 100
+            neg = vmath("MINIMUM", vmath("MAXIMUM", vscale(sine_vec, -1.0), ZERO), ONE)
+            neg4 = math_node("POWER", luma_of(neg), 4.0)
+            low = vmath("MINIMUM", vmath("MAXIMUM", vmath("SUBTRACT", 0.15, sine_vec), ZERO), ONE)
+            dot_low = math_node("MULTIPLY", luma_of(low), 0.25)
+            base_scalar = math_node("ADD", neg4, dot_low)
+            hi = vscale(vmath("MAXIMUM", vmath("SUBTRACT", sine_vec, 0.99), ZERO), 100.0)
+            hi_xyz = separate_xyz(hi)
+            hi_yzx = combine_xyz(hi_xyz["Y"], hi_xyz["Z"], hi_xyz["X"])
+            hi4 = vmath("POWER", hi_yzx, 4.0)
+            term3 = vscale(vmath("ADD", hi, hi4), 3.0)  # (hi + hi.yzx^4) * 4 * 0.75
+            return vmath("ADD", term3, splat(base_scalar))
+
+        def glitter_flakes(tex):
+            sep = nodes.new("ShaderNodeSeparateColor")
+            links.new(tex.outputs["Color"], sep.inputs["Color"])
+            gx = math_node("SUBTRACT", math_node("ADD", sep.outputs["Red"], sep.outputs["Green"]), 1.00392162799835205)
+            # Glitter normals are NOT y-negated in CS2, so in Blender's +V tangent frame y = G - R.
+            gy = math_node("SUBTRACT", sep.outputs["Green"], sep.outputs["Red"])
+            gz = math_node("SUBTRACT", math_node("SUBTRACT", 1.0, math_node("ABSOLUTE", gx)), math_node("ABSOLUTE", gy))
+            n = vmath("NORMALIZE", combine_xyz(gx, gy, gz))
+            n_z = separate_xyz(n)["Z"]
+            facet_ts = vscale(n, n_z)  # n * n.z
+            facet = tangent_normal_map(encode_normal(facet_ts), uv1_name)
+            reflected = vmath("REFLECT", geom.outputs["Incoming"], facet)
+            sine = vmath("SINE", vscale(reflected, 12.0))
+            spark = vmath("MULTIPLY", glitter_spark(sine), splat(tex.outputs["Alpha"]))
+            return spark, n
+
+        flake_a, glint_n = glitter_flakes(glitter_sample(uv_a, "Closest"))
+        flake_b, _ = glitter_flakes(glitter_sample(uv_b, "Linear"))
+        spark = vmath("MAXIMUM", flake_a, flake_b)
+        # Glitter emission = spark * fitted dielectric albedo * sfxBoost * (1 - sfx.A)
+        glitter_base = fit_albedo(albedo_raw, 0.0, (1.0, 1.0, 1.0), 0.0, 1.0, False, automatic_pbr)
+        glitter_emission = vscale(vscale(vmath("MULTIPLY", spark, glitter_base), sfx_boost), glitter_amount)
+        # CS2 nudges the surface normal xy by the facet normal (0.04 * glitter coverage).
+        glint_xyz = separate_xyz(glint_n)
+        glint_perturb = vscale(combine_xyz(glint_xyz["X"], glint_xyz["Y"], 0.0), math_node("MULTIPLY", glitter_amount, 0.04))
+
+    # Sticker tangent normal (+ glitter facet perturbation) -> world space via UV1 tangents
+    ts_normal = vmath("ADD", sticker_ts, glint_perturb) if glint_perturb is not None else sticker_ts
+    ts_normal = vmath("NORMALIZE", ts_normal)
+    sticker_normal = tangent_normal_map(encode_normal(ts_normal), uv1_name)
+
+    # ------------------------------------------------------------------
+    # 9. Exact CS2 scrape / wear math with paper backing reveal
+    # ------------------------------------------------------------------
     wear_in = gin.outputs["Wear"]
     has_wear = math_node("GREATER_THAN", wear_in, 0.0001)
 
@@ -621,9 +804,10 @@ def build_sticker_layer_nodegroup(
     scr_inv = math_node("SUBTRACT", 1.0, scr_min)
     scr_mask = mix_float(scr_inv, math_node("MULTIPLY", scr_inv, 0.5), wear_in)
 
+    # eff_wear = saturate(wear + 2*(cavity - 0.5)*smoothstep(1, 0.85, wear)*wear)
     inv_ss = math_node("SUBTRACT", 1.0, map_smoothstep(wear_in, 0.85, 1.0))
     cav_delta = math_node("MULTIPLY", math_node("MULTIPLY", math_node("SUBTRACT", sticker_cavity, 0.5), 2.0), inv_ss)
-    eff_wear = math_node("ADD", mix_float(wear_in, math_node("ADD", wear_in, cav_delta), wear_in), 0.0, clamp=True)
+    eff_wear = math_node("ADD", wear_in, math_node("MULTIPLY", cav_delta, wear_in), clamp=True)
 
     mask_remap = math_node("MULTIPLY", math_node("SUBTRACT", wear_mask, 0.078431375), 1.08510637, clamp=True)
     bias_x = float(wear_bias[0])
@@ -631,51 +815,42 @@ def build_sticker_layer_nodegroup(
     mask_pow = math_node("POWER", mask_remap, bias_x * bias_x)
     wear_thresh = math_node("SUBTRACT", eff_wear, mask_pow, clamp=True)
 
-    rgb_worn = sticker_rgb
+    rgb_worn = albedo_shaded
     if paper_backing:
         paper_thresh = math_node("ADD", math_node("MULTIPLY", wear_thresh, 2.0, clamp=True), math_node("MULTIPLY", bias_y, eff_wear))
         paper_hi = math_node("ADD", paper_thresh, 0.1)
         paper_fac = map_smoothstep(scr_mask, paper_thresh, paper_hi)
         paper_lum = mix_float(0.7, math_node("ADD", 0.2, math_node("MULTIPLY", 0.4, scr_mask)), eff_wear)
-        paper_col_n = nodes.new("ShaderNodeCombineColor")
-        links.new(paper_lum, paper_col_n.inputs["Red"])
-        links.new(paper_lum, paper_col_n.inputs["Green"])
-        links.new(paper_lum, paper_col_n.inputs["Blue"])
-        rgb_worn = mix_color(paper_col_n.outputs["Color"], sticker_rgb, paper_fac)
+        rgb_worn = mix_color(splat(paper_lum), albedo_shaded, paper_fac)
 
-    if paper_backing:
-        peel_bias = 0.5
-    else:
-        peel_bias = ((bias_y * (0.5 if bias_y > 0.0 else 0.25)) + 0.5) * 0.5
+    peel_bias = 0.5 if paper_backing else ((bias_y * (0.5 if bias_y > 0.0 else 0.25)) + 0.5) * 0.5
     peel_thresh = math_node("SUBTRACT", math_node("MULTIPLY", wear_thresh, 1.0 + peel_bias), peel_bias, clamp=True)
     peel_hi = math_node("ADD", peel_thresh, 0.1)
     peel_alpha = map_smoothstep(scr_mask, peel_thresh, peel_hi)
 
-    scr_rgb_n = nodes.new("ShaderNodeCombineColor")
-    links.new(scr_mask, scr_rgb_n.inputs["Red"])
-    links.new(scr_mask, scr_rgb_n.inputs["Green"])
-    links.new(scr_mask, scr_rgb_n.inputs["Blue"])
+    scr_rgb_socket = splat(scr_mask)
     rgb_darkened = mix_color(
         rgb_worn,
-        mix_color(rgb_worn, scr_rgb_n.outputs["Color"], 1.0, blend="MULTIPLY"),
+        vmath("MULTIPLY", rgb_worn, scr_rgb_socket),
         math_node("MULTIPLY", eff_wear, 0.3),
     )
-
-    final_rgb = mix_color(sticker_rgb, rgb_darkened, has_wear)
+    final_rgb = mix_color(albedo_shaded, rgb_darkened, has_wear)
     final_alpha = math_node("MULTIPLY", base_alpha, mix_float(1.0, peel_alpha, has_wear))
 
-    if (not is_metallic) and (not preserve_rough):
+    if not is_metallic and not preserve_rough:
         rough_thresh = map_smoothstep(eff_wear, 0.0, 0.35)
-        is_scratched_rough = math_node("LESS_THAN", scr_mask, rough_thresh)
-        worn_rough = mix_float(sticker_rough_eff, 0.8, is_scratched_rough)
-        final_rough = mix_float(sticker_rough_eff, worn_rough, has_wear)
+        is_scratched = math_node("LESS_THAN", scr_mask, rough_thresh)
+        worn_rough = mix_float(sticker_rough, 0.8, is_scratched)
+        final_rough = mix_float(sticker_rough, worn_rough, has_wear)
     else:
-        final_rough = sticker_rough_eff
+        final_rough = sticker_rough
 
-    # 8. Composite onto weapon base material sockets
+    # ------------------------------------------------------------------
+    # 10. Composite sticker surface + emission over the weapon base
+    # ------------------------------------------------------------------
     out_color = mix_color(gin.outputs["Base Color"], final_rgb, final_alpha)
     out_rough = mix_float(gin.outputs["Base Roughness"], final_rough, final_alpha)
-    out_metal = mix_float(gin.outputs["Base Metallic"], sticker_metal, final_alpha)
+    out_metal = mix_float(gin.outputs["Base Metallic"], metal_after, final_alpha)
 
     nrm_mix = nodes.new("ShaderNodeMix")
     nrm_mix.data_type = "VECTOR"
@@ -683,24 +858,25 @@ def build_sticker_layer_nodegroup(
     links.new(final_alpha, nrm_mix.inputs["Factor"])
     links.new(gin.outputs["Base Normal"], nrm_mix.inputs["A"])
     links.new(sticker_normal, nrm_mix.inputs["B"])
-    nrm_norm = nodes.new("ShaderNodeVectorMath")
-    nrm_norm.operation = "NORMALIZE"
-    links.new(nrm_mix.outputs["Result"], nrm_norm.inputs[0])
+    out_normal = vmath("NORMALIZE", nrm_mix.outputs["Result"])
 
     out_alpha = math_node("MAXIMUM", gin.outputs["Base Alpha"], final_alpha)
-    # A sticker sits on top of the finish, so it covers the pearl coat and film beneath.
     inverse_alpha = math_node("SUBTRACT", 1.0, final_alpha)
     out_coat = math_node("MULTIPLY", gin.outputs["Base Coat Weight"], inverse_alpha, clamp=True)
     out_film = math_node("MULTIPLY", gin.outputs["Base Thin Film"], inverse_alpha)
 
+    sticker_emission = self_emission if glitter_emission is None else vmath("ADD", self_emission, glitter_emission)
+    out_emission = mix_color(gin.outputs["Base Emission"], sticker_emission, final_alpha)
+
     links.new(out_color, gout.inputs["Color"])
     links.new(out_rough, gout.inputs["Roughness"])
     links.new(out_metal, gout.inputs["Metallic"])
-    links.new(nrm_norm.outputs["Vector"], gout.inputs["Normal"])
+    links.new(out_normal, gout.inputs["Normal"])
     links.new(out_alpha, gout.inputs["Alpha"])
     links.new(out_coat, gout.inputs["Coat Weight"])
     links.new(gin.outputs["Base Coat Tint"], gout.inputs["Coat Tint"])
     links.new(out_film, gout.inputs["Thin Film Thickness"])
+    links.new(out_emission, gout.inputs["Emission"])
     return ng
 
 
@@ -750,11 +926,12 @@ def _rebuild_body_stickers(
         if not spec["albedo"]:
             raise RuntimeError(f"Sticker '{item.label or item.material}' has no albedo texture.")
         alb_img = _load_image_packed(session.texture(spec["albedo"], raw=False), colorspace="sRGB", channel_packed=True)
-        nrm_img = _load_image_packed(session.texture(spec["normal_roughness"], raw=False), colorspace="Non-Color", channel_packed=True)
+        # Raw RGBA: RG = HemiOct tangent normal, B = roughness, A = self-illum mask.
+        nrm_img = _load_image_packed(session.texture(spec["normal_roughness"], raw=True), colorspace="Non-Color", channel_packed=True)
         sfx_img = None
         holo_img = None
         glitter_img = None
-        if spec["is_holo"] or spec["is_lenticular"] or spec["is_glitter"]:
+        if spec["is_holo"] or spec["is_lenticular"] or spec["is_glitter"] or spec["foil_uses_glitter_mask"]:
             sfx_img = _load_image_packed(session.texture(spec["sfx_mask"], raw=True), colorspace="Non-Color", channel_packed=True)
         if spec["is_holo"] or spec["is_lenticular"]:
             holo_img = _load_image_packed(session.texture(spec["holo_spectrum"], raw=False), colorspace="sRGB", channel_packed=True)
@@ -813,6 +990,7 @@ def _rebuild_body_stickers(
         cur_coat = upstream("Coat Weight") if "Coat Weight" in bsdf.inputs else None
         cur_coat_tint = upstream("Coat Tint") if "Coat Tint" in bsdf.inputs else None
         cur_film = upstream("Thin Film Thickness") if "Thin Film Thickness" in bsdf.inputs else None
+        cur_emission = upstream("Emission Color") if "Emission Color" in bsdf.inputs else None
 
         if is_gap:
             for link in list(bsdf.inputs["Alpha"].links):
@@ -876,6 +1054,10 @@ def _rebuild_body_stickers(
                 tree.links.new(cur_film, gnode.inputs["Base Thin Film"])
             elif "Thin Film Thickness" in bsdf.inputs:
                 gnode.inputs["Base Thin Film"].default_value = float(bsdf.inputs["Thin Film Thickness"].default_value)
+            if cur_emission is not None:
+                tree.links.new(cur_emission, gnode.inputs["Base Emission"])
+            else:
+                gnode.inputs["Base Emission"].default_value = (0.0, 0.0, 0.0, 1.0)
 
             cur_color = gnode.outputs["Color"]
             cur_rough = gnode.outputs["Roughness"]
@@ -885,6 +1067,7 @@ def _rebuild_body_stickers(
             cur_coat = gnode.outputs["Coat Weight"]
             cur_coat_tint = gnode.outputs["Coat Tint"]
             cur_film = gnode.outputs["Thin Film Thickness"]
+            cur_emission = gnode.outputs["Emission"]
 
         for sname in ("Base Color", "Roughness", "Metallic", "Normal"):
             for link in list(bsdf.inputs[sname].links):
@@ -905,6 +1088,14 @@ def _rebuild_body_stickers(
             for link in list(bsdf.inputs["Thin Film Thickness"].links):
                 tree.links.remove(link)
             tree.links.new(cur_film, bsdf.inputs["Thin Film Thickness"])
+        if "Emission Color" in bsdf.inputs and cur_emission is not None:
+            # Sticker glitter sparkle and self-illum ride on Principled emission.
+            if bsdf.inputs["Emission Color"].links:
+                for link in list(bsdf.inputs["Emission Color"].links):
+                    tree.links.remove(link)
+            tree.links.new(cur_emission, bsdf.inputs["Emission Color"])
+            if "Emission Strength" in bsdf.inputs and not bsdf.inputs["Emission Strength"].links:
+                bsdf.inputs["Emission Strength"].default_value = 1.0
         if is_gap and cur_alpha is not None:
             tree.links.new(cur_alpha, bsdf.inputs["Alpha"])
 

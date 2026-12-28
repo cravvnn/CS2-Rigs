@@ -33,9 +33,34 @@ DEFAULT_HOLO_MASK = "materials/default/stickers/default_holomask_tga_daef1ed1.vt
 DEFAULT_NORMAL_ROUGHNESS = "materials/default/default_normal_tga_4c6e7391.vtex"
 DEFAULT_GLITTER_NORMAL = "materials/default/stickers/squares_glitter_normal_tga_25145674.vtex"
 GLITTER_SCALE_MIN = 0.05
-GLITTER_SCALE_MAX = 8.0
+GLITTER_SCALE_MAX = 2.0  # g_flGlitterScaleSticker0 is a 0..2 slider in csgo_weapon_sticker.vfx
+GLITTER_TILE_SCALE = 1.75  # PC shader multiplier on g_flGlitterScaleSticker0
+GLITTER_METALLIC = 0.5  # glitter coverage contributes 0.5 metallic factor in CS2
 SFX_BOOST_MIN = 0.0
-SFX_BOOST_MAX = 4.0
+SFX_BOOST_MAX = 64.0  # g_flSfxColorBoostSticker0 is a 0..64 slider
+COLOR_BOOST_MIN = 0.0
+COLOR_BOOST_MAX = 64.0
+COLOR_BOOST_FACTOR = 63.0
+
+# Luma weights used throughout Valve's sticker shader (csgo_weapon_sticker.vfx).
+LUMA = (0.2125, 0.7154, 0.0721)
+# Direction of the primary light used by the holographic spectrum phase
+# (PerViewLightingConstantBufferGpu_t._m16.xyz in csgo_weapon_vulkan_50_ps.glsl).
+HOLO_LIGHT_DIR = (0.38, -0.55, 0.74)
+
+
+def _albedo_levels(dark: float, saturation: float, gain: float) -> tuple[float, float, float]:
+    """Decode the VFX `Expression(float3(-d, -1.4427*log(1-s), 2-g))` albedo level triple."""
+    return (float(dark), -1.4427 * math.log(1.0 - saturation), 2.0 - gain)
+
+
+# Albedo calibration triples from csgo_weapon_sticker.vfx (g_v*AlbedoLevels).
+ALBEDO_LEVELS = _albedo_levels(0.045, 0.4, 1.15)  # (0.045, 0.7369, 0.85) paper/holo/glitter
+DARK_METALLIC_ALBEDO_LEVELS = _albedo_levels(0.1, 0.4, 1.08)  # (0.1, 0.7369, 0.92) dark foil pixels
+HOLO_ALBEDO_LEVELS = _albedo_levels(0.05, 0.35, 1.15)  # (0.05, 0.6215, 0.85) holo spectrum
+METALLIC_ALBEDO_LEVELS = _albedo_levels(0.45, 0.4, 1.08)  # (0.45, 0.7369, 0.92) foil/gold pixels
+ALBEDO_PIVOT = ALBEDO_LEVELS[0]  # 0.045: dark pixels are lifted to this floor
+BASE_GAIN = 1.732 / 1.06  # fixed 1.732/|dir| term after normalising and scaling by 1.06
 
 _GRAFFITI_MARKERS = ("spray_", "_graffiti")
 _KEYVALUE_TEXT_RE = re.compile(r'm_keyValueText\s*=\s*"""(.*?)"""', re.S)
@@ -583,6 +608,135 @@ def _sticker_number(values: dict, name: str, default: float) -> float:
         return float(default)
 
 
+def srgb_to_linear(value: float) -> float:
+    """The sRGB-to-linear transfer function the VFX `SrgbGammaToLinear` expression applies."""
+    v = min(max(float(value), 0.0), 1.0)
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+
+def linear_color(rgb) -> tuple[float, float, float]:
+    """A sticker material's sRGB color tint as the linear RGB the shader actually receives."""
+    values = list(rgb)[:3]
+    while len(values) < 3:
+        values.append(1.0)
+    return tuple(srgb_to_linear(channel) for channel in values)
+
+
+def luma(rgb) -> float:
+    """Rec. 709 luma in Valve's sticker shader weights."""
+    return sum(channel * weight for channel, weight in zip(rgb, LUMA))
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return low if value < low else high if value > high else value
+
+
+def _smoothstep(edge0: float, edge1: float, value: float) -> float:
+    if edge0 == edge1:
+        return 0.0
+    t = _clamp((value - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _mix(a, b, factor: float):
+    if isinstance(a, (tuple, list)):
+        return tuple(x + (y - x) * factor for x, y in zip(a, b))
+    return a + (b - a) * factor
+
+
+def _scale(rgb, factor: float) -> tuple[float, float, float]:
+    return tuple(channel * factor for channel in rgb)
+
+
+def _fit_terms(work, base_x: float, levels, dark_luma: float, maximum: float, boost: float):
+    """Shared tail of CS2's Automatic PBR Color Fitting given the pre-tinted work color."""
+    raw = tuple(max(0.0003, channel) for channel in work)
+    length = math.sqrt(sum(channel * channel for channel in raw)) or 1.0
+    direction = tuple(channel / length * 1.06 for channel in raw)
+    l_dir = luma(direction) or 1.0
+    term1 = tuple(channel * base_x * BASE_GAIN / l_dir for channel in direction)
+    exponent = _clamp((max(maximum, 0.0) * boost) ** levels[1], 0.0, 1.0)
+    term2 = tuple(channel * _mix(levels[0], levels[2], exponent) for channel in direction)
+    fit = tuple(max(a, b) for a, b in zip(term1, term2))
+    extra = tuple(min(levels[2], channel + dark_luma) for channel in fit)
+    boost_weight = max(0.0, boost - 1.0) / COLOR_BOOST_FACTOR
+    inner = _mix(fit, extra, boost_weight)
+    weight = _smoothstep(0.0003, base_x, dark_luma) ** 0.5
+    return _mix((base_x, base_x, base_x), inner, weight)
+
+
+def pbr_fit_color(
+    albedo,
+    *,
+    metallic: float = 0.0,
+    tint=(1.0, 1.0, 1.0),
+    tint_saturate: float = 0.0,
+    color_boost: float = 1.0,
+    legacy: bool = False,
+    automatic: bool = True,
+) -> tuple[float, float, float]:
+    """Reference port of CS2's Automatic PBR Color Fitting (csgo_weapon_sticker.vfx).
+
+    `albedo` is the linear RGB read from the sticker texture, `tint` is already
+    linear (apply `linear_color` to the VFX's sRGB tint), `tint_saturate` is the
+    VFX-evaluated `1 - g_flTintSaturateSticker0`, and `metallic` is the sticker's
+    metallic factor (1 for foil/gold, 0.5 * glitter coverage for glitter).
+    """
+    rgb = tuple(max(0.0, float(channel)) for channel in list(albedo)[:3])
+    while len(rgb) < 3:
+        rgb = rgb + (0.0,)
+    m = _clamp(float(metallic), 0.0, 1.0)
+    boost = max(float(color_boost), 0.0)
+    if not automatic:
+        if m <= 0.0 and not legacy:
+            return rgb
+        gray = (luma(rgb),) * 3
+        sat = _clamp(float(tint_saturate), 0.0, 1.0)
+        result = tuple((a + (b - a) * sat) * t for a, b, t in zip(rgb, gray, list(tint)[:3]))
+        if legacy:
+            result = _scale(result, boost)
+        return result
+    tint_lin = tuple(1.0 + (float(t) - 1.0) * m for t in list(tint)[:3])
+    sat = _clamp(float(tint_saturate), 0.0, 1.0) * m
+    if legacy:
+        gray = (luma(rgb),) * 3
+        mixed = tuple(a + (b - a) * sat for a, b in zip(rgb, gray))
+        work = tuple(_clamp(c * t, 0.0, 1.0) for c, t in zip(mixed, tint_lin))
+        source = work
+    else:
+        work = tuple(t * (c * (1.0 - sat) + sat) for c, t in zip(rgb, tint_lin))
+        source = rgb
+    dark_luma = luma(tuple(_clamp(channel * boost, 0.0, 1.0) for channel in source))
+    maximum = max(source)
+    dark_mix = 1.0 - _smoothstep(0.0156, 0.55, dark_luma)
+    metal_levels = _mix(METALLIC_ALBEDO_LEVELS, DARK_METALLIC_ALBEDO_LEVELS, dark_mix)
+    levels = _mix(ALBEDO_LEVELS, metal_levels, m)
+    base_x = _mix(ALBEDO_LEVELS[0], DARK_METALLIC_ALBEDO_LEVELS[0], m)
+    return _fit_terms(work, base_x, levels, dark_luma, maximum, boost)
+
+
+def holo_fit_color(spectrum, *, sfx_boost: float = 1.0) -> tuple[float, float, float]:
+    """Reference port of CS2's holographic spectrum albedo fit (g_vHoloAlbedoLevels)."""
+    rgb = tuple(max(0.0, float(channel)) for channel in list(spectrum)[:3])
+    while len(rgb) < 3:
+        rgb = rgb + (0.0,)
+    boost = max(float(sfx_boost), 0.0)
+    luma_value = luma(tuple(_clamp(channel * boost, 0.0, 1.0) for channel in rgb))
+    raw = tuple(max(0.0003, channel) for channel in rgb)
+    length = math.sqrt(sum(channel * channel for channel in raw)) or 1.0
+    direction = tuple(channel / length * 1.06 for channel in raw)
+    l_dir = luma(direction) or 1.0
+    levels = HOLO_ALBEDO_LEVELS
+    term1 = tuple(channel * levels[0] * BASE_GAIN / l_dir for channel in direction)
+    exponent = _clamp((max(rgb) * boost) ** levels[1], 0.0, 1.0)
+    term2 = tuple(channel * _mix(levels[0], levels[2], exponent) for channel in direction)
+    fit = tuple(max(a, b) for a, b in zip(term1, term2))
+    extra = tuple(min(levels[2], channel + luma_value * boost) for channel in fit)
+    inner = _mix(fit, extra, max(0.0, boost - 1.0) / COLOR_BOOST_FACTOR)
+    weight = _smoothstep(0.0003, levels[0], luma_value) ** 0.5
+    return _mix((levels[0],) * 3, inner, weight)
+
+
 def sticker_finish_kind(spec: dict) -> str:
     """The sticker kind a parsed material behaves as.
 
@@ -638,10 +792,12 @@ def sticker_material_spec(vmat_values: dict, material: str = "", label: str = ""
         "legacy_tint_multiply": _sticker_flag(vmat_values, "g_bLegacyTintMultiplySticker0"),
         "foil_uses_glitter_mask": _sticker_flag(vmat_values, "g_bFoilUsingGlitterMaskSticker0"),
         "self_illum": _sticker_flag(vmat_values, "g_bSelfIllumSticker0"),
-        "color_tint": (float(tint[0]), float(tint[1]), float(tint[2])),
-        "color_boost": _sticker_number(vmat_values, "g_flColorBoostSticker0", 1.0),
+        # The VFX evaluates Expression(SrgbGammaToLinear(this)) on the material's sRGB tint.
+        "color_tint": linear_color((tint[0], tint[1], tint[2])),
+        "color_boost": min(max(_sticker_number(vmat_values, "g_flColorBoostSticker0", 1.0), COLOR_BOOST_MIN), COLOR_BOOST_MAX),
         "sfx_color_boost": min(max(_sticker_number(vmat_values, "g_flSfxColorBoostSticker0", 1.0), SFX_BOOST_MIN), SFX_BOOST_MAX),
-        "tint_saturate": min(max(_sticker_number(vmat_values, "g_flTintSaturateSticker0", 1.0), 0.0), 2.0),
+        # The VFX evaluates Expression(1 - this) on g_flTintSaturateSticker0.
+        "tint_saturate": 1.0 - min(max(_sticker_number(vmat_values, "g_flTintSaturateSticker0", 1.0), 0.0), 1.0),
         "glitter_scale": min(max(_sticker_number(vmat_values, "g_flGlitterScaleSticker0", 1.0), GLITTER_SCALE_MIN), GLITTER_SCALE_MAX),
         "wear_bias": wear_bias,
         "wear_scratches": float(vmat_values.get("g_fWearScratchesSticker0", 1.0)),

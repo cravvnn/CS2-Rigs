@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from core import stickers as st
 
 
@@ -246,7 +248,8 @@ def test_sticker_material_spec_and_applied_serialization(tmp_path: Path):
     assert spec["normal_roughness"] == st.DEFAULT_NORMAL_ROUGHNESS
     assert spec["is_metallic"] is True
     assert spec["is_holo"] is False
-    assert spec["color_tint"] == (1.0, 0.9, 0.7)
+    # Material tints are sRGB and converted to linear by the VFX SrgbGammaToLinear expression.
+    assert spec["color_tint"] == pytest.approx(st.linear_color((1.0, 0.9, 0.7)))
     assert spec["wear_bias"] == (0.8, 0.25)
 
     applied = [

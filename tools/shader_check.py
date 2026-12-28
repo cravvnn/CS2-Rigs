@@ -116,17 +116,62 @@ print("SHADER stickers applied:", [node.label for node in group_nodes(material, 
 nv = stickers.applied_stickers(target)
 assert len(nv) == 4
 assert pearl_wired(material), "sticker layers broke the pearlescent chain"
+bsdf = paint._principled(material)
+assert bsdf.inputs["Emission Color"].links, "sticker emission is not wired into Principled"
+assert abs(bsdf.inputs["Emission Strength"].default_value - 1.0) < 1e-6, "sticker emission strength is not 1.0"
+
+
+def upstream_from(node, socket_name):
+    """Every node upstream of one group-output socket (stops at group inputs)."""
+    output = next(child for child in node.node_tree.nodes if child.type == "GROUP_OUTPUT")
+    found, pending, seen = [], list(output.inputs[socket_name].links), set()
+    while pending:
+        source = pending.pop().from_node
+        if source.name in seen or source.type == "GROUP_INPUT":
+            continue
+        seen.add(source.name)
+        found.append(source)
+        for socket in source.inputs:
+            pending.extend(socket.links)
+    return found
+
+
 for node in group_nodes(material, stickers.STICKER_GROUP_PREFIX):
     kind = nv[[item.slot for item in nv].index(node[stickers.STICKER_SLOT_PROP])].material
-    types = {child.type for child in node.node_tree.nodes}
+    child_nodes = list(node.node_tree.nodes)
+    types = {child.type for child in child_nodes}
+    ops = {child.operation for child in child_nodes if child.type == "VECT_MATH"}
+    assert "TEX_VORONOI" not in types, f"glitter layer must use the real CS2 glitter textures, not Voronoi ({kind})"
+    assert "HUE_SAT" not in types and "TEX_WAVE" not in types, f"stale invented holo/lenticular nodes in {kind}"
+    assert any(child.type == "GROUP_OUTPUT" and any(s.name == "Emission" for s in child.inputs) for child in child_nodes)
+    normal_nodes = [child for child in child_nodes if child.type == "NORMAL_MAP"]
+    assert normal_nodes, f"no tangent normal map in {kind}"
+    assert all(child.uv_map == "UVMap.001" for child in normal_nodes)
+    metal_upstream = upstream_from(node, "Metallic")
     if kind.endswith("glitter"):
-        assert "TEX_VORONOI" in types, "glitter layer has no micro-facet Voronoi"
-    elif kind.endswith("holo"):
-        assert "HUE_SAT" in types, "holo layer has no spectrum hue shift"
-    elif "lenticular" in kind:
-        assert "TEX_WAVE" in types, "lenticular layer has no lens ridges"
+        assert "REFLECT" in ops and "SINE" in ops, "glitter layer lacks sin(reflect(V, facet)*12) sparkle"
+        assert any(
+            child.type == "MATH" and child.operation == "MULTIPLY" and abs(child.inputs[1].default_value - 0.5) < 1e-6
+            for child in metal_upstream
+        ), "glitter metallic factor must be 0.5 * glitter coverage"
+        glitter_images = [child.image for child in child_nodes if child.type == "TEX_IMAGE" and child.image is not None and "glitter" in child.image.name.lower()]
+        assert glitter_images, "glitter layer has no real glitter normal texture"
+        assert all(img.colorspace_settings.name == "Non-Color" and img.alpha_mode == "CHANNEL_PACKED" for img in glitter_images)
+    elif kind.endswith("holo") or "lenticular" in kind:
+        assert "DOT_PRODUCT" in ops, f"{kind} lacks the view-dependent spectrum lookup"
+        layer_images = [child.image for child in child_nodes if child.type == "TEX_IMAGE" and child.image is not None]
+        # wep inputs, albedo, normal/roughness, sfx mask, holo spectrum, scratches
+        assert len(layer_images) >= 6, f"{kind} is missing its holo spectrum texture"
+        if kind.endswith("holo"):
+            # Holo-only stickers stay dielectric: metallic factor = 0 * (1 - mask).
+            assert any(
+                child.type == "MATH" and child.operation == "MULTIPLY" and not child.inputs[0].links and abs(child.inputs[0].default_value) < 1e-6
+                for child in metal_upstream
+            ), "holo layer forces metallic"
     if kind.endswith("foil"):
-        assert "TEX_VORONOI" not in types
+        output = next(child for child in child_nodes if child.type == "GROUP_OUTPUT")
+        mix_metal = output.inputs["Metallic"].links[0].from_node
+        assert mix_metal.type == "MIX" and abs(mix_metal.inputs["B"].default_value - 1.0) < 1e-6, "foil layer is not metallic"
 
 for index, item in enumerate(nv):
     millis = timed_live(target, item.slot)
