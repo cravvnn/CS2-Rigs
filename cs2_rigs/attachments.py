@@ -539,6 +539,7 @@ def attach_charm(
     slot: int = attachments_mod.CHARM_SLOT,
     offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
     scale: float = 1.0,
+    pattern: int = 0,
 ) -> attachments_mod.AttachedCharm:
     """Put a real CS2 charm on a held or standalone weapon's keychain point."""
     if slot != attachments_mod.CHARM_SLOT:
@@ -561,6 +562,7 @@ def attach_charm(
         slot=slot,
         offset=offset,
         scale=scale,
+        pattern=int(pattern),
     )
     _store(root, attachments_mod.CHARM_PROP, attachments_mod.serialize_charm(state))
     return state
@@ -606,6 +608,7 @@ def set_charm_placement(
         slot=state.slot,
         offset=offset,
         scale=scale,
+        pattern=state.pattern,
     )
     _store(root, attachments_mod.CHARM_PROP, attachments_mod.serialize_charm(state))
     return True

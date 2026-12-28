@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from core import loadouts as lo
+from core import stickers as sticker_core
 
 ITEMS_GAME = {
     "items_game": {
@@ -152,6 +154,7 @@ def test_parse_extended_placement():
     assert code.stickers[0].offset == (-0.12, -0.33)
     assert code.stickers[0].rotation == 15
     assert code.stickers[0].scale == 12.5
+    assert code.stickers[0].scale_is_shader is True
     assert code.stickers[1].offset is None
     assert code.stickers[2].offset == (0.05, 0.08)
     assert code.stickers[2].rotation == -30
@@ -360,6 +363,11 @@ def test_parse_g2_placement_name_tag_and_keychain():
     assert code.stickers[4].wear == pytest.approx(0.102, abs=0.002)
     assert code.stickers[4].offset is None
     assert code.stickers[4].scale is None
+    assert code.stickers[0].scale == pytest.approx(1.2)
+    assert code.stickers[0].scale_is_shader is False
+    assert code.charm == lo.GenCharm(id=5, pattern=77, offset=(0.1, 0.2, 0.3), scale=1.1)
+    assert code.stattrak == 1337
+    assert code.nametag == "HI"
 
 
 def test_parse_g2_rejects_bad_checksum():
@@ -386,6 +394,9 @@ def test_parse_cs2inspects_g_with_code_id_and_charm_pair():
     # A real defindex works the same even without the paint kit catalogue.
     plain = lo.parse_gen_code("!g 7 639 42 0.15 37 0 37 0 37 0 37 0 76 0.25 0 0", TABLE)
     assert [sticker.id for sticker in plain.stickers] == [37, 37, 37, 37, 76]
+    # The classic cs2inspects !g keychain pair becomes a parsed charm.
+    assert code.charm == lo.GenCharm(id=1355, pattern=42)
+    assert plain.charm is None
 
 
 def test_parse_cs2inspects_g_without_paint_catalogue_explains_code_id():
@@ -433,6 +444,9 @@ def test_parse_cs2inspects_gens_full_record():
     assert code.stickers[2].id == 76
     assert code.stickers[0].id == 0 and code.stickers[4].id == 0
     assert code.sticker_count == 3
+    assert code.charm == lo.GenCharm(id=1355, pattern=42, offset=(1.5, 2.5, 3.5))
+    assert code.stattrak == 1337
+    assert code.nametag == "HELLO"
 
 
 def test_parse_cs2inspects_gens_plain():
@@ -488,6 +502,7 @@ def test_parse_inspect_stickers_and_keychain():
     assert code.stickers[3].offset == pytest.approx((-0.1, 0.2), abs=1e-5)
     assert code.stickers[3].rotation == pytest.approx(15.5)
     assert code.stickers[3].scale is None
+    assert code.charm == lo.GenCharm(id=1355, pattern=42)
 
 
 def test_parse_inspect_masked_hex():
@@ -771,3 +786,108 @@ def test_preset_clamps_charm_placement():
     assert lo.PresetCharm.from_dict({"name": "kc", "offset": [1, 2, 3], "scale": "x"}) == lo.PresetCharm(
         name="kc", offset=(1.0, 2.0, 3.0), scale=1.0
     )
+
+
+# --- sticker placement anchors and deltas ------------------------------------
+
+
+def m4a4_defaults():
+    values = {}
+    for index, (offset, scale) in enumerate(
+        (
+            ((0.096, -0.382), 14.05),
+            ((0.028, -0.389), 14.05),
+            ((-0.04, -0.354), 14.05),
+            ((0.287, -0.381), 16.0),
+        )
+    ):
+        values[f"g_vSticker{index}Offset"] = [offset[0], offset[1], 0.0, 0.0]
+        values[f"g_vSticker{index}Scale"] = [scale, scale, 0.0, 0.0]
+        values[f"g_flSticker{index}Rotation"] = 0.0
+    values["g_vSticker4Offset"] = [0.0, 0.0, 0.0, 0.0]
+    values["g_vSticker4Scale"] = [0.0, 0.0, 0.0, 0.0]
+    values["g_flSticker4Rotation"] = 0.0
+    return sticker_core.parse_body_vmat_slots(values)
+
+
+def test_fifth_sticker_anchors_on_first_slot_and_adds_custom_deltas():
+    defaults = m4a4_defaults()
+    assert sticker_core.anchor_slot(defaults, 4) == 0
+    placement = sticker_core.resolve_sticker_placement(
+        defaults,
+        4,
+        offset=(0.05, -0.02),
+        scale=1.25,
+        rotation_deg=15.0,
+    )
+    assert placement.anchor == 0
+    assert placement.offset == pytest.approx((0.146, -0.402))
+    assert placement.scale == pytest.approx(14.05 / 1.25)
+    assert placement.rotation_turns == pytest.approx(15.0 / 360.0)
+
+
+def test_fifth_sticker_without_placement_uses_first_anchor_not_center_mass():
+    defaults = m4a4_defaults()
+    placement = sticker_core.resolve_sticker_placement(defaults, 4)
+    assert placement.offset == pytest.approx((0.096, -0.382))
+    assert placement.scale == pytest.approx(14.05)
+    assert placement.offset != sticker_core.FALLBACK_OFFSET
+
+
+def test_sticker_deltas_and_rotations_are_relative_to_the_slot_preset():
+    defaults = m4a4_defaults()
+    placement = sticker_core.resolve_sticker_placement(
+        defaults, 1, offset=(-0.1, 0.05), rotation_deg=-30.0
+    )
+    assert placement.anchor == 1
+    assert placement.offset == pytest.approx((-0.072, -0.339))
+    assert placement.rotation_turns == pytest.approx(-30.0 / 360.0)
+    # A size multiplier divides the preset's inverse shader scale.
+    sized = sticker_core.resolve_sticker_placement(defaults, 3, scale=2.0)
+    assert sized.offset == pytest.approx((0.287, -0.381))
+    assert sized.scale == pytest.approx(8.0)
+
+
+def test_legacy_shader_scale_is_taken_directly_and_rotation_adds_to_preset():
+    defaults = m4a4_defaults()
+    defaults.slots[3] = sticker_core.StickerSlotDefault(3, (0.287, -0.381), 16.0, 0.05)
+    placement = sticker_core.resolve_sticker_placement(
+        defaults, 3, scale=12.5, rotation_deg=15.0, scale_is_shader=True
+    )
+    assert placement.scale == pytest.approx(12.5)
+    assert placement.rotation_turns == pytest.approx(0.05 + 15.0 / 360.0)
+
+
+def test_placement_round_trips_back_to_gen_deltas_and_matches_g2_scale():
+    defaults = m4a4_defaults()
+    placement = sticker_core.resolve_sticker_placement(
+        defaults, 4, offset=(0.12, -0.08), scale=1.2, rotation_deg=22.5
+    )
+    offset, rotation, shader_scale = sticker_core.placement_to_gen_values(
+        defaults,
+        4,
+        offset=placement.offset,
+        scale=placement.scale,
+        rotation_deg=placement.rotation_turns * 360.0,
+    )
+    assert offset == pytest.approx((0.12, -0.08))
+    assert rotation == pytest.approx(22.5)
+    assert shader_scale == pytest.approx(placement.scale)
+    again = sticker_core.resolve_sticker_placement(
+        defaults, 4, offset=offset, scale=shader_scale, rotation_deg=rotation, scale_is_shader=True
+    )
+    assert again.offset == pytest.approx(placement.offset)
+    assert again.scale == pytest.approx(placement.scale)
+    assert again.rotation_turns == pytest.approx(placement.rotation_turns)
+    # G2's 1.2 size multiplier enlarges a 14.05 preset to 14.05 / 1.2.
+    g2 = sticker_core.resolve_sticker_placement(defaults, 0, scale=1.2)
+    assert g2.scale == pytest.approx(14.05 / 1.2)
+
+
+def test_missing_presets_fall_back_cleanly():
+    defaults = sticker_core.BodyStickerDefaults(slots={})
+    placement = sticker_core.resolve_sticker_placement(defaults, 4, offset=(0.1, 0.1))
+    assert placement.anchor == -1
+    assert placement.offset == pytest.approx((0.1, -0.3))
+    assert placement.scale == pytest.approx(sticker_core.FALLBACK_SCALE)
+    assert sticker_core.resolve_sticker_placement(None, 0).offset == pytest.approx(sticker_core.FALLBACK_OFFSET)

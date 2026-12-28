@@ -761,11 +761,15 @@ def _rebuild_body_stickers(
         if spec["is_glitter"]:
             glitter_img = _load_image_packed(session.texture(spec["glitter_normal"], raw=True), colorspace="Non-Color", channel_packed=True)
 
-        slot_def = defaults.slots.get(item.slot, StickerSlotDefault(item.slot, _FALLBACK_OFFSET, _FALLBACK_SCALE, 0.0))
-        off = item.offset if item.offset is not None else (slot_def.offset if slot_def.scale > 0.0 else _FALLBACK_OFFSET)
-        sc = item.scale if item.scale is not None else (slot_def.scale if slot_def.scale > 0.0 else _FALLBACK_SCALE)
-        rot = (item.rotation_deg / 360.0) if item.rotation_deg is not None else slot_def.rotation_turns
-        schema = item.schema or slot_def.schema
+        own_def = defaults.slots.get(item.slot)
+        anchor_idx = stickers_mod.anchor_slot(defaults, item.slot)
+        anchor_def = defaults.slots.get(anchor_idx) if anchor_idx is not None else None
+        if anchor_def is None:
+            anchor_def = StickerSlotDefault(item.slot, _FALLBACK_OFFSET, _FALLBACK_SCALE, 0.0)
+        off = item.offset if item.offset is not None else anchor_def.offset
+        sc = item.scale if item.scale is not None else anchor_def.scale
+        rot = (item.rotation_deg / 360.0) if item.rotation_deg is not None else anchor_def.rotation_turns
+        schema = item.schema or (own_def.schema if own_def is not None and own_def.scale > 0.0 else "")
 
         norm_item = AppliedSticker(
             slot=item.slot,
@@ -1025,12 +1029,13 @@ def update_slot_live(
 
 
 def reset_slot_transform(session: Session, target: bpy.types.Object, slot: int) -> bool:
-    """Reset a sticker slot's Offset/Scale/Rotation back to the active body's default."""
+    """Reset a sticker slot's Offset/Scale/Rotation back to its anchor preset's default."""
     defaults = body_defaults(session, target)
-    slot_def = defaults.slots.get(slot) if defaults is not None else None
-    off = slot_def.offset if (slot_def is not None and slot_def.scale > 0.0) else _FALLBACK_OFFSET
-    sc = slot_def.scale if (slot_def is not None and slot_def.scale > 0.0) else _FALLBACK_SCALE
-    rot_deg = (slot_def.rotation_turns * 360.0) if slot_def is not None else 0.0
+    anchor_idx = stickers_mod.anchor_slot(defaults, slot) if defaults is not None else None
+    anchor_def = defaults.slots.get(anchor_idx) if defaults is not None and anchor_idx is not None else None
+    off = anchor_def.offset if anchor_def is not None else _FALLBACK_OFFSET
+    sc = anchor_def.scale if anchor_def is not None else _FALLBACK_SCALE
+    rot_deg = (anchor_def.rotation_turns * 360.0) if anchor_def is not None else 0.0
 
     ok = update_slot_live(target, slot, offset=off, scale=sc, rotation_deg=rot_deg)
     if not ok:

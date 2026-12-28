@@ -257,12 +257,14 @@ def test_resolution_flag_and_manifest_round_trip():
         map_name="de_dust2",
         world=maplightmaps.parse_world_lighting(WORLD_DUMP),
         irradiance="C:/tmp/irradiance.exr",
+        directional="C:/tmp/directional_irradiance.png",
         models={"n0_lr0_a": 1, "n0_lr0_b": -1},
         res=8192,
     )
     data = manifest.as_dict()
     assert data["version"] == maplightmaps.LIGHTMAP_MANIFEST_VERSION
     assert data["res"] == 8192
+    assert data["directional"] == "C:/tmp/directional_irradiance.png"
     assert data["world"]["version"] == 8
     assert data["models"] == {"n0_lr0_a": 1, "n0_lr0_b": -1}
     back = maplightmaps.LightmapManifest.from_dict(data)
@@ -281,12 +283,22 @@ def test_manifest_contract_names_are_stable():
 
 
 class FakeConverter:
-    def __init__(self, *, world=WORLD_DUMP, ctrl=CTRL_DUMP, fail_export=False, fail_ctrl=False, empty_export=False):
+    def __init__(
+        self,
+        *,
+        world=WORLD_DUMP,
+        ctrl=CTRL_DUMP,
+        fail_export=False,
+        fail_ctrl=False,
+        empty_export=False,
+        fail_directional=False,
+    ):
         self.world = world
         self.ctrl = ctrl
         self.fail_export = fail_export
         self.fail_ctrl = fail_ctrl
         self.empty_export = empty_export
+        self.fail_directional = fail_directional
         self.exported = []
 
     def dump_block(self, package, path, block):
@@ -303,7 +315,10 @@ class FakeConverter:
         self.exported.append((path, suffix))
         if self.fail_export:
             raise ConverterError("missing irradiance")
-        result = out_dir / "maps" / "de_test" / "lightmaps" / f"irradiance{suffix}"
+        if self.fail_directional and "directional_irradiance" in path:
+            raise ConverterError("missing directional")
+        stem = path.replace("\\", "/").rsplit("/", 1)[-1].removesuffix("_c").rsplit(".", 1)[0]
+        result = out_dir / "maps" / "de_test" / "lightmaps" / f"{stem}{suffix}"
         result.parent.mkdir(parents=True, exist_ok=True)
         if not self.empty_export:
             result.write_bytes(b"exr")
@@ -319,8 +334,33 @@ def test_extract_writes_manifest_and_exports_irradiance_once(tmp_path):
     assert manifest.world.version == 8
     assert manifest.models["n0_lr0_agg_merge_hr_dust_sand_02_0"] == 1
     assert manifest.models["n0_lr0_agg_merge_dust_wall_braces_color_1"] == -1
-    assert converter.exported == [("maps/de_test/lightmaps/irradiance.vtex_c", ".exr")]
+    assert converter.exported == [
+        ("maps/de_test/lightmaps/irradiance.vtex_c", ".exr"),
+        ("maps/de_test/lightmaps/directional_irradiance.vtex_c", ".png"),
+    ]
     assert (tmp_path / "maps" / "de_test" / "lightmaps" / "irradiance.exr").is_file()
+    assert manifest.directional == str(tmp_path / "maps" / "de_test" / "lightmaps" / "directional_irradiance.png")
+    assert maplightmaps.directional_resource_path("de_test", manifest.world) == (
+        "maps/de_test/lightmaps/directional_irradiance.vtex"
+    )
+    assert maplightmaps.directional_image_name("de_test") == "CS2 Lightmap de_test directional"
+
+
+def test_extract_keeps_irradiance_when_directional_export_fails(tmp_path):
+    converter = FakeConverter(fail_directional=True)
+    manifest = maplightmaps.extract(converter, "de_test.vpk", "de_test", tmp_path)
+    assert manifest is not None
+    assert manifest.directional == ""
+    assert (tmp_path / "maps" / "de_test" / "lightmaps" / "irradiance.exr").is_file()
+
+    no_directional = WORLD_DUMP.replace(
+        '\t\t\tresource:"maps/de_dust2/lightmaps/directional_irradiance.vtex",\n', ""
+    )
+    world = maplightmaps.parse_world_lighting(no_directional)
+    assert world is not None and world.directional_resource is None
+    assert maplightmaps.directional_resource_path("de_dust2", world) == (
+        "maps/de_dust2/lightmaps/directional_irradiance.vtex"
+    )
 
 
 def test_extract_is_tolerant_of_missing_lightmaps_and_converter_failures(tmp_path):

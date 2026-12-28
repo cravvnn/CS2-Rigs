@@ -12,6 +12,7 @@ from .core import catalog as catalog_mod
 from .core import gloves as gloves_mod
 from .core import loadouts as loadouts_mod
 from .core import skins as skins_mod
+from .core import stickers as stickers_core
 from .session import Session, SetupError
 
 # Set by tests to keep their presets out of the user's real preset file.
@@ -54,6 +55,10 @@ def _charm_by_name(session: Session, name: str) -> attachments.Charm | None:
     return next((charm for charm in session.charms() if charm.name == name), None)
 
 
+def _charm_by_id(session: Session, charm_id: int) -> attachments.Charm | None:
+    return next((charm for charm in session.charms() if charm.id == int(charm_id)), None)
+
+
 def _patch_by_name(session: Session, name: str) -> patches.PatchKit | None:
     return next((patch for patch in session.patches() if patch.name == name), None)
 
@@ -91,23 +96,77 @@ def _apply_stickers(
     sticker_kits: dict[int, stickers.StickerKit],
 ) -> int:
     stickers.clear_stickers(target)
+    defaults = stickers.body_defaults(session, target)
     applied = 0
     for slot, spec in enumerate(specs):
         if not spec.id:
             continue
         kit = sticker_kits[spec.id]
+        placement = stickers_core.resolve_sticker_placement(
+            defaults,
+            slot,
+            offset=spec.offset,
+            scale=spec.scale,
+            rotation_deg=spec.rotation,
+            scale_is_shader=spec.scale_is_shader,
+        )
         stickers.apply_sticker(
             session,
             target,
             kit,
             slot,
             wear=spec.wear,
-            offset=spec.offset,
-            scale=spec.scale,
-            rotation_deg=spec.rotation,
+            offset=placement.offset,
+            scale=placement.scale,
+            rotation_deg=placement.rotation_turns * 360.0,
         )
         applied += 1
     return applied
+
+
+def _apply_code_attachments(
+    session: Session,
+    context: bpy.types.Context,
+    target: bpy.types.Object,
+    code: loadouts_mod.GenCode,
+    warnings: list[str],
+) -> int:
+    """Replace the weapon's charm, StatTrak and name tag with the code's; count what went on."""
+    attachments.remove_charm(target)
+    attachments.remove_stat_trak(target)
+    attachments.remove_name_tag(target)
+    count = 0
+    if code.charm is not None:
+        charm = _charm_by_id(session, code.charm.id)
+        if charm is None:
+            warnings.append(f"The code's charm (keychain {code.charm.id}) is not in the installed game.")
+        else:
+            try:
+                attachments.attach_charm(
+                    session,
+                    context,
+                    target,
+                    charm,
+                    offset=code.charm.offset,
+                    scale=code.charm.scale,
+                    pattern=code.charm.pattern,
+                )
+                count += 1
+            except RuntimeError as exc:
+                warnings.append(str(exc))
+    if code.stattrak is not None:
+        try:
+            attachments.attach_stat_trak(session, context, target, code.stattrak)
+            count += 1
+        except RuntimeError as exc:
+            warnings.append(str(exc))
+    if code.nametag:
+        try:
+            attachments.attach_name_tag(session, context, target, code.nametag)
+            count += 1
+        except RuntimeError as exc:
+            warnings.append(str(exc))
+    return count
 
 
 def _apply_weapon_code(
@@ -138,16 +197,29 @@ def _apply_weapon_code(
     else:
         paint.remove_skin(target)
     count = _apply_stickers(session, target, code.stickers, sticker_kits)
+    warnings: list[str] = []
+    attached = _apply_code_attachments(session, context, target, code, warnings)
 
     name = weapon.name or weapon.label
     summary = name
     if finish is not None:
         summary += f" | {finish.label} (wear {code.wear:g}, seed {code.seed})"
+    charm = attachments.charm_state(target)
+    if charm is not None:
+        summary += f" | {charm.label}"
+    stat = attachments.stat_trak_state(target)
+    if stat is not None:
+        summary += f" | StatTrak {stat.kills:,}"
+    name_tag = attachments.name_tag_state(target)
+    if name_tag is not None:
+        summary += f' | "{name_tag.text}"'
     return AppliedLoadout(
         summary=summary,
         weapon=code.key,
         finish=finish.name if finish is not None else "",
         stickers=count,
+        attachments=attached,
+        warnings=warnings,
     )
 
 
@@ -208,6 +280,7 @@ def copy_code(context: bpy.types.Context, session: Session, target: bpy.types.Ob
         paint_id, wear, seed = kit.id, skin[1], skin[2]
 
     slots: list[loadouts_mod.GenSticker | None] = [None] * loadouts_mod.MAX_STICKERS
+    defaults = stickers.body_defaults(session, target)
     for applied in stickers.applied_stickers(target):
         if not 0 <= applied.slot < loadouts_mod.MAX_STICKERS:
             continue
@@ -216,12 +289,20 @@ def copy_code(context: bpy.types.Context, session: Session, target: bpy.types.Ob
             raise SetupError(
                 f"The sticker in slot {applied.slot + 1} ({applied.material or 'unknown'}) is not in the game's sticker list."
             )
+        offset_delta, rotation_delta, shader_scale = stickers_core.placement_to_gen_values(
+            defaults,
+            applied.slot,
+            offset=applied.offset,
+            scale=applied.scale,
+            rotation_deg=applied.rotation_deg,
+        )
         slots[applied.slot] = loadouts_mod.GenSticker(
             id=kit.id,
             wear=applied.wear,
-            offset=applied.offset,
-            rotation=applied.rotation_deg,
-            scale=applied.scale,
+            offset=offset_delta,
+            rotation=rotation_delta,
+            scale=shader_scale,
+            scale_is_shader=bool(shader_scale is not None),
         )
 
     code = loadouts_mod.GenCode(

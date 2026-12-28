@@ -204,6 +204,30 @@ def icon_links(paths, items_game: dict) -> dict[str, set[str]]:
     return found
 
 
+_DOPPLER_VARIANTS = (
+    ("ruby", "Ruby"),
+    ("sapphire", "Sapphire"),
+    ("blackpearl", "Black Pearl"),
+    ("black_pearl", "Black Pearl"),
+    ("emerald", "Emerald"),
+    ("phase1", "Phase 1"),
+    ("phase2", "Phase 2"),
+    ("phase3", "Phase 3"),
+    ("phase4", "Phase 4"),
+)
+
+
+def display_label(name: str, label: str) -> str:
+    """Append the gem or phase suffix to Doppler/Gamma Doppler labels so each variant is searchable."""
+    if not label or "doppler" not in label.lower() or "(" in label:
+        return label
+    lowered = name.lower()
+    for token, suffix in _DOPPLER_VARIANTS:
+        if token in lowered:
+            return f"{label} ({suffix})"
+    return label
+
+
 def paint_kits(items_game: dict, english: dict[str, str], icon_paths=()) -> list[PaintKit]:
     """Build the catalogue sorted by paint kit id. `icon_paths` is the package's file listing."""
     definitions = _section(items_game, "paint_kits")
@@ -224,11 +248,12 @@ def paint_kits(items_game: dict, english: dict[str, str], icon_paths=()) -> list
             continue
         name = fields.get("name", "")
         tag = fields.get("description_tag", "")
+        raw_label = english.get(tag.lstrip("#").lower(), name) if tag else name
         kits.append(
             PaintKit(
                 id=number,
                 name=name,
-                label=english.get(tag.lstrip("#").lower(), name) if tag else name,
+                label=display_label(name, raw_label),
                 rarity=rarities.get(name, ""),
                 style=_as_int(fields.get("style"), 0),
                 wear_min=_as_float(fields.get("wear_remap_min"), DEFAULT_WEAR_MIN),
@@ -259,7 +284,16 @@ def to_json(kits: list[PaintKit]) -> list[dict]:
 
 
 def from_json(data: list[dict]) -> list[PaintKit]:
-    return [PaintKit(**{**row, "weapons": tuple(row.get("weapons", ()))}) for row in data]
+    return [
+        PaintKit(
+            **{
+                **row,
+                "label": display_label(row.get("name", ""), row.get("label", "")),
+                "weapons": tuple(row.get("weapons", ())),
+            }
+        )
+        for row in data
+    ]
 
 
 def load_or_build_catalogue(converter: Converter, package: Path, cache_file: Path, entries=None) -> list[PaintKit]:

@@ -55,6 +55,7 @@ WETNESS_MATERIAL_PROP = maplive.WETNESS_MATERIAL_PROP
 LIGHTMAP_GROUP_NAME = maplightmaps.LIGHTMAP_GROUP_NAME
 LIGHTMAP_ATTR = maplightmaps.LIGHTMAP_ATTR
 LIGHTMAP_SKY_FILL_ATTR = maplightmaps.LIGHTMAP_SKY_FILL_ATTR
+LIGHTMAP_GAIN_ATTR = maplightmaps.LIGHTMAP_GAIN_ATTR
 LIGHTMAP_BOUNCE_ATTR = maplightmaps.LIGHTMAP_BOUNCE_ATTR
 LIGHTMAP_UV = maplightmaps.LIGHTMAP_UV
 LIGHTMAP_OBJECT_PROP = maplightmaps.LIGHTMAP_OBJECT_PROP
@@ -65,6 +66,8 @@ NOLM_MATERIAL_SUFFIX = maplightmaps.NOLM_MATERIAL_SUFFIX
 NOLM_MATERIAL_PROP = maplightmaps.NOLM_MATERIAL_PROP
 LIGHTMAP_SKY_BASE_NODE = maplightmaps.LIGHTMAP_SKY_BASE_NODE
 LIGHTMAP_SKY_FACTOR_NODE = maplightmaps.LIGHTMAP_SKY_FACTOR_NODE
+LIGHTMAP_GROUP_VERSION = maplightmaps.LIGHTMAP_GROUP_VERSION
+LIGHTMAP_GROUP_VERSION_PROP = maplightmaps.LIGHTMAP_GROUP_VERSION_PROP
 
 # Collections inside a map, in display order. The lights collection is named
 # `<map>_lights` and animated props `<map>_animated`, so they are easy to hide
@@ -694,64 +697,180 @@ def _view_layer_attr(nodes, name: str, attr_name: str, *, label: str = ""):
     return _output(node, "Fac", "Factor")
 
 
-def _make_lightmap_group(image: bpy.types.Image) -> bpy.types.ShaderNodeTree:
-    """Build the shared node group that adds the baked CS2 irradiance emission.
+def _value(nodes, name: str, value: float, *, label: str = "", location: tuple[float, float] | None = None):
+    node = nodes.new("ShaderNodeValue")
+    node.name = name
+    node.label = label or name
+    node.outputs[0].default_value = float(value)
+    if location is not None:
+        node.location = location
+    return node.outputs[0]
 
-    `Emission = Base Color * Irradiance`; `Strength = cs2_lightmap * cs2rig_has_lightmap
-    * Alpha * ray gate`. At `cs2_lightmap == 0` the strength is exactly 0, so the
+
+def _lightmap_group_interface(group: bpy.types.ShaderNodeTree) -> None:
+    """Keep the stable group sockets and add the tangent-space normal input."""
+    sockets = (
+        ("Base Color", "NodeSocketColor", (0.8, 0.8, 0.8, 1.0), "INPUT"),
+        ("Alpha", "NodeSocketFloat", 1.0, "INPUT"),
+        ("Normal TS", "NodeSocketVector", (0.0, 0.0, 1.0), "INPUT"),
+        ("Emission", "NodeSocketColor", None, "OUTPUT"),
+        ("Strength", "NodeSocketFloat", None, "OUTPUT"),
+    )
+    existing = {
+        (item.in_out, item.name)
+        for item in group.interface.items_tree
+        if getattr(item, "item_type", "SOCKET") == "SOCKET"
+    }
+    for name, kind, default, in_out in sockets:
+        if (in_out, name) in existing:
+            continue
+        socket = group.interface.new_socket(name=name, in_out=in_out, socket_type=kind)
+        if default is not None:
+            try:
+                socket.default_value = default
+            except (AttributeError, TypeError, ValueError):
+                pass
+
+
+def _build_lightmap_group(group: bpy.types.ShaderNodeTree, image: bpy.types.Image, directional_image=None) -> None:
+    """(Re)build the shared `CS2_Live_Lightmap` nodes in place.
+
+    `Emission = Base Color * Irradiance * DirectionalShade * ContactAO`, with
+    `Strength = gain * calibration * cs2_lightmap * cs2rig_has_lightmap * Alpha * ray gate`.
+    The directional shade uses CS2's directional_irradiance atlas so normal maps
+    and micro-detail shade from the baked dominant light (exactly 1 for a flat
+    normal map). At `cs2_lightmap == 0` the strength is exactly 0, so the
     material is mathematically identical to the unpatched one.
     """
-    group = bpy.data.node_groups.new(LIGHTMAP_GROUP_NAME, "ShaderNodeTree")
-    group.use_fake_user = True
-    interface = group.interface
-    for name, kind, default in (
-        ("Base Color", "NodeSocketColor", (0.8, 0.8, 0.8, 1.0)),
-        ("Alpha", "NodeSocketFloat", 1.0),
-    ):
-        socket = interface.new_socket(name=name, in_out="INPUT", socket_type=kind)
-        try:
-            socket.default_value = default
-        except (AttributeError, TypeError, ValueError):
-            pass
-    for name, kind in (("Emission", "NodeSocketColor"), ("Strength", "NodeSocketFloat")):
-        interface.new_socket(name=name, in_out="OUTPUT", socket_type=kind)
-
     nodes = group.nodes
     links = group.links
+    nodes.clear()
     group_in = nodes.new("NodeGroupInput")
     group_in.name = "Lightmap Inputs"
-    group_in.location = (-920.0, 120.0)
+    group_in.location = (-980.0, 160.0)
     group_out = nodes.new("NodeGroupOutput")
     group_out.name = "Lightmap Outputs"
-    group_out.location = (720.0, 80.0)
+    group_out.location = (1020.0, 80.0)
 
     # UV -> packed irradiance EXR
     uv = nodes.new("ShaderNodeUVMap")
     uv.name = "Lightmap UV"
     uv.uv_map = LIGHTMAP_UV
-    uv.location = (-680.0, 320.0)
+    uv.location = (-760.0, 360.0)
     texture = nodes.new("ShaderNodeTexImage")
     texture.name = "Lightmap Irradiance"
     texture.label = "CS2 Irradiance"
     texture.image = image
     texture.interpolation = "Linear"
     texture.extension = "EXTEND"
-    texture.location = (-440.0, 320.0)
+    texture.location = (-520.0, 360.0)
     links.new(uv.outputs["UV"], texture.inputs["Vector"])
+    shaded = texture.outputs["Color"]
 
-    # Emission colour = Base Color * Irradiance
+    # Directional irradiance: Valve's normal-aware shade for game version 2.
+    if directional_image is not None:
+        directional = nodes.new("ShaderNodeTexImage")
+        directional.name = "Lightmap Directional"
+        directional.label = "CS2 Directional"
+        directional.image = directional_image
+        directional.interpolation = "Linear"
+        directional.extension = "EXTEND"
+        directional.location = (-520.0, 720.0)
+        links.new(uv.outputs["UV"], directional.inputs["Vector"])
+        sep = nodes.new("ShaderNodeSeparateColor")
+        sep.name = "Lightmap Direction Split"
+        sep.location = (-280.0, 720.0)
+        links.new(directional.outputs["Color"], sep.inputs[0])
+        dir_x = _math(nodes, links, "MULTIPLY_ADD", sep.outputs[0], 2.0, -1.0, name="Lightmap Dir X")
+        dir_y = _math(nodes, links, "MULTIPLY_ADD", sep.outputs[1], 2.0, -1.0, name="Lightmap Dir Y")
+        x2 = _math(nodes, links, "MULTIPLY", dir_x, dir_x, name="Lightmap Dir X2")
+        y2 = _math(nodes, links, "MULTIPLY", dir_y, dir_y, name="Lightmap Dir Y2")
+        xy2 = _math(nodes, links, "ADD", x2, y2, name="Lightmap Dir XY2")
+        one_minus = _math(nodes, links, "SUBTRACT", 1.0, xy2, name="Lightmap Dir 1-XY2")
+        dir_z2 = _math(nodes, links, "MAXIMUM", one_minus, 1e-4, name="Lightmap Dir Z2")
+        dir_z = _math(nodes, links, "SQRT", dir_z2, name="Lightmap Dir Z")
+        normal_split = nodes.new("ShaderNodeSeparateXYZ")
+        normal_split.name = "Lightmap Normal Split"
+        normal_split.location = (-280.0, 480.0)
+        links.new(group_in.outputs["Normal TS"], normal_split.inputs[0])
+        dot_x = _math(nodes, links, "MULTIPLY", dir_x, normal_split.outputs[0], name="Lightmap Dot X")
+        dot_xy = _math(nodes, links, "MULTIPLY_ADD", dir_y, normal_split.outputs[1], dot_x, name="Lightmap Dot XY")
+        dot = _math(nodes, links, "MULTIPLY_ADD", dir_z, normal_split.outputs[2], dot_xy, name="Lightmap Dot")
+        dot_pos = _math(nodes, links, "MAXIMUM", dot, 0.0, name="Lightmap Dot Positive")
+        ratio = _math(nodes, links, "DIVIDE", dot_pos, dir_z, name="Lightmap Dir Ratio")
+        one_minus_d = _math(nodes, links, "SUBTRACT", 1.0, sep.outputs[2], name="Lightmap Dir One Minus D")
+        weighted_ratio = _math(nodes, links, "MULTIPLY", sep.outputs[2], ratio, name="Lightmap Dir Weighted Ratio")
+        shade = _math(nodes, links, "ADD", one_minus_d, weighted_ratio, name="Lightmap Dir Shade Raw")
+        lo, hi = maplightmaps.LIGHTMAP_DIRECTIONAL_CLAMP
+        shade = _math(nodes, links, "MINIMUM", shade, hi, name="Lightmap Dir Shade Max")
+        shade = _math(nodes, links, "MAXIMUM", shade, lo, name="Lightmap Dir Shade Clamped")
+        direction_strength = _value(
+            nodes,
+            "Lightmap Direction Strength",
+            maplightmaps.LIGHTMAP_DIRECTIONAL_STRENGTH,
+            location=(-280.0, 980.0),
+        )
+        shade_minus_one = _math(nodes, links, "SUBTRACT", shade, 1.0, name="Lightmap Dir Shade Minus1")
+        shade = _math(nodes, links, "MULTIPLY_ADD", shade_minus_one, direction_strength, 1.0, name="Lightmap Dir Shade")
+        shade_rgb = nodes.new("ShaderNodeCombineColor")
+        shade_rgb.name = "Lightmap Dir Shade RGB"
+        shade_rgb.mode = "RGB"
+        shade_rgb.location = (-40.0, 760.0)
+        for index in range(3):
+            links.new(shade, shade_rgb.inputs[index])
+        directional_mix = nodes.new("ShaderNodeMix")
+        directional_mix.name = "Lightmap Directional Apply"
+        directional_mix.data_type = "RGBA"
+        directional_mix.blend_type = "MULTIPLY"
+        directional_mix.clamp_factor = True
+        directional_mix.location = (140.0, 580.0)
+        _mix_socket(directional_mix.inputs, "Factor_Float").default_value = 1.0
+        links.new(texture.outputs["Color"], _mix_socket(directional_mix.inputs, "A_Color"))
+        links.new(shade_rgb.outputs[0], _mix_socket(directional_mix.inputs, "B_Color"))
+        shaded = _mix_socket(directional_mix.outputs, "Result_Color")
+
+    # Emission colour = Base Color * Irradiance * Directional Shade
     multiply = nodes.new("ShaderNodeMix")
     multiply.name = "Lightmap Albedo x Irradiance"
     multiply.data_type = "RGBA"
     multiply.blend_type = "MULTIPLY"
     multiply.clamp_factor = True
-    multiply.location = (-160.0, 240.0)
+    multiply.location = (360.0, 360.0)
     _mix_socket(multiply.inputs, "Factor_Float").default_value = 1.0
     links.new(group_in.outputs["Base Color"], _mix_socket(multiply.inputs, "A_Color"))
-    links.new(texture.outputs["Color"], _mix_socket(multiply.inputs, "B_Color"))
-    links.new(_mix_socket(multiply.outputs, "Result_Color"), group_out.inputs["Emission"])
+    links.new(shaded, _mix_socket(multiply.inputs, "B_Color"))
+    emission = _mix_socket(multiply.outputs, "Result_Color")
 
-    # Strength = cs2_lightmap * has_lightmap * Alpha * ray gate
+    # Contact AO grounds small details and dynamic objects on top of the bake.
+    ao = nodes.new("ShaderNodeAmbientOcclusion")
+    ao.name = "Lightmap Contact AO"
+    ao.label = "CS2 Contact AO"
+    ao.samples = 8
+    ao.inside = False
+    ao.only_local = False
+    ao.inputs["Distance"].default_value = maplightmaps.LIGHTMAP_AO_DISTANCE
+    ao.location = (360.0, 40.0)
+    ao_factor = _value(nodes, "Lightmap AO Factor", maplightmaps.LIGHTMAP_AO_FACTOR, location=(360.0, -180.0))
+    ao_base = _math(nodes, links, "SUBTRACT", 1.0, ao_factor, name="Lightmap AO Base")
+    ao_term = _math(nodes, links, "MULTIPLY_ADD", _output(ao, "AO"), ao_factor, ao_base, name="Lightmap AO Term")
+    ao_rgb = nodes.new("ShaderNodeCombineColor")
+    ao_rgb.name = "Lightmap AO RGB"
+    ao_rgb.mode = "RGB"
+    ao_rgb.location = (580.0, 60.0)
+    for index in range(3):
+        links.new(ao_term, ao_rgb.inputs[index])
+    ao_mix = nodes.new("ShaderNodeMix")
+    ao_mix.name = "Lightmap AO Apply"
+    ao_mix.data_type = "RGBA"
+    ao_mix.blend_type = "MULTIPLY"
+    ao_mix.clamp_factor = True
+    ao_mix.location = (760.0, 300.0)
+    _mix_socket(ao_mix.inputs, "Factor_Float").default_value = 1.0
+    links.new(emission, _mix_socket(ao_mix.inputs, "A_Color"))
+    links.new(ao_rgb.outputs[0], _mix_socket(ao_mix.inputs, "B_Color"))
+    links.new(_mix_socket(ao_mix.outputs, "Result_Color"), group_out.inputs["Emission"])
+
+    # Strength = calibration * cs2_lightmap * has_lightmap * Alpha * ray gate
     view_strength = _view_layer_attr(nodes, "Lightmap Strength Attribute", LIGHTMAP_ATTR)
     object_mask = nodes.new("ShaderNodeAttribute")
     object_mask.name = "Lightmap Object Mask"
@@ -785,14 +904,61 @@ def _make_lightmap_group(image: bpy.types.Image) -> bpy.types.ShaderNodeTree:
     ray_sum = _math(nodes, links, "ADD", rays, diffuse, name="Lightmap Ray Sum")
     gate = _math(nodes, links, "MINIMUM", ray_sum, 1.0, name="Lightmap Ray Gate Value")
     strength = _math(nodes, links, "MULTIPLY", s2, gate, name="Lightmap Final Strength")
-    links.new(strength, group_out.inputs["Strength"])
+    calibration = _value(
+        nodes,
+        "Lightmap Calibration",
+        maplightmaps.LIGHTMAP_CALIBRATION,
+        location=(120.0, -620.0),
+    )
+    calibrated = _math(nodes, links, "MULTIPLY", strength, calibration, name="Lightmap Calibrated Strength")
+    # Engine gain: 1.0 in Cycles; EEVEE sets LIGHTMAP_GAIN_ATTR higher because it has no bounce GI.
+    # A missing attribute reads 0 from VIEW_LAYER, so treat <= 0 as the neutral 1.0.
+    gain_attr = _view_layer_attr(nodes, "Lightmap Gain Attribute", LIGHTMAP_GAIN_ATTR)
+    gain_set = _math(nodes, links, "GREATER_THAN", gain_attr, 1e-4, name="Lightmap Gain Set")
+    gain_default = _math(nodes, links, "SUBTRACT", 1.0, gain_set, name="Lightmap Gain Default")
+    gain = _math(nodes, links, "ADD", gain_attr, gain_default, name="Lightmap Gain")
+    gained = _math(nodes, links, "MULTIPLY", calibrated, gain, name="Lightmap Final Output Strength")
+    links.new(gained, group_out.inputs["Strength"])
+
+
+def _make_lightmap_group(image: bpy.types.Image, directional_image=None) -> bpy.types.ShaderNodeTree:
+    """Create and build the shared CS2 live lightmap node group."""
+    group = bpy.data.node_groups.new(LIGHTMAP_GROUP_NAME, "ShaderNodeTree")
+    group.use_fake_user = True
+    _lightmap_group_interface(group)
+    _build_lightmap_group(group, image, directional_image)
+    group[LIGHTMAP_GROUP_VERSION_PROP] = int(LIGHTMAP_GROUP_VERSION)
     return group
 
 
-def _update_group_image(group: bpy.types.ShaderNodeTree, image: bpy.types.Image) -> None:
-    for node in group.nodes:
-        if node.type == "TEX_IMAGE":
-            node.image = image
+def _rebuild_lightmap_group(group: bpy.types.ShaderNodeTree, image: bpy.types.Image, directional_image=None) -> None:
+    """Refresh an existing group in place so linked materials keep pointing at it."""
+    group.use_fake_user = True
+    _lightmap_group_interface(group)
+    _build_lightmap_group(group, image, directional_image)
+    group[LIGHTMAP_GROUP_VERSION_PROP] = int(LIGHTMAP_GROUP_VERSION)
+
+
+def _pack_directional_image(image_name: str, source_path: Path) -> bpy.types.Image:
+    """Pack S2V's raw directional-irradiance PNG (RG = tangent direction, B = weight)."""
+    image = bpy.data.images.load(str(source_path), check_existing=False)
+    try:
+        image.colorspace_settings.name = "Non-Color"
+    except TypeError:
+        pass
+    old = bpy.data.images.get(image_name)
+    if old is not None and old != image:
+        try:
+            old.user_remap(image)
+        except Exception:
+            pass
+        try:
+            bpy.data.images.remove(old)
+        except Exception:
+            pass
+    image.name = image_name
+    image.pack()
+    return image
 
 
 def _encode_irradiance(image_name: str, source_path: Path, res: int) -> bpy.types.Image:
@@ -876,6 +1042,84 @@ def _nolm_material(material: bpy.types.Material) -> bpy.types.Material:
     return copy
 
 
+def _normal_map_color_socket(principled):
+    """The tangent-space normal colour socket feeding the Principled normal."""
+    normal = principled.inputs.get("Normal") if principled is not None else None
+    if normal is None or not normal.is_linked:
+        return None
+    stack = [normal.links[0].from_socket]
+    seen = set()
+    while stack:
+        socket = stack.pop()
+        node = socket.node
+        key = (node.name, socket.identifier or socket.name)
+        if key in seen:
+            continue
+        seen.add(key)
+        if node.type == "NORMAL_MAP":
+            color = node.inputs.get("Color")
+            if color is not None and color.is_linked:
+                return color.links[0].from_socket
+            return None
+        if node.type == "GROUP":
+            # A shared group (CS2_Live_Wetness) forwards the matching input.
+            candidate = node.inputs.get(socket.name)
+            if candidate is not None and candidate.is_linked:
+                stack.append(candidate.links[0].from_socket)
+            continue
+        if node.type == "REROUTE":
+            if node.inputs and node.inputs[0].is_linked:
+                stack.append(node.inputs[0].links[0].from_socket)
+            continue
+        for inp in node.inputs:
+            if inp.is_linked:
+                stack.append(inp.links[0].from_socket)
+    return None
+
+
+def _wire_lightmap_normal(material: bpy.types.Material, group: bpy.types.ShaderNodeTree) -> bool:
+    """Feed the material's tangent-space normal map into the lightmap group's normal input."""
+    tree = material.node_tree
+    if tree is None:
+        return False
+    group_node = next((n for n in tree.nodes if n.type == "GROUP" and n.node_tree == group), None)
+    if group_node is None:
+        return False
+    target = group_node.inputs.get("Normal TS")
+    if target is None:
+        return False
+    if target.is_linked:
+        return True
+    principled = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    source = _normal_map_color_socket(principled)
+    if source is None:
+        return False
+    decode = tree.nodes.get("CS2 Lightmap Normal Decode")
+    if decode is None:
+        decode = tree.nodes.new("ShaderNodeVectorMath")
+        decode.name = "CS2 Lightmap Normal Decode"
+        decode.label = "Normal RGB x 2"
+        decode.operation = "MULTIPLY"
+        decode.inputs[1].default_value = (2.0, 2.0, 2.0)
+        decode.location = (group_node.location.x - 420.0, group_node.location.y - 240.0)
+    bias = tree.nodes.get("CS2 Lightmap Normal Bias")
+    if bias is None:
+        bias = tree.nodes.new("ShaderNodeVectorMath")
+        bias.name = "CS2 Lightmap Normal Bias"
+        bias.label = "Normal 2c - 1"
+        bias.operation = "ADD"
+        bias.inputs[1].default_value = (-1.0, -1.0, -1.0)
+        bias.location = (group_node.location.x - 240.0, group_node.location.y - 240.0)
+    for link in list(decode.inputs[0].links):
+        tree.links.remove(link)
+    for link in list(bias.inputs[0].links):
+        tree.links.remove(link)
+    tree.links.new(source, decode.inputs[0])
+    tree.links.new(decode.outputs[0], bias.inputs[0])
+    tree.links.new(bias.outputs[0], target)
+    return True
+
+
 def _inject_lightmap_material(material: bpy.types.Material, group: bpy.types.ShaderNodeTree) -> bool:
     if material is None or material.get(NOLM_MATERIAL_PROP) or material.name.endswith(NOLM_MATERIAL_SUFFIX):
         return False
@@ -946,6 +1190,10 @@ def _inject_lightmap_material(material: bpy.types.Material, group: bpy.types.Sha
         material.cycles.emission_sampling = "NONE"
     except Exception:
         pass
+    try:
+        _wire_lightmap_normal(material, group)
+    except Exception:
+        pass
     material[LIGHTMAP_MATERIAL_PROP] = 1
     return True
 
@@ -959,7 +1207,26 @@ def _patch_lightmap_worlds(name: str) -> int:
         if world.get(WORLD_KIND_PROP, "sky") != "sky":
             continue
         tree = world.node_tree
-        if tree is None or tree.nodes.get(LIGHTMAP_SKY_BASE_NODE) is not None:
+        if tree is None:
+            continue
+        existing = tree.nodes.get(LIGHTMAP_SKY_BASE_NODE)
+        if existing is not None:
+            # v5 libraries cut the sky for every non-camera ray (including glossy
+            # reflections). Keep the cut diffuse-only so wet/metallic reflections
+            # still see the real sky.
+            cut = tree.nodes.get("CS2 Lightmap Sky Cut")
+            light_path = tree.nodes.get("CS2 Lightmap Sky Light Path")
+            diffuse = _output(light_path, "Is Diffuse Ray") if light_path is not None else None
+            if cut is not None and diffuse is not None and cut.inputs[1].is_linked:
+                link = cut.inputs[1].links[0]
+                if link.from_node.name == "CS2 Lightmap Sky NonCamera":
+                    tree.links.remove(link)
+                    tree.links.new(diffuse, cut.inputs[1])
+                    try:
+                        tree.nodes.remove(link.from_node)
+                    except Exception:
+                        pass
+                    patched += 1
             continue
         background = next((node for node in tree.nodes if node.type == "BACKGROUND"), None)
         if background is None:
@@ -996,10 +1263,8 @@ def _patch_lightmap_worlds(name: str) -> int:
         )
         light_path = nodes.new("ShaderNodeLightPath")
         light_path.name = "CS2 Lightmap Sky Light Path"
-        non_camera = _math(
-            nodes, links, "SUBTRACT", 1.0, _output(light_path, "Is Camera Ray"), name="CS2 Lightmap Sky NonCamera"
-        )
-        cut = _math(nodes, links, "MULTIPLY", amount, non_camera, name="CS2 Lightmap Sky Cut")
+        diffuse_rays = _output(light_path, "Is Diffuse Ray")
+        cut = _math(nodes, links, "MULTIPLY", amount, diffuse_rays, name="CS2 Lightmap Sky Cut")
         factor = _math(nodes, links, "SUBTRACT", 1.0, cut, name="CS2 Lightmap Sky Factor")
         base = nodes.new("ShaderNodeValue")
         base.name = LIGHTMAP_SKY_BASE_NODE
@@ -1034,13 +1299,23 @@ def _apply_lightmaps(top: bpy.types.Collection, extras: dict, name: str) -> dict
             models[str(key).lower()] = int(value)
         except (TypeError, ValueError):
             continue
-    image = _encode_irradiance(f"CS2 Lightmap {name} irradiance", Path(raw), res)
+    image = _encode_irradiance(maplightmaps.irradiance_image_name(name), Path(raw), res)
+    directional_raw = str(data.get("directional") or "")
+    directional_image = None
+    if directional_raw and Path(directional_raw).is_file():
+        try:
+            directional_image = _pack_directional_image(
+                maplightmaps.directional_image_name(name), Path(directional_raw)
+            )
+        except Exception as exc:
+            print("MAP lightmap directional skipped:", exc)
+    if directional_image is None:
+        directional_image = bpy.data.images.get(maplightmaps.directional_image_name(name))
     group = bpy.data.node_groups.get(LIGHTMAP_GROUP_NAME)
-    if group is None or not any(node.type == "TEX_IMAGE" for node in group.nodes):
-        group = _make_lightmap_group(image)
+    if group is None:
+        group = _make_lightmap_group(image, directional_image)
     else:
-        _update_group_image(group, image)
-        group.use_fake_user = True
+        _rebuild_lightmap_group(group, image, directional_image)
 
     stats = {
         "lightmapped": 0,
@@ -1050,6 +1325,7 @@ def _apply_lightmaps(top: bpy.types.Collection, extras: dict, name: str) -> dict
         "materials": 0,
         "nolm": 0,
         "worlds": 0,
+        "directional": 1 if directional_image is not None else 0,
     }
     lightmapped: list[bpy.types.Object] = []
     others: list[bpy.types.Object] = []
@@ -1106,6 +1382,8 @@ def _apply_lightmaps(top: bpy.types.Collection, extras: dict, name: str) -> dict
         try:
             if _inject_lightmap_material(material, group):
                 stats["materials"] += 1
+            else:
+                _wire_lightmap_normal(material, group)
         except Exception as exc:
             print("MAP lightmap material skipped:", material.name, exc)
 

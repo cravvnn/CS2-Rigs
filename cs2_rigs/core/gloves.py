@@ -1236,7 +1236,11 @@ def _newer(p, textures, size, wear, u, v):
 # --------------------------------------------------------------------------- #
 MIN_CUFF_SCALE = 0.74
 MAX_CUFF_SCALE = 1.0  # an arm as wide as the cuff (a sleeve) is already filled
-CUFF_CLEARANCE = 0.001  # metres of gap left between the wrist and a fitted cuff
+MAX_CUFF_STRETCH = 1.25  # per-angle stretch allowed to give a tight axis clearance
+CUFF_CLEARANCE = 0.003  # metres of gap kept outside the wrist's radial contour
+CUFF_ARM_ORDER = 4  # Fourier harmonics of the smooth wrist contour
+CUFF_SHAPE_ORDER = 6  # Fourier harmonics of the cuff's convex hull contour
+CUFF_PROFILE_SAMPLES = 360
 
 
 @dataclass(frozen=True)
@@ -1246,6 +1250,101 @@ class CuffFit:
     scale: float
     arm_radius: float
     cuff_radius: float
+
+
+@dataclass(frozen=True)
+class CuffProfileFit:
+    """Per-angle radial fit that wraps a glove cuff around an elliptical wrist."""
+
+    arm_coeffs: tuple[float, ...]  # Fourier coefficients of the fitted wrist contour (with clearance)
+    cuff_coeffs: tuple[float, ...]  # Fourier coefficients of the cuff's smooth outer contour
+    clearance: float
+    scale: float  # median per-angle scale, for logging
+    arm_radius: float
+    cuff_radius: float
+    min_scale: float = MIN_CUFF_SCALE
+    max_scale: float = MAX_CUFF_STRETCH
+
+    def target_radius(self, theta: float) -> float:
+        """Radial distance from the forearm axis the cuff must stay outside."""
+        return max(1e-4, _fourier_eval(self.arm_coeffs, theta))
+
+    def scale_at(self, theta: float) -> float:
+        """Radial scale factor for a cuff vertex at angle `theta`."""
+        cuff = max(1e-4, _fourier_eval(self.cuff_coeffs, theta))
+        return min(self.max_scale, max(self.min_scale, self.target_radius(theta) / cuff))
+
+
+def _fourier_design(theta: np.ndarray, order: int) -> np.ndarray:
+    columns = [np.ones_like(theta)]
+    for k in range(1, order + 1):
+        columns.append(np.cos(k * theta))
+        columns.append(np.sin(k * theta))
+    return np.column_stack(columns)
+
+
+def _fourier_fit(radii: np.ndarray, theta: np.ndarray, order: int) -> np.ndarray:
+    coeffs, *_ = np.linalg.lstsq(_fourier_design(theta, order), radii, rcond=None)
+    return coeffs
+
+
+def _fourier_values(coeffs, theta: np.ndarray) -> np.ndarray:
+    order = (len(coeffs) - 1) // 2
+    return _fourier_design(theta, order) @ np.asarray(coeffs, dtype=np.float64)
+
+
+def _fourier_eval(coeffs, theta: float) -> float:
+    value = float(coeffs[0])
+    for k in range(1, (len(coeffs) - 1) // 2 + 1):
+        value += float(coeffs[2 * k - 1]) * math.cos(k * theta) + float(coeffs[2 * k]) * math.sin(k * theta)
+    return value
+
+
+def _convex_hull(points: np.ndarray) -> np.ndarray:
+    """2D convex hull (monotonic chain) of points, counter-clockwise."""
+    pts = sorted({(round(float(p[0]), 9), round(float(p[1]), 9)) for p in points})
+    if len(pts) <= 2:
+        return np.asarray(pts, dtype=np.float64)
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+    upper = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+    return np.asarray(lower[:-1] + upper[:-1], dtype=np.float64)
+
+
+def _hull_radial(hull: np.ndarray, theta: np.ndarray) -> np.ndarray:
+    """Distance from the origin to a convex polygon along rays at `theta`."""
+    out = np.full(len(theta), np.nan, dtype=np.float64)
+    if len(hull) < 3:
+        return out
+    for index, angle in enumerate(theta):
+        dx, dy = math.cos(float(angle)), math.sin(float(angle))
+        best = None
+        for i in range(len(hull)):
+            x1, y1 = hull[i]
+            x2, y2 = hull[(i + 1) % len(hull)]
+            ex, ey = x2 - x1, y2 - y1
+            den = dx * ey - dy * ex
+            if abs(den) < 1e-12:
+                continue
+            t = (x1 * ey - y1 * ex) / den
+            u = (x1 * dy - y1 * dx) / den
+            if t > 0.0 and -1e-9 <= u <= 1.0 + 1e-9:
+                if best is None or t > best:
+                    best = t
+        if best is not None:
+            out[index] = best
+    return out
 
 
 def cuff_fit(
@@ -1263,9 +1362,9 @@ def cuff_fit(
     cuff is modelled around the shared bare-arm template, whose forearm passes
     through the wrist and fills the cuff. A custom arm that stops at the wrist
     leaves the cuff tunnel empty and visibly wider than the arm, so its cross
-    section is scaled down to wrap the arm with a small clearance. Sleeved
-    agents (arm wider than the cuff) and already-snug shared arms are left
-    alone.
+    section is wrapped around the arm's outermost contour with a positive
+    clearance. Sleeved agents (arm wider than the cuff) and already-snug shared
+    arms are left alone.
     """
     arm = np.asarray(arm_points, dtype=np.float64)
     cuff = np.asarray(cuff_points, dtype=np.float64)
@@ -1273,8 +1372,8 @@ def cuff_fit(
         return None
     if len(arm) < 4 or len(cuff) < 4:
         return None
-    arm_radius = float(np.percentile(np.hypot(arm[:, 1], arm[:, 2]), 95))
-    cuff_radius = float(np.percentile(np.hypot(cuff[:, 1], cuff[:, 2]), 95))
+    arm_radius = float(np.max(np.hypot(arm[:, 1], arm[:, 2])))
+    cuff_radius = float(np.max(np.hypot(cuff[:, 1], cuff[:, 2])))
     if cuff_radius <= 1e-6 or arm_radius <= 1e-6:
         return None
     ratio = (arm_radius + clearance) / cuff_radius
@@ -1282,3 +1381,75 @@ def cuff_fit(
         return None
     scale = round(max(min_scale, ratio), 4)
     return CuffFit(scale=scale, arm_radius=round(arm_radius, 5), cuff_radius=round(cuff_radius, 5))
+
+
+def cuff_profile_fit(
+    arm_points,
+    cuff_points,
+    *,
+    clearance: float = CUFF_CLEARANCE,
+    min_scale: float = MIN_CUFF_SCALE,
+    max_scale: float = MAX_CUFF_SCALE,
+    stretch: float = MAX_CUFF_STRETCH,
+    arm_order: int = CUFF_ARM_ORDER,
+    cuff_order: int = CUFF_SHAPE_ORDER,
+) -> CuffProfileFit | None:
+    """Per-angle radial fit of a glove cuff around an elliptical bare wrist.
+
+    `arm_points` are the wrist's outer skin samples `(t, u, v)`; `cuff_points`
+    are the cuff's rim/overlap samples. A smooth periodic Fourier contour is
+    fitted to the arm and raised so every arm sample has at least `clearance`
+    metres outside it. The cuff's outer contour is taken from the convex hull
+    of its rim samples, fitted smoothly, and each angle's radial scale maps
+    that contour onto the target. Narrow axes may stretch slightly (up to
+    `stretch`) so a cuff modelled for the wider template keeps positive
+    clearance instead of biting into the arm on its wide axis.
+    """
+    arm = np.asarray(arm_points, dtype=np.float64)
+    cuff = np.asarray(cuff_points, dtype=np.float64)
+    if arm.ndim != 2 or cuff.ndim != 2 or arm.shape[1] != 3 or cuff.shape[1] != 3:
+        return None
+    if len(arm) < 4 or len(cuff) < 4:
+        return None
+    arm_r = np.hypot(arm[:, 1], arm[:, 2])
+    cuff_r = np.hypot(cuff[:, 1], cuff[:, 2])
+    arm_theta = np.arctan2(arm[:, 2], arm[:, 1])
+    cuff_theta = np.arctan2(cuff[:, 2], cuff[:, 1])
+    arm_radius = float(np.percentile(arm_r, 95))
+    cuff_radius = float(np.percentile(cuff_r, 95))
+    if arm_radius <= 1e-6 or cuff_radius <= 1e-6:
+        return None
+    if (arm_radius + clearance) / cuff_radius >= max_scale:
+        return None  # sleeve wider than the cuff, or shared arm already filling it
+
+    order = min(arm_order, max(1, (len(arm) - 1) // 2))
+    arm_coeffs = _fourier_fit(arm_r, arm_theta, order)
+    predicted = _fourier_values(arm_coeffs, arm_theta)
+    extra = max(0.0, float(np.max(arm_r + clearance - predicted)))
+    arm_coeffs = arm_coeffs.copy()
+    arm_coeffs[0] += extra
+
+    grid = np.linspace(-math.pi, math.pi, CUFF_PROFILE_SAMPLES, endpoint=False)
+    hull = _convex_hull(cuff[:, 1:3])
+    radial = _hull_radial(hull, grid)
+    if np.all(np.isfinite(radial)) and np.all(radial > 1e-6):
+        cuff_shape_order = min(cuff_order, max(2, len(hull)))
+        cuff_coeffs = _fourier_fit(radial, grid, cuff_shape_order)
+    else:
+        cuff_shape_order = min(cuff_order, max(1, (len(cuff) - 1) // 2))
+        cuff_coeffs = _fourier_fit(cuff_r, cuff_theta, cuff_shape_order)
+    if float(np.min(_fourier_values(cuff_coeffs, grid))) <= 1e-6:
+        return None
+    target = _fourier_values(arm_coeffs, grid)
+    shape = _fourier_values(cuff_coeffs, grid)
+    ratios = np.clip(target / shape, min_scale, stretch)
+    return CuffProfileFit(
+        arm_coeffs=tuple(float(value) for value in arm_coeffs),
+        cuff_coeffs=tuple(float(value) for value in cuff_coeffs),
+        clearance=float(clearance),
+        scale=round(float(np.median(ratios)), 4),
+        arm_radius=round(arm_radius, 5),
+        cuff_radius=round(cuff_radius, 5),
+        min_scale=float(min_scale),
+        max_scale=float(stretch),
+    )

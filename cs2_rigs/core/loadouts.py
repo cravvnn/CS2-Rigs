@@ -209,6 +209,9 @@ class GenSticker:
     offset: tuple[float, float] | None = None
     rotation: float | None = None
     scale: float | None = None
+    # CS2/G2 stickers carry a size multiplier (1.0 = preset size); the legacy
+    # extended !gen form carries the shader's inverse-size scale directly.
+    scale_is_shader: bool = False
 
     @property
     def placed(self) -> bool:
@@ -216,6 +219,16 @@ class GenSticker:
 
 
 EMPTY_STICKER = GenSticker()
+
+
+@dataclass(frozen=True)
+class GenCharm:
+    """A charm from a !gen/G2/inspect code: keychain id, pattern and placement."""
+
+    id: int
+    pattern: int = 0
+    offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    scale: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -228,6 +241,9 @@ class GenCode:
     stickers: tuple[GenSticker, ...] = ()
     command: str = "gen"
     extended: bool = False
+    charm: GenCharm | None = None
+    stattrak: int | None = None
+    nametag: str | None = None
 
     def __post_init__(self) -> None:
         slots = list(self.stickers[:MAX_STICKERS])
@@ -288,6 +304,7 @@ def _sticker(
     y: float = 0.0,
     rotation: float = 0.0,
     scale: float = 0.0,
+    scale_is_shader: bool = False,
 ) -> GenSticker:
     if sticker_id == 0:
         return EMPTY_STICKER
@@ -297,6 +314,7 @@ def _sticker(
         offset=(x, y) if (x or y) else None,
         rotation=rotation or None,
         scale=scale or None,
+        scale_is_shader=bool(scale_is_shader and scale),
     )
 
 
@@ -558,6 +576,15 @@ def _parse_g2_code(
             rotation=float(row["rotation"]),
             scale=float(row["scale"]),
         )
+    keychain = fields.get("keychain")
+    charm = None
+    if keychain and keychain.get("id"):
+        charm = GenCharm(
+            id=int(keychain["id"]),
+            pattern=int(keychain.get("pattern", 0)),
+            offset=(float(keychain["x"]), float(keychain["y"]), float(keychain["z"])),
+            scale=float(keychain.get("scale") or 1.0),
+        )
     return _finalize_code(
         item,
         fields["paint_id"],
@@ -567,6 +594,9 @@ def _parse_g2_code(
         "gengl" if item.is_glove else "gen",
         paints=paints,
         stickers=stickers,
+        charm=charm,
+        stattrak=int(fields["stat_trak_kills"]) if fields.get("stat_trak") else None,
+        nametag=fields.get("name_tag") or None,
     )
 
 
@@ -641,8 +671,10 @@ def _decode_preview_block(buf: bytes) -> dict:
         "wear": 0.0,
         "rarity": 0,
         "quality": 0,
+        "kill_eater_value": 0,
         "name_tag": "",
         "stickers": [],
+        "keychains": [],
         "keychain": None,
     }
     wear_seen = False
@@ -667,6 +699,8 @@ def _decode_preview_block(buf: bytes) -> dict:
                 wear_seen = True
             elif field == 8:
                 result["seed"] = value
+            elif field == 10:
+                result["kill_eater_value"] = value
         elif wire == 5:
             if pos + 4 > len(buf):
                 raise ValueError("truncated protobuf field")
@@ -690,7 +724,10 @@ def _decode_preview_block(buf: bytes) -> dict:
                 if sticker["id"]:
                     result["stickers"].append(sticker)
             elif field == 20:
-                result["keychain"] = _decode_sticker_block(sub)
+                keychain = _decode_sticker_block(sub)
+                if keychain["id"]:
+                    result["keychains"].append(keychain)
+                    result["keychain"] = keychain
         else:
             raise ValueError("unsupported protobuf wire type")
         if pos > len(buf):
@@ -769,6 +806,25 @@ def _parse_inspect_hex(
     if not math.isfinite(wear):
         wear = 0.0
     wear = max(0.0, min(1.0, wear))
+    charm = None
+    for row in fields.get("keychains") or []:
+        if not row.get("id"):
+            continue
+        scale = float(row.get("scale", 1.0))
+        if not math.isfinite(scale) or scale <= 0.0:
+            scale = 1.0
+        x = float(row.get("x", 0.0)) if math.isfinite(float(row.get("x", 0.0))) else 0.0
+        y = float(row.get("y", 0.0)) if math.isfinite(float(row.get("y", 0.0))) else 0.0
+        z = float(row.get("z", 0.0)) if math.isfinite(float(row.get("z", 0.0))) else 0.0
+        charm = GenCharm(
+            id=int(row["id"]),
+            pattern=max(0, int(row.get("pattern", 0) or 0)),
+            offset=(x, y, z),
+            scale=scale,
+        )
+        break
+    kills = int(fields.get("kill_eater_value", 0) or 0)
+    stattrak = max(0, kills) if (int(fields.get("quality", 0) or 0) == 9 or kills > 0) else None
     return _finalize_code(
         item,
         int(fields["paintindex"]),
@@ -778,6 +834,9 @@ def _parse_inspect_hex(
         "gengl" if item.is_glove else "gen",
         paints=paints,
         stickers=stickers,
+        charm=charm,
+        stattrak=stattrak,
+        nametag=fields.get("name_tag") or None,
     )
 
 
@@ -850,6 +909,9 @@ def _finalize_code(
     paints: dict[int, object] | set[int] | None = None,
     stickers: dict[int, object] | set[int] | None = None,
     extended: bool = False,
+    charm: GenCharm | None = None,
+    stattrak: int | None = None,
+    nametag: str | None = None,
 ) -> GenCode:
     if paint_id and paints is not None and paint_id not in paints:
         raise LoadoutError(f"Unknown paint kit id {paint_id}. Use the paint id a !gen generator shows for the finish.")
@@ -867,6 +929,36 @@ def _finalize_code(
         if any(sticker.id for sticker in padded):
             raise LoadoutError("Glove codes do not carry stickers; remove the extra numbers.")
         padded = [EMPTY_STICKER] * MAX_STICKERS
+        charm = None
+        stattrak = None
+        nametag = None
+    charm_out = None
+    if charm is not None and charm.id > 0:
+        values = list(charm.offset[:3]) + [0.0, 0.0, 0.0]
+        offset = tuple(
+            max(-CHARM_OFFSET_LIMIT, min(CHARM_OFFSET_LIMIT, float(values[index]))) for index in range(3)
+        )
+        try:
+            scale = float(charm.scale)
+        except (TypeError, ValueError):
+            scale = 1.0
+        if not math.isfinite(scale) or scale <= 0.0:
+            scale = 1.0
+        scale = max(CHARM_SCALE_MIN, min(CHARM_SCALE_MAX, scale))
+        charm_out = GenCharm(
+            id=int(charm.id),
+            pattern=max(0, int(charm.pattern)),
+            offset=offset,
+            scale=scale,
+        )
+    stattrak_out = None
+    if stattrak is not None:
+        stattrak_out = max(0, min(MAX_KILLS, int(stattrak)))
+    nametag_out = None
+    if nametag is not None:
+        text = str(nametag).strip()
+        if text:
+            nametag_out = text[:NAME_TAG_LIMIT]
     return GenCode(
         defindex=item.defindex,
         paint_id=paint_id,
@@ -876,6 +968,9 @@ def _finalize_code(
         stickers=tuple(padded),
         command=command,
         extended=extended,
+        charm=charm_out,
+        stattrak=stattrak_out,
+        nametag=nametag_out,
     )
 
 
@@ -928,7 +1023,7 @@ def _placed_sticker_slots(trailing: list[str], stickers) -> list[GenSticker]:
         scale = _number(trailing[index + 5], f"Sticker {slot} scale", minimum=0.0, maximum=STICKER_SCALE_LIMIT)
         if stickers is not None and sticker_id and sticker_id not in stickers:
             raise LoadoutError(f"Unknown sticker id {sticker_id} in slot {slot}.")
-        slots.append(_sticker(sticker_id, scrape, x=x, y=y, rotation=rotation, scale=scale))
+        slots.append(_sticker(sticker_id, scrape, x=x, y=y, rotation=rotation, scale=scale, scale_is_shader=True))
     return slots
 
 
@@ -968,13 +1063,16 @@ def _parse_numeric(
         # cs2inspects !g: five sticker pairs followed by keychain id and pattern.
         classic = None
         try:
-            _integer(trailing[10], "Charm id", minimum=0)
-            _integer(trailing[11], "Charm pattern", minimum=0)
+            charm_id = _integer(trailing[10], "Charm id", minimum=0)
+            charm_pattern = _integer(trailing[11], "Charm pattern", minimum=0)
             classic = _sticker_pair_slots(trailing[:10], stickers)
         except LoadoutError:
             classic = None
         if classic is not None:
-            return _finalize_code(item, paint_id, seed, wear, classic, command, paints=paints, stickers=stickers)
+            charm = GenCharm(id=charm_id, pattern=charm_pattern) if charm_id else None
+            return _finalize_code(
+                item, paint_id, seed, wear, classic, command, paints=paints, stickers=stickers, charm=charm
+            )
     if trailing and len(trailing) % 6 == 0 and len(trailing) <= MAX_STICKERS * 6:
         slots = _placed_sticker_slots(trailing, stickers)
         return _finalize_code(
@@ -1036,14 +1134,32 @@ def _parse_gens(
         if not sticker_id:
             continue
         slots[slot] = _sticker(sticker_id, scrape, x=x, y=y, rotation=rotation)
-    _integer(trailing[30], "StatTrak flag", minimum=0, maximum=1)
-    _integer(trailing[31], "StatTrak kills", minimum=0, maximum=1048575)
-    _integer(trailing[32], "Charm id", minimum=0)
-    for offset_index, label in ((33, "Charm X offset"), (34, "Charm Y offset"), (35, "Charm Z offset")):
-        _number(trailing[offset_index], label)
-    _integer(trailing[36], "Charm pattern", minimum=0)
+    charm_id = _integer(trailing[32], "Charm id", minimum=0)
+    charm_x = _number(trailing[33], "Charm X offset")
+    charm_y = _number(trailing[34], "Charm Y offset")
+    charm_z = _number(trailing[35], "Charm Z offset")
+    charm_pattern = _integer(trailing[36], "Charm pattern", minimum=0)
+    stat_flag = _integer(trailing[30], "StatTrak flag", minimum=0, maximum=1)
+    stat_kills = _integer(trailing[31], "StatTrak kills", minimum=0, maximum=1048575)
+    charm = (
+        GenCharm(id=charm_id, pattern=charm_pattern, offset=(charm_x, charm_y, charm_z))
+        if charm_id > 0
+        else None
+    )
+    nametag = " ".join(trailing[37:]).strip() or None
     return _finalize_code(
-        item, paint_id, seed, wear, slots, "gen", paints=paints, stickers=stickers, extended=True
+        item,
+        paint_id,
+        seed,
+        wear,
+        slots,
+        "gen",
+        paints=paints,
+        stickers=stickers,
+        extended=True,
+        charm=charm,
+        stattrak=stat_kills if stat_flag else None,
+        nametag=nametag,
     )
 
 

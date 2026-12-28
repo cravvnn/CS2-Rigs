@@ -36,6 +36,8 @@ from .core import maplights
 from .core import maplive as core_maplive
 from .core.maplightmaps import (
     LIGHTMAP_ATTR,
+    LIGHTMAP_EEVEE_GAIN,
+    LIGHTMAP_GAIN_ATTR,
     LIGHTMAP_READY_PROP,
     LIGHTMAP_RES_PROP,
     LIGHTMAP_SKY_BASE_NODE,
@@ -1368,25 +1370,42 @@ def lightmap(scene) -> float:
 
 
 def _lightmap_sky_fill(scene, active: bool) -> float:
-    """EEVEE keeps half the sky fill so agents stay lit without screen-space GI."""
+    """Sky lighting kept in Hybrid: half in EEVEE (no screen-space GI), a quarter in Cycles.
+
+    The Cycles fill keeps unlightmapped props, agents and rough reflections grounded;
+    the sky cut itself is diffuse-only, so glossy reflections always see the real sky.
+    """
     if not active or scene is None:
         return 0.0
     try:
         engine = str(scene.render.engine)
     except Exception:
         return 0.0
-    return 0.5 if engine.startswith("BLENDER_EEVEE") else 0.0
+    return 0.5 if engine.startswith("BLENDER_EEVEE") else 0.25
 
 
-def set_lightmap(scene, value: float, sky_fill: float = 0.0) -> None:
+def _lightmap_gain(scene, active: bool) -> float:
+    """Emission gain of the lightmap in Hybrid: 1.0 in Cycles, higher in EEVEE (no GI bounce)."""
+    if not active or scene is None:
+        return 1.0
+    try:
+        engine = str(scene.render.engine)
+    except Exception:
+        return 1.0
+    return LIGHTMAP_EEVEE_GAIN if engine.startswith("BLENDER_EEVEE") else 1.0
+
+
+def set_lightmap(scene, value: float, sky_fill: float = 0.0, gain: float = 1.0) -> None:
     """Drive `CS2_Live_Lightmap` and the sky cut through the local view layer attributes."""
     if scene is None:
         return
     strength = max(0.0, float(value))
     fill = _clamp(float(sky_fill), 0.0, 1.0)
+    gain_value = max(0.001, float(gain))
     for view_layer in scene.view_layers:
         view_layer[LIGHTMAP_ATTR] = strength
         view_layer[LIGHTMAP_SKY_FILL_ATTR] = fill
+        view_layer[LIGHTMAP_GAIN_ATTR] = gain_value
     try:
         scene[LIGHTMAP_ATTR] = strength
     except Exception:
@@ -1403,9 +1422,9 @@ def _lightmap_active(collection, st: dict) -> tuple[bool, float]:
 def _apply_lightmap(scene, name: str, collection, st: dict) -> bool:
     active, value = _lightmap_active(collection, st)
     if not active:
-        set_lightmap(scene, 0.0, 0.0)
+        set_lightmap(scene, 0.0, 0.0, 1.0)
         return False
-    set_lightmap(scene, value, _lightmap_sky_fill(scene, True))
+    set_lightmap(scene, value, _lightmap_sky_fill(scene, True), _lightmap_gain(scene, True))
     return True
 
 
@@ -1420,7 +1439,12 @@ def sync_lightmaps(scene) -> None:
             continue
         st = state(scene, name, collection)
         active, value = _lightmap_active(collection, st)
-        set_lightmap(scene, value if active else 0.0, _lightmap_sky_fill(scene, active))
+        set_lightmap(
+            scene,
+            value if active else 0.0,
+            _lightmap_sky_fill(scene, active),
+            _lightmap_gain(scene, active),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1892,6 +1916,8 @@ def initialize(scene, name: str, collection=None) -> None:
             view_layer[LIGHTMAP_ATTR] = 0.0
         if LIGHTMAP_SKY_FILL_ATTR not in view_layer.keys():
             view_layer[LIGHTMAP_SKY_FILL_ATTR] = 0.0
+        if LIGHTMAP_GAIN_ATTR not in view_layer.keys():
+            view_layer[LIGHTMAP_GAIN_ATTR] = 1.0
     if LIGHTMAP_ATTR not in scene.keys():
         scene[LIGHTMAP_ATTR] = 0.0
     animated = _animated_collection(collection)

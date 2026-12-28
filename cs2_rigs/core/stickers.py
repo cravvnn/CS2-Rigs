@@ -22,6 +22,8 @@ MAX_SLOTS = 5
 
 STICKERS_PROP = "cs2rig_stickers"
 STICKER_BASE_MATERIAL_PROP = "cs2rig_sticker_base_material"
+FALLBACK_OFFSET = (0.0, -0.4)
+FALLBACK_SCALE = 14.1
 
 FINISH_TYPES = ("Paper", "Holo", "Foil", "Glitter", "Gold", "Lenticular")
 
@@ -260,6 +262,121 @@ def _pair(value, default: tuple[float, float]) -> tuple[float, float]:
         except (TypeError, ValueError):
             return default
     return default
+
+
+@dataclass(frozen=True)
+class StickerPlacement:
+    """Shader-space placement resolved from a slot's anchor preset and CS2 deltas."""
+
+    anchor: int  # anchor slot whose preset the sticker is relative to (-1 when none)
+    offset: tuple[float, float]  # absolute shader UV offset
+    scale: float  # shader inverse-size scale
+    rotation_turns: float
+
+
+def anchor_slot(defaults: BodyStickerDefaults | None, slot: int) -> int | None:
+    """The slot whose preset anchors `slot`: its own, or the first valid preset.
+
+    Weapons such as the M4A4 and AK-47 publish only four preset anchors (slots
+    0-3). A fifth sticker (slot 4) is free-placed: CS2 anchors its offsets to
+    the first slot's preset instead of having a default of its own.
+    """
+    if defaults is None:
+        return None
+    own = defaults.slots.get(slot)
+    if own is not None and own.scale > 0.0:
+        return slot
+    candidates = sorted(index for index, entry in defaults.slots.items() if entry.scale > 0.0)
+    return candidates[0] if candidates else None
+
+
+def resolve_sticker_placement(
+    defaults: BodyStickerDefaults | None,
+    slot: int,
+    *,
+    offset: tuple[float, float] | None = None,
+    scale: float | None = None,
+    rotation_deg: float | None = None,
+    scale_is_shader: bool = False,
+    fallback_offset: tuple[float, float] = FALLBACK_OFFSET,
+    fallback_scale: float = FALLBACK_SCALE,
+) -> StickerPlacement:
+    """Turn a sticker's CS2 placement values into absolute shader inputs.
+
+    `offset` is a delta from the anchor preset (custom sticker placement),
+    `rotation_deg` is added to the anchor's rotation and `scale` is a size
+    multiplier (1.0 = preset size) unless `scale_is_shader` marks it as an
+    explicit inverse-size shader scale from a legacy extended !gen code.
+    """
+    anchor = anchor_slot(defaults, slot)
+    if anchor is not None and defaults is not None:
+        base = defaults.slots[anchor]
+        base_offset = base.offset
+        base_scale = base.scale
+        base_rotation = base.rotation_turns
+    else:
+        anchor = -1
+        base_offset = fallback_offset
+        base_scale = fallback_scale
+        base_rotation = 0.0
+    dx, dy = offset if offset is not None else (0.0, 0.0)
+    shader_offset = (float(base_offset[0]) + float(dx), float(base_offset[1]) + float(dy))
+    try:
+        requested = float(scale) if scale is not None else 0.0
+    except (TypeError, ValueError):
+        requested = 0.0
+    if not math.isfinite(requested) or requested <= 0.0:
+        shader_scale = float(base_scale)
+    elif scale_is_shader:
+        shader_scale = requested
+    else:
+        shader_scale = float(base_scale) / max(requested, 1e-3)
+    try:
+        delta_rotation = float(rotation_deg) if rotation_deg is not None else 0.0
+    except (TypeError, ValueError):
+        delta_rotation = 0.0
+    rotation_turns = float(base_rotation) + (delta_rotation / 360.0 if math.isfinite(delta_rotation) else 0.0)
+    return StickerPlacement(anchor=anchor, offset=shader_offset, scale=shader_scale, rotation_turns=rotation_turns)
+
+
+def placement_to_gen_values(
+    defaults: BodyStickerDefaults | None,
+    slot: int,
+    *,
+    offset: tuple[float, float] | None = None,
+    scale: float | None = None,
+    rotation_deg: float | None = None,
+    fallback_offset: tuple[float, float] = FALLBACK_OFFSET,
+    fallback_scale: float = FALLBACK_SCALE,
+) -> tuple[tuple[float, float] | None, float | None, float | None]:
+    """Convert absolute shader inputs back to CS2 deltas for a !gen code."""
+    anchor = anchor_slot(defaults, slot)
+    if anchor is not None and defaults is not None:
+        base = defaults.slots[anchor]
+        base_offset = base.offset
+        base_scale = base.scale
+        base_rotation = base.rotation_turns
+    else:
+        base_offset = fallback_offset
+        base_scale = fallback_scale
+        base_rotation = 0.0
+    delta = None
+    if offset is not None:
+        dx = float(offset[0]) - float(base_offset[0])
+        dy = float(offset[1]) - float(base_offset[1])
+        if abs(dx) > 1e-4 or abs(dy) > 1e-4:
+            delta = (dx, dy)
+    shader_scale = None
+    if scale is not None:
+        value = float(scale)
+        if abs(value - float(base_scale)) > 1e-3:
+            shader_scale = value
+    delta_rotation = None
+    if rotation_deg is not None:
+        value = float(rotation_deg) - float(base_rotation) * 360.0
+        if abs(value) > 1e-3:
+            delta_rotation = value
+    return delta, delta_rotation, shader_scale
 
 
 def parse_body_vmat_slots(vmat_values: dict) -> BodyStickerDefaults:

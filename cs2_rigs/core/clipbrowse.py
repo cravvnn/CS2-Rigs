@@ -55,6 +55,11 @@ def folder_title(folder: str) -> str:
     return text[:1].upper() + text[1:]
 
 
+def _is_agent_chicken_clip(clip: Clip) -> bool:
+    """True for chicken-folder menu poses that actually target the human agent skeleton."""
+    return clip.group == "chicken" and "_char" in clip.name.lower()
+
+
 @dataclass(frozen=True)
 class Clip:
     path: str  # "animation/anims/world/rifle/rifle_ak/reload_ak"
@@ -89,7 +94,7 @@ class Clip:
 
     @property
     def usable(self) -> bool:
-        return self.group == "world" or self.group == MENU_GROUP
+        return self.group == "world" or self.group == MENU_GROUP or _is_agent_chicken_clip(self)
 
     @property
     def reason(self) -> str:
@@ -131,6 +136,13 @@ class TreeNode:
             return clip.usable_for("viewmodel")
         if self.key == "other":
             return _is_other(clip, self.mode)
+        if self.mode == "world":
+            if self.key == MENU_GROUP:
+                return clip.group == MENU_GROUP or _is_agent_chicken_clip(clip)
+            if self.key == "chicken_agent":
+                return _is_agent_chicken_clip(clip)
+            if self.key == "chicken":
+                return clip.group == "chicken" and not _is_agent_chicken_clip(clip)
         return clip.group == self.key or clip.category == self.key
 
 
@@ -176,11 +188,18 @@ def build_tree(clips: list[Clip], mode: str = "world") -> list[TreeNode]:
         families = [f for f in WORLD_FAMILIES if f"world/{f}" in categories]
         families += sorted(c.split("/")[1] for c in categories if c.startswith("world/") and c.split("/")[1] not in WORLD_FAMILIES)
         nodes += [TreeNode(f"world/{family}", folder_title(family), 1) for family in families]
-    if MENU_GROUP in groups:
+    has_chicken_agent = any(_is_agent_chicken_clip(clip) for clip in clips)
+    if MENU_GROUP in groups or has_chicken_agent:
         nodes.append(TreeNode(MENU_GROUP, "Menu poses", 0))
         menus = sorted(c for c in categories if c.startswith(MENU_GROUP + "/"))
         nodes += [TreeNode(menu, folder_title(menu.split("/")[1]), 1) for menu in menus]
-    unusable = [g for g in NOT_FOR_AGENTS if g in groups]
+        if has_chicken_agent:
+            nodes.append(TreeNode("chicken_agent", "Chicken poses", 1))
+    unusable = [
+        g
+        for g in NOT_FOR_AGENTS
+        if any(clip.group == g and not clip.usable for clip in clips)
+    ]
     has_other = any(_is_other(clip) for clip in clips)
     if unusable or has_other:
         nodes.append(TreeNode(UNUSABLE_NODE, "Not for agents", 0, dimmed=True, reason="These clips target another skeleton"))

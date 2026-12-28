@@ -183,10 +183,10 @@ def _belongs_to_weapon(obj, armature: bpy.types.Object) -> bool:
     return False
 
 
-def _body_arm_points(armature, glove, default):
-    """Rest-space points of the agent's visible arms, excluding gloves, weapons and first-person parts."""
+def _body_arm_vertices(armature, glove, default):
+    """Rest-space points of the agent's visible arm meshes, with their mesh vertex."""
     arm_inv = armature.matrix_world.inverted()
-    points = []
+    samples = []
     for obj in armature.children_recursive:
         if obj.type != "MESH" or obj is glove or obj is default:
             continue
@@ -196,12 +196,53 @@ def _body_arm_points(armature, glove, default):
         if "firstperson" in name or "defusekit" in name or _belongs_to_weapon(obj, armature):
             continue
         to_arm = arm_inv @ obj.matrix_world
-        points.extend(to_arm @ vertex.co for vertex in obj.data.vertices)
-    return points
+        for vertex in obj.data.vertices:
+            samples.append((to_arm @ vertex.co, obj, vertex.index))
+    return samples
+
+
+def _vertex_weights(obj: bpy.types.Object, index: int) -> dict[str, float]:
+    vertex = obj.data.vertices[index]
+    return {
+        obj.vertex_groups[group.group].name: float(group.weight)
+        for group in vertex.groups
+        if group.weight > 1e-4
+    }
+
+
+def _smooth_weight(t: float, full: float, fade: float) -> float:
+    if t <= full:
+        return 1.0
+    if t >= fade:
+        return 0.0
+    x = 1.0 - (t - full) / (fade - full)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def _wrist_target_weights(arm_points, t_rim: float, t_arm_end: float) -> dict[str, float]:
+    """Average the bare forearm's bone weights at the wrist, keeping four bones."""
+    near = [point for point in arm_points if point[0] >= max(t_arm_end - 0.04, t_rim - 0.02)]
+    sums: dict[str, float] = {}
+    total = 0.0
+    for t, _a, _b, weights in near:
+        factor = math.exp(-(((t - t_rim) / 0.03) ** 2))
+        if factor < 1e-6:
+            continue
+        total += factor
+        for name, value in weights.items():
+            sums[name] = sums.get(name, 0.0) + value * factor
+    if total <= 0.0:
+        return {}
+    ranked = sorted(((name, value / total) for name, value in sums.items()), key=lambda item: -item[1])
+    chosen = {name: value for name, value in ranked[:4] if value > 0.004}
+    norm = sum(chosen.values())
+    if norm <= 0.0:
+        return {}
+    return {name: value / norm for name, value in chosen.items()}
 
 
 def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dict:
-    """Shrink a loose glove cuff onto a bare wrist whose arm stops at the wrist.
+    """Fit a loose glove cuff onto a bare wrist whose arm stops at the wrist.
 
     Some agents (Medium Rare Crasswater and the other shirtless Jungle Raider
     models) carry a custom body arm mesh that ends at the wrist joint, while the
@@ -210,12 +251,18 @@ def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dic
     ring stands open around the wrist with an empty tunnel behind it. Fitting
     only runs when the arm truly ends before the wrist; shared arms that fill
     the cuff and sleeved agents are left untouched.
+
+    The cuff is wrapped per angle around the wrist's actual radial contour with
+    a positive clearance, and any fold vertex still inside the arm is lifted
+    just outside it. The cuff rim's bone weights are blended onto the adjacent
+    bare forearm's weights, fading into the glove's own hand weights across the
+    cuff-to-palm transition, so bent wrists never open a gap.
     """
     if importer.is_viewmodel_arms(armature) or glove.type != "MESH":
         return {}
     default = _default_gloves(armature)
-    body_points = _body_arm_points(armature, glove, default)
-    if len(body_points) < 8:
+    samples = _body_arm_vertices(armature, glove, default)
+    if len(samples) < 8:
         return {}
     glove_to_arm = armature.matrix_world.inverted() @ glove.matrix_world
     arm_to_glove = glove.matrix_world.inverted() @ armature.matrix_world
@@ -244,9 +291,8 @@ def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dic
         if len(glove_side) < 20:
             continue
         t_rim = min(item[1] for item in glove_side)
-        cuff_points = [(t, a, b) for _i, t, a, b in glove_side if t <= t_rim + 0.03]
         arm_points = []
-        for co in body_points:
+        for co, obj, index in samples:
             if co.x * sign < 0.05:
                 continue
             rel = co - elbow
@@ -257,32 +303,88 @@ def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dic
             a, b = radial.dot(u), radial.dot(v)
             if math.hypot(a, b) > 0.095:
                 continue
-            arm_points.append((t, a, b))
+            arm_points.append((t, a, b, _vertex_weights(obj, index)))
         if len(arm_points) < 6:
             continue
         t_arm_end = max(item[0] for item in arm_points)
         if t_arm_end >= 0.99:
             continue  # the arm reaches the wrist inside the glove: the cuff is already filled
         wrist_points = [item for item in arm_points if item[0] >= t_arm_end - 0.07]
-        fit = gloves_mod.cuff_fit(wrist_points, cuff_points)
+        profile_points = [
+            (t, a, b)
+            for _index, t, a, b in glove_side
+            if t <= max(t_rim + 0.03, t_arm_end + 0.015)
+        ]
+        fit = gloves_mod.cuff_profile_fit(
+            [(t, a, b) for t, a, b, _weights in wrist_points],
+            profile_points,
+        )
         if fit is None:
             continue
+        target_weights = _wrist_target_weights(arm_points, t_rim, t_arm_end)
         t_full = t_rim + 0.03
         t_fade = min(1.10, t_rim + 0.21)
+        t_weight_full = max(t_rim + 0.03, t_arm_end + 0.015)
+        t_weight_fade = min(1.12, max(t_rim + 0.21, t_weight_full + 0.10))
+        t_clear_full = t_arm_end + 0.015
+        t_clear_fade = t_arm_end + 0.06
+        groups: dict[str, bpy.types.VertexGroup] = {}
+
+        def group_for(name: str) -> bpy.types.VertexGroup:
+            group = groups.get(name)
+            if group is None:
+                group = glove.vertex_groups.get(name) or glove.vertex_groups.new(name=name)
+                groups[name] = group
+            return group
+
         for index, t, a, b in glove_side:
-            if t >= t_fade:
-                continue
-            if t <= t_full:
-                weight = 1.0
-            else:
-                x = 1.0 - (t - t_full) / (t_fade - t_full)
-                weight = x * x * (3.0 - 2.0 * x)
-            scale = 1.0 + (fit.scale - 1.0) * weight
             vertex = mesh.vertices[index]
             co = glove_to_arm @ vertex.co
             rel = co - elbow
             radial = rel - axis * rel.dot(axis)
-            vertex.co = arm_to_glove @ (co + radial * (scale - 1.0))
+            r0 = radial.length
+            if r0 > 1e-6:
+                theta = math.atan2(radial.dot(v), radial.dot(u))
+                geometry = _smooth_weight(t, t_full, t_fade)
+                scale = 1.0 + (fit.scale_at(theta) - 1.0) * geometry
+                r1 = r0 * scale
+                clearance_weight = _smooth_weight(t, t_clear_full, t_clear_fade)
+                r2 = r1
+                if clearance_weight > 0.0:
+                    target = fit.target_radius(theta)
+                    soft = 0.0015
+                    x = (r1 - target) / soft
+                    if x > 30.0:
+                        soft_length = r1
+                    elif x < -30.0:
+                        soft_length = target
+                    else:
+                        soft_length = target + soft * math.log1p(math.exp(x))
+                    r2 = r1 + (soft_length - r1) * clearance_weight
+                if abs(r2 - r0) > 1e-9:
+                    vertex.co = arm_to_glove @ (co + radial * ((r2 - r0) / r0))
+            weight = _smooth_weight(t, t_weight_full, t_weight_fade) if target_weights else 0.0
+            if weight > 1e-4:
+                old_weights = {
+                    glove.vertex_groups[group.group].name: float(group.weight)
+                    for group in vertex.groups
+                    if group.weight > 1e-5
+                }
+                combined = {}
+                for name in set(old_weights) | set(target_weights):
+                    value = old_weights.get(name, 0.0) * (1.0 - weight) + target_weights.get(name, 0.0) * weight
+                    if value > 0.001:
+                        combined[name] = value
+                ranked = sorted(combined.items(), key=lambda item: -item[1])[:4]
+                total = sum(value for _name, value in ranked)
+                new_weights = {name: value / total for name, value in ranked} if total > 0.0 else {}
+                for name in old_weights:
+                    if name not in new_weights:
+                        group = glove.vertex_groups.get(name)
+                        if group is not None:
+                            group.remove([index])
+                for name, value in new_weights.items():
+                    group_for(name).add([index], value, "REPLACE")
         result[side] = fit.scale
     if result:
         mesh.update()

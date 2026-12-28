@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import pytest
 
@@ -406,3 +408,51 @@ def test_cuff_fit_clamps_and_needs_points():
     assert fit is not None and fit.scale == pytest.approx(gloves.MIN_CUFF_SCALE)
     assert gloves.cuff_fit(arm[:3], cuff) is None
     assert gloves.cuff_fit(arm, cuff[:3]) is None
+
+
+def ellipse_points(count, ax, ay, t):
+    return [
+        (t, ax * math.cos(2.0 * math.pi * index / count), ay * math.sin(2.0 * math.pi * index / count))
+        for index in range(count)
+    ]
+
+
+def test_cuff_profile_fit_wraps_an_elliptical_wrist_with_clearance_on_every_axis():
+    arm = ellipse_points(24, 0.036, 0.027, 0.93)
+    cuff = ellipse_points(24, 0.042, 0.030, 0.91)
+    fit = gloves.cuff_profile_fit(arm, cuff, clearance=0.003)
+    assert fit is not None
+    assert fit.clearance == pytest.approx(0.003)
+    # The fitted target contour covers every wrist sample plus the clearance margin.
+    for _t, a, b in arm:
+        theta = math.atan2(b, a)
+        assert fit.target_radius(theta) >= math.hypot(a, b) + 0.003 - 1e-6
+    # The wide axis shrinks while the narrow axis keeps positive clearance.
+    assert fit.scale_at(0.0) < 1.0
+    assert fit.scale_at(math.pi / 2.0) > fit.scale_at(0.0)
+    assert fit.scale_at(math.pi / 2.0) >= 0.030 / 0.030 - 1e-6
+    # Scaling the cuff's outer contour keeps it outside the wrist + clearance.
+    for _t, a, b in cuff:
+        theta = math.atan2(b, a)
+        scaled = math.hypot(a, b) * fit.scale_at(theta)
+        assert scaled >= math.hypot(a, b) * 0.8
+    assert fit.target_radius(0.0) == pytest.approx(0.039, abs=2e-4)
+
+
+def test_cuff_profile_fit_leaves_sleeves_alone_and_validates_points():
+    arm = ellipse_points(24, 0.06, 0.06, 0.93)
+    cuff = ellipse_points(24, 0.042, 0.030, 0.91)
+    assert gloves.cuff_profile_fit(arm, cuff) is None
+    arm = ellipse_points(24, 0.036, 0.027, 0.93)
+    assert gloves.cuff_profile_fit(arm[:3], cuff) is None
+    assert gloves.cuff_profile_fit(arm, cuff[:3]) is None
+    assert gloves.cuff_profile_fit([], []) is None
+
+
+def test_cuff_profile_fit_respects_the_stretch_cap():
+    arm = [(0.93, 0.001, 0.0), (0.93, -0.001, 0.0), (0.93, 0.0, 0.001), (0.93, 0.0, -0.001)] * 3
+    cuff = ellipse_points(24, 0.045, 0.045, 0.91)
+    fit = gloves.cuff_profile_fit(arm, cuff, clearance=0.003, stretch=1.12)
+    assert fit is not None
+    assert fit.scale_at(0.0) == pytest.approx(gloves.MIN_CUFF_SCALE)
+    assert fit.scale_at(1.0) <= 1.12 + 1e-9

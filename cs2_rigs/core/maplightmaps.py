@@ -29,6 +29,8 @@ from . import finish
 LIGHTMAP_GROUP_NAME = "CS2_Live_Lightmap"
 LIGHTMAP_ATTR = "cs2_lightmap"  # VIEW_LAYER *and* scene property: 0 off, > 0 hybrid strength
 LIGHTMAP_SKY_FILL_ATTR = "cs2_lightmap_sky_fill"  # VIEW_LAYER: sky lighting kept in hybrid (0..1)
+LIGHTMAP_GAIN_ATTR = "cs2_lightmap_gain"  # VIEW_LAYER: extra emission gain (EEVEE has no bounce GI)
+LIGHTMAP_EEVEE_GAIN = 1.65  # compensates for missing screen-space bounce in EEVEE hybrid
 LIGHTMAP_BOUNCE_ATTR = "cs2_lightmap_bounce"  # VIEW_LAYER: diffuse bounce from lightmap (default 0)
 LIGHTMAP_UV = "CS2_Lightmap"
 LIGHTMAP_OBJECT_PROP = "cs2rig_has_lightmap"  # object float 1.0 = lightmapped
@@ -39,11 +41,19 @@ NOLM_MATERIAL_SUFFIX = "__nolm"
 NOLM_MATERIAL_PROP = "cs2rig_nolm_material"
 LIGHTMAP_SKY_BASE_NODE = "CS2 Lightmap Sky Base"
 LIGHTMAP_SKY_FACTOR_NODE = "CS2 Lightmap Sky Strength"
+LIGHTMAP_GROUP_VERSION = 2  # 2: directional normal shade + contact AO + calibrated strength
+LIGHTMAP_GROUP_VERSION_PROP = "cs2rig_lightmap_group_version"
+LIGHTMAP_CALIBRATION = 0.45  # hybrid fill calibration against the live sun key
+LIGHTMAP_DIRECTIONAL_STRENGTH = 0.85  # blend of the normal-aware directional shade toward 1
+LIGHTMAP_DIRECTIONAL_CLAMP = (0.40, 1.80)  # limits for one textured texel's directional shade
+LIGHTMAP_AO_FACTOR = 0.40  # contact AO held back from the baked irradiance
+LIGHTMAP_AO_DISTANCE = 0.6  # metres
 
 DEFAULT_LIGHTMAP_RES = 4096
 LIGHTMAP_8K_RES = 8192
 LIGHTMAP_RESOLUTIONS = (DEFAULT_LIGHTMAP_RES, LIGHTMAP_8K_RES)
 LIGHTMAP_IRRADIANCE = "lightmaps/irradiance.vtex"
+LIGHTMAP_DIRECTIONAL = "lightmaps/directional_irradiance.vtex"
 LIGHTMAP_MANIFEST_VERSION = 1
 
 # `n0_lr0_agg_merge_foo_0_fragment1` and `..._foo.meshset_0` are fragments/meshesets
@@ -81,6 +91,15 @@ class WorldLighting:
         for path in self.lightmaps:
             lowered = path.lower()
             if lowered.endswith("irradiance.vtex") or lowered.endswith("lightmaps/irradiance.vtex"):
+                return path
+        return None
+
+    @property
+    def directional_resource(self) -> str | None:
+        """The directional-irradiance texture path named by the world, or None."""
+        for path in self.lightmaps:
+            lowered = path.lower()
+            if lowered.endswith("directional_irradiance.vtex"):
                 return path
         return None
 
@@ -123,6 +142,7 @@ class LightmapManifest:
     irradiance: str  # raw S2V-exported EXR file (float32, 8192 x 8192)
     models: dict[str, int] = field(default_factory=dict)  # model stem -> UV layer index, -1 = none
     res: int = DEFAULT_LIGHTMAP_RES
+    directional: str = ""  # raw S2V-exported directional irradiance PNG (4096 x 4096)
 
     def as_dict(self) -> dict:
         return {
@@ -130,6 +150,7 @@ class LightmapManifest:
             "map": self.map_name,
             "world": self.world.as_dict(),
             "irradiance": self.irradiance,
+            "directional": self.directional,
             "models": {str(key): int(value) for key, value in sorted(self.models.items())},
             "res": int(self.res),
         }
@@ -150,6 +171,7 @@ class LightmapManifest:
             irradiance=str(data.get("irradiance") or ""),
             models=models,
             res=_int(data.get("res"), DEFAULT_LIGHTMAP_RES),
+            directional=str(data.get("directional") or ""),
         )
 
 
@@ -328,6 +350,29 @@ def irradiance_resource_path(map_name: str, world: WorldLighting | None = None) 
     return f"maps/{map_name}/{LIGHTMAP_IRRADIANCE}"
 
 
+def directional_resource_path(map_name: str, world: WorldLighting | None = None) -> str:
+    """The package path of the map's directional irradiance texture, without `_c`."""
+    if world is not None:
+        named = world.directional_resource
+        if named:
+            cleaned = named.strip().strip('"').replace("\\", "/").removesuffix("_c")
+            if not cleaned.startswith("maps/"):
+                cleaned = f"maps/{map_name}/lightmaps/{cleaned}"
+            if cleaned:
+                return cleaned
+    return f"maps/{map_name}/{LIGHTMAP_DIRECTIONAL}"
+
+
+def irradiance_image_name(map_name: str) -> str:
+    """Blender image name of a map's packed irradiance atlas."""
+    return f"CS2 Lightmap {map_name} irradiance"
+
+
+def directional_image_name(map_name: str) -> str:
+    """Blender image name of a map's packed directional irradiance atlas."""
+    return f"CS2 Lightmap {map_name} directional"
+
+
 def extract(
     converter,
     map_package: Path,
@@ -382,12 +427,28 @@ def extract(
         return None
     if size <= 0:
         return None
+    directional = ""
+    if world is not None and world.directional_resource:
+        resource = directional_resource_path(map_name, world)
+        compiled = resource if resource.endswith("_c") else resource + "_c"
+        try:
+            exported_directional = converter.export_texture(package, compiled, out_dir, suffix=".png")
+        except Exception:
+            exported_directional = None
+        if exported_directional is not None:
+            path = Path(exported_directional)
+            try:
+                if path.is_file() and path.stat().st_size > 0:
+                    directional = str(path)
+            except OSError:
+                directional = ""
     return LightmapManifest(
         map_name=str(map_name),
         world=world if world is not None else WorldLighting(),
         irradiance=str(exported),
         models=models,
         res=_valid_res(res),
+        directional=directional,
     )
 
 

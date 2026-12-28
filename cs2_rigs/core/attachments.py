@@ -91,6 +91,7 @@ class AttachedCharm:
     slot: int = CHARM_SLOT
     offset: tuple[float, float, float] = (0.0, 0.0, 0.0)  # centimetres
     scale: float = 1.0
+    pattern: int = 0
 
 
 @dataclass(frozen=True)
@@ -448,6 +449,7 @@ def serialize_charm(charm: AttachedCharm) -> str:
             "slot": int(charm.slot),
             "offset": [round(float(value), 4) for value in charm.offset],
             "scale": round(float(charm.scale), 4),
+            "pattern": int(charm.pattern),
         }
     )
 
@@ -467,6 +469,7 @@ def deserialize_charm(raw: str) -> AttachedCharm | None:
             slot=int(row.get("slot", CHARM_SLOT)),
             offset=(float(offset[0]), float(offset[1]), float(offset[2])),
             scale=float(row.get("scale", 1.0)),
+            pattern=int(row.get("pattern", 0) or 0),
         )
     except (TypeError, ValueError, IndexError, KeyError):
         return None
