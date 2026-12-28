@@ -64,10 +64,10 @@ import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from . import finish
+from . import finish, maplive
 from .converter import Converter, ConverterError
 
-MANIFEST_VERSION = 2  # 2: maps also carry their indoor cubemap probes
+MANIFEST_VERSION = 3  # 3: maps also carry fog metadata and animated prop entities/clip files
 UNIT = 0.0254  # metres per Source unit (one inch)
 LUMENS_PER_WATT = 683.0  # the efficacy Source2Viewer uses for glTF lights
 # CS2 exposes with eye adaptation and baked light probes; a fixed Blender render
@@ -161,6 +161,8 @@ class Extras:
     entities: int
     ignored: int  # light entities that were disabled or carried no energy
     probes: list[Probe] | None = None
+    fog: dict | None = None
+    animated_props: list[dict] | None = None
 
     def as_dict(self) -> dict:
         return {
@@ -171,6 +173,8 @@ class Extras:
             "light_gain": LIGHT_GAIN,
             "entities": self.entities,
             "ignored": self.ignored,
+            "fog": self.fog,
+            "animated_props": list(self.animated_props or ()),
         }
 
 
@@ -481,8 +485,9 @@ def extract(
     map_name: str,
     texture_dir: Path,
     probe_dir: Path | None = None,
+    props: bool = True,
 ) -> Extras:
-    """Read a map's sky, lights and indoor probes, exporting the images."""
+    """Read a map's sky, lights, fog, indoor probes and animated props."""
     text = converter.dump(Path(map_package), f"maps/{map_name}/entities/default_ents.vents_c")
     entities = parse_entities(text)
     source = sky_source(entities)
@@ -506,13 +511,48 @@ def extract(
     lights = lights_from_entities(entities)
     light_entities = sum(1 for entity in entities if entity.get("classname") in LIGHT_CLASSES)
     probes = _probes(converter, Path(map_package), map_name, entities, probe_dir)
+    fog = maplive.fog_from_entities(entities)
+    animated_props = _extract_props(converter, main_package, map_package, entities, texture_dir) if props else []
     return Extras(
         sky=sky,
         lights=lights,
         entities=len(entities),
         ignored=max(0, light_entities - len(lights)),
         probes=probes,
+        fog=fog.as_dict() if fog is not None else None,
+        animated_props=animated_props,
     )
+
+
+def _extract_props(
+    converter: Converter,
+    main_package: Path,
+    map_package: Path,
+    entities: list[dict],
+    texture_dir: Path,
+) -> list[dict]:
+    """Export every unique animated prop model's clips; skip models that fail."""
+    props = maplive.animated_props_from_entities(entities)
+    if not props:
+        return []
+    out_dir = Path(texture_dir).parent / "props"
+    packages = (Path(main_package), Path(map_package))
+    files: dict[str, str] = {}
+    for model in maplive.unique_prop_models(props):
+        for package in packages:
+            try:
+                result = converter.export_animations(package, model, out_dir)
+            except Exception:
+                continue
+            if result is not None and Path(result).is_file():
+                files[model] = str(result)
+                break
+    exported = []
+    for prop in props:
+        data = prop.as_dict()
+        data["file"] = files.get(prop.model, "")
+        exported.append(data)
+    return exported
 
 
 def _probes(

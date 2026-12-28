@@ -15,7 +15,7 @@ from pathlib import Path
 from . import proc
 
 STAMP_NAME = "build.json"
-STAMP_VERSION = 3  # 3: maps built with their real sky, lights and indoor cubemap probes
+STAMP_VERSION = 4  # 4: animated prop clips (<map>_animated) and the CS2 Live Wetness node group
 
 
 def library_file(map_dir: Path, name: str) -> Path:

@@ -311,6 +311,17 @@ class Converter:
             options += ["--gltf_export_materials", "--gltf_textures_adapt"]
         return self._convert(package, path, out_dir, ".glb", options)
 
+    def export_animations(self, package: Path, model_path: str, out_dir: Path) -> Path:
+        """Export one model with all its animation clips as .glb (skeleton and clips, no textures)."""
+        compiled = model_path if model_path.endswith("_c") else model_path + "_c"
+        return self._convert(
+            package,
+            compiled,
+            out_dir,
+            ".glb",
+            ["--gltf_export_format", "glb", "--gltf_export_animations"],
+        )
+
     def export_texture(self, package: Path, path: str, out_dir: Path, suffix: str = ".png", raw: bool = False) -> Path:
         """Convert one compiled texture in `out_dir`; return the image. Float textures come out as .exr.
 

@@ -1,10 +1,12 @@
 """The sky and lights a map's entity lump carries, without Blender."""
 
 import math
+from pathlib import Path
 
 import pytest
 
 from core import maplights
+from core.converter import ConverterError
 
 ENTITY_LUMP = r'''
 [1/1] maps/de_dust2/entities/default_ents.vents_c
@@ -345,3 +347,170 @@ def test_a_disabled_sky_falls_back_to_the_first_when_the_sun_names_no_target():
         {"classname": "light_environment", "skytexture": "[PR#]missing"},
     ]
     assert maplights.sky_source(entities_)["material"] == "materials/skybox/first.vmat"
+
+
+LIVE_ENTITY_LUMP = r'''
+[1/1] maps/de_mirage/entities/default_ents.vents_c
+	Resource Type: EntityLump [Version 1] [Header Version: 12]
+	File Size: 45073 bytes
+
+--- Data for block "DATA" ---
+<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+	m_name = "default_ents"
+	m_entityKeyValues =
+	[
+		{
+			keyValues3Data =
+			{
+				version = 1
+				values =
+				{
+					classname = "env_cubemap_fog"
+					cubemapfogstartdistance = 512.0
+					cubemapfogenddistance = 9000.0
+					cubemapfogmaxopacity = 0.5
+					cubemapfogfalloffexponent = 1.3
+					StartDisabled = false
+				}
+				attributes = { }
+			}
+		},
+		{
+			keyValues3Data =
+			{
+				version = 1
+				values =
+				{
+					classname = "prop_dynamic"
+					model = resource_name:"models/props/de_inferno/hr_i/inferno_ceiling_fan/inferno_ceiling_fan.vmdl"
+					IdleAnim = "idle"
+					IdleAnimationLoopMode = "ANIM_LOOP_MODE_LOOPING"
+					StartingAnim = ""
+					StartingAnimationLoopMode = "ANIM_LOOP_MODE_NOT_LOOPING"
+					origin = [ -1255.0, 737.0, 80.0 ]
+					angles = [ 0.0, 0.0, 0.0 ]
+					scales = [ 1.0, 1.0, 1.0 ]
+					StartDisabled = false
+				}
+				attributes = { }
+			}
+		},
+		{
+			keyValues3Data =
+			{
+				version = 1
+				values =
+				{
+					classname = "prop_dynamic"
+					model = resource_name:"models/props/gg_vietnam/cloth03.vmdl"
+					IdleAnim = "sway"
+					IdleAnimationLoopMode = "ANIM_LOOP_MODE_LOOPING"
+					origin = [ -1820.0, 645.249878, 24.90572 ]
+					angles = [ 0.0, 270.0, 0.0 ]
+				}
+				attributes = { }
+			}
+		},
+	]
+}
+'''
+
+FAN_MODEL = "models/props/de_inferno/hr_i/inferno_ceiling_fan/inferno_ceiling_fan.vmdl"
+CLOTH_MODEL = "models/props/gg_vietnam/cloth03.vmdl"
+
+
+class PropConverter:
+    """Only the converter calls `extract` makes for a map with fog and prop entities."""
+
+    def __init__(self, fail=()):
+        self.fail = set(fail)
+        self.calls = []
+
+    def dump(self, package, path):
+        return LIVE_ENTITY_LUMP
+
+    def export_animations(self, package, model, out_dir):
+        self.calls.append((str(package), model, Path(out_dir).name))
+        if model in self.fail:
+            raise ConverterError(f"{model} is missing")
+        result = Path(out_dir) / Path(model).with_suffix(".glb")
+        result.parent.mkdir(parents=True, exist_ok=True)
+        result.write_bytes(b"glb")
+        return result
+
+
+def test_extras_manifest_version_is_three_and_has_fog_and_prop_keys():
+    assert maplights.MANIFEST_VERSION == 3
+    extras = maplights.Extras(sky=None, lights=[], entities=0, ignored=0)
+    manifest = extras.as_dict()
+    assert manifest["version"] == 3
+    assert manifest["fog"] is None
+    assert manifest["animated_props"] == []
+
+
+def test_extract_carries_fog_and_exports_animated_prop_clips(tmp_path):
+    converter = PropConverter()
+    extras = maplights.extract(
+        converter,
+        Path("de_mirage.vpk"),
+        Path("pak01_dir.vpk"),
+        "de_mirage",
+        tmp_path / "sky",
+    )
+    assert extras.fog is not None
+    assert extras.fog["source"] == "env_cubemap_fog"
+    assert extras.fog["start"] == pytest.approx(13.0048)
+    assert extras.fog["end"] == pytest.approx(228.6)
+    assert extras.fog["color"] is None
+    assert len(extras.animated_props) == 2
+    assert [item["model"] for item in extras.animated_props] == [FAN_MODEL, CLOTH_MODEL]
+    assert [item["clip"] for item in extras.animated_props] == ["idle", "sway"]
+    fan_file = tmp_path / "props" / Path(FAN_MODEL).with_suffix(".glb")
+    cloth_file = tmp_path / "props" / Path(CLOTH_MODEL).with_suffix(".glb")
+    assert extras.animated_props[0]["file"] == str(fan_file)
+    assert extras.animated_props[1]["file"] == str(cloth_file)
+    assert fan_file.is_file() and cloth_file.is_file()
+    assert extras.animated_props[0]["blender_origin"] == pytest.approx(
+        (737.0 * 0.0254, 1255.0 * 0.0254, 80.0 * 0.0254), abs=1e-6
+    )
+    manifest = extras.as_dict()
+    assert manifest["version"] == 3
+    assert manifest["fog"] == extras.fog
+    assert manifest["animated_props"] == extras.animated_props
+    assert [call[0] for call in converter.calls] == ["pak01_dir.vpk", "pak01_dir.vpk"]
+
+
+def test_extract_skips_a_prop_model_that_cannot_be_exported(tmp_path):
+    converter = PropConverter(fail={CLOTH_MODEL})
+    extras = maplights.extract(
+        converter,
+        Path("de_mirage.vpk"),
+        Path("pak01_dir.vpk"),
+        "de_mirage",
+        tmp_path / "sky",
+    )
+    assert len(extras.animated_props) == 2
+    assert Path(extras.animated_props[0]["file"]).is_file()
+    assert extras.animated_props[1]["file"] == ""
+    # Cloth is tried in both packages before giving up.
+    cloth_calls = [call for call in converter.calls if call[1] == CLOTH_MODEL]
+    assert [call[0] for call in cloth_calls] == ["pak01_dir.vpk", "de_mirage.vpk"]
+
+
+def test_extract_with_props_false_keeps_fog_without_exporting_props(tmp_path):
+    converter = PropConverter()
+    extras = maplights.extract(
+        converter,
+        Path("de_mirage.vpk"),
+        Path("pak01_dir.vpk"),
+        "de_mirage",
+        tmp_path / "sky",
+        None,
+        False,
+    )
+    assert extras.fog is not None
+    assert extras.fog["source"] == "env_cubemap_fog"
+    assert extras.animated_props == []
+    assert converter.calls == []
+    assert extras.as_dict()["animated_props"] == []

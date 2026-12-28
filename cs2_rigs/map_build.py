@@ -6,9 +6,11 @@ A map is millions of triangles and hundreds of textures, so it is built once int
 its own file and scenes link to it instead of carrying a copy.
 
 `extras.json` is written by `core.maplights.extract`: it names the map's real sky
-EXR and lists its calibrated lights. The sky image is packed into the library,
-and the lights go into a `<name>_lights` sub-collection, so a linked map carries
-both with it.
+EXR and lists its calibrated lights, its fog parameters and its animated props.
+The sky image is packed into the library, the lights go into a `<name>_lights`
+sub-collection, fog metadata is stored on the map collection, matched animated
+props go into `<name>_animated` with looping clip actions, and every eligible map
+material gets the shared `CS2_Live_Wetness` node group.
 """
 
 from __future__ import annotations
@@ -22,10 +24,10 @@ import bpy
 from mathutils import Matrix
 
 if __package__:
-    from .core import maplights
+    from .core import maplights, maplive
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from core import maplights  # noqa: E402
+    from core import maplights, maplive  # noqa: E402
 
 MAP_NAME_PROP = "cs2rig_map"
 SKY_WORLD_PROP = "cs2rig_sky_world"
@@ -36,23 +38,45 @@ PROBE_LABEL_PROP = "cs2rig_probe_label"
 LIGHT_CLASS_PROP = "cs2rig_light_class"
 LIGHT_TARGET_PROP = "cs2rig_light_target"
 MAP_EXTRAS_VERSION = maplights.MANIFEST_VERSION
+EXTRAS_VERSIONS = (2, 3)
+
+ANIMATED_SUFFIX = maplive.ANIMATED_SUFFIX
+ANIMATED_COLLECTION_PROP = maplive.ANIMATED_COLLECTION_PROP
+ANIMATED_COUNT_PROP = maplive.ANIMATED_COUNT_PROP
+ANIMATED_PROPS_PROP = maplive.ANIMATED_PROPS_PROP
+PROP_MODEL_PROP = maplive.PROP_MODEL_PROP
+PROP_CLIP_PROP = maplive.PROP_CLIP_PROP
+PROP_LOOP_PROP = maplive.PROP_LOOP_PROP
+FOG_PROP = maplive.FOG_PROP
+WETNESS_GROUP_NAME = maplive.WETNESS_GROUP_NAME
+WETNESS_ATTR = maplive.WETNESS_ATTR
+WETNESS_READY_PROP = maplive.WETNESS_READY_PROP
+WETNESS_MATERIAL_PROP = maplive.WETNESS_MATERIAL_PROP
 
 # Collections inside a map, in display order. The lights collection is named
-# `<map>_lights` so it is easy to hide for a fast geometry-only render.
-GEOMETRY, OVERLAYS, LIGHTS = "Geometry", "Overlays", "Lights"
+# `<map>_lights` and animated props `<map>_animated`, so they are easy to hide
+# for a fast geometry-only render.
+GEOMETRY, OVERLAYS, LIGHTS, ANIMATED = "Geometry", "Overlays", "Lights", "Animated"
 LIGHTS_SUFFIX = "_lights"
 # The converter names decal-like meshes after the overlay they came from.
 OVERLAY_MARKER = "_overlay"
+WETNESS_SKIP_WORDS = ("overlay", "decal", "glass", "water", "sky", "transparent")
 
 PLAIN_SKY_COLOUR = (0.45, 0.62, 0.85)
 PLAIN_SKY_STRENGTH = 0.3
 
 
 def collection_name(name: str, group: str) -> str:
-    return f"{name}{LIGHTS_SUFFIX}" if group == LIGHTS else f"{name} {group}"
+    if group == LIGHTS:
+        return f"{name}{LIGHTS_SUFFIX}"
+    if group == ANIMATED:
+        return f"{name}{ANIMATED_SUFFIX}"
+    return f"{name} {group}"
 
 
-def _group_for(obj: bpy.types.Object) -> str:
+def _group_for(obj: bpy.types.Object, animated_members: set[bpy.types.Object] | None = None) -> str:
+    if animated_members and obj in animated_members:
+        return ANIMATED
     if obj.type == "LIGHT":
         return LIGHTS
     if OVERLAY_MARKER in obj.name:
@@ -67,7 +91,7 @@ def _read_extras(path: Path | None) -> dict | None:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return data if isinstance(data, dict) and data.get("version") == MAP_EXTRAS_VERSION else None
+    return data if isinstance(data, dict) and data.get("version") in EXTRAS_VERSIONS else None
 
 
 def build(glb: Path, out: Path, name: str, extras_path: Path | None = None) -> dict[str, int]:
@@ -86,6 +110,15 @@ def build(glb: Path, out: Path, name: str, extras_path: Path | None = None) -> d
     if not any(obj.type == "MESH" for obj in objects):
         raise RuntimeError(f"{glb.name} has no geometry.")
 
+    animated_members: set[bpy.types.Object] = set()
+    animated_armatures = 0
+    animated_props: list[dict] = []
+    if extras is not None:
+        try:
+            animated_members, animated_armatures, animated_props = _apply_animations(objects, extras)
+        except Exception as exc:  # a single bad prop must never fail a map build
+            print("MAP animations skipped:", exc)
+
     top = bpy.data.collections.new(name)
     top[MAP_NAME_PROP] = name
     scene.collection.children.link(top)
@@ -96,11 +129,13 @@ def build(glb: Path, out: Path, name: str, extras_path: Path | None = None) -> d
         if group not in groups:
             collection = bpy.data.collections.new(collection_name(name, group))
             top.children.link(collection)
+            if group == ANIMATED:
+                collection[ANIMATED_COLLECTION_PROP] = True
             groups[group] = collection
         return groups[group]
 
     for obj in objects:
-        group = _group_for(obj)
+        group = _group_for(obj, animated_members)
         target = group_for(group)
         for old in list(obj.users_collection):
             old.objects.unlink(obj)
@@ -121,6 +156,15 @@ def build(glb: Path, out: Path, name: str, extras_path: Path | None = None) -> d
     if probe_worlds:
         top[PROBE_WORLDS_PROP] = json.dumps(probe_worlds, separators=(",", ":"))
     top["cs2rig_light_count"] = counts.get(LIGHTS, 0)
+    top[ANIMATED_COUNT_PROP] = int(animated_armatures)
+    top[ANIMATED_PROPS_PROP] = json.dumps(animated_props, separators=(",", ":"))
+    if extras is not None and extras.get("fog"):
+        top[FOG_PROP] = json.dumps(extras["fog"], separators=(",", ":"))
+    try:
+        wet_count = _add_wetness(top)
+        print("MAP wetness:", wet_count, "materials")
+    except Exception as exc:  # wetness must never fail a map build
+        print("MAP wetness skipped:", exc)
 
     out.parent.mkdir(parents=True, exist_ok=True)
     partial = out.with_name(out.name + ".partial")
@@ -136,6 +180,473 @@ def _remove_gltf_lights() -> None:
         bpy.data.objects.remove(obj, do_unlink=True)
         if data is not None and data.users == 0:
             bpy.data.lights.remove(data)
+
+
+# ---------------------------------------------------------------------------
+# Animated map props
+# ---------------------------------------------------------------------------
+
+
+def _action_slot(action: bpy.types.Action):
+    slots = list(getattr(action, "slots", ()) or ())
+    return next((slot for slot in slots if slot.target_id_type == "OBJECT"), slots[0] if slots else None)
+
+
+def _add_cycles_modifiers(action: bpy.types.Action, slot) -> int:
+    """Add CYCLES modifiers to every F-curve of a Blender 5.3 layered action."""
+    if action is None or slot is None:
+        return 0
+    added = 0
+    for layer in getattr(action, "layers", ()) or ():
+        for strip in getattr(layer, "strips", ()) or ():
+            try:
+                channelbag = strip.channelbag(slot, ensure=False)
+            except TypeError:
+                channelbag = strip.channelbag(slot)
+            if channelbag is None:
+                continue
+            for fcurve in channelbag.fcurves:
+                if not any(modifier.type == "CYCLES" for modifier in fcurve.modifiers):
+                    fcurve.modifiers.new(type="CYCLES")
+                    added += 1
+    return added
+
+
+def _set_action_range(action: bpy.types.Action, loop: bool) -> None:
+    try:
+        frame_range = action.curve_frame_range
+    except Exception:
+        return
+    try:
+        action.use_frame_range = True
+        action.frame_start = float(frame_range[0])
+        action.frame_end = float(frame_range[1])
+    except Exception:
+        pass
+    if hasattr(action, "use_cyclic"):
+        try:
+            action.use_cyclic = bool(loop)
+        except Exception:
+            pass
+
+
+def _import_actions(file: Path) -> dict[str, bpy.types.Action]:
+    """Import one prop .glb just to take its actions, then remove its temporary objects."""
+    before_objects = set(bpy.data.objects)
+    before_actions = set(bpy.data.actions)
+    before_armatures = set(bpy.data.armatures)
+    before_meshes = set(bpy.data.meshes)
+    before_materials = set(bpy.data.materials)
+    before_images = set(bpy.data.images)
+    before_node_groups = set(bpy.data.node_groups)
+    bpy.ops.import_scene.gltf(filepath=str(file), import_shading="NORMALS", disable_bone_shape=True)
+    new_objects = [obj for obj in bpy.data.objects if obj not in before_objects]
+    actions: dict[str, bpy.types.Action] = {}
+    for action in [action for action in bpy.data.actions if action not in before_actions]:
+        action.use_fake_user = True  # keep while the temporary objects are removed
+        actions[action.name] = action
+        if "|" in action.name:
+            actions.setdefault(action.name.rsplit("|", 1)[-1], action)
+    for obj in new_objects:
+        data = obj.data
+        bpy.data.objects.remove(obj, do_unlink=True)
+        if data is None or getattr(data, "users", 1) > 0:
+            continue
+        for store_name in ("armatures", "meshes", "cameras", "lights", "curves", "lattices", "speakers"):
+            store = getattr(bpy.data, store_name, None)
+            if store is None or data.name not in store:
+                continue
+            try:
+                store.remove(data)
+            except Exception:
+                pass
+            break
+    for store, before in (
+        (bpy.data.armatures, before_armatures),
+        (bpy.data.meshes, before_meshes),
+        (bpy.data.materials, before_materials),
+        (bpy.data.images, before_images),
+        (bpy.data.node_groups, before_node_groups),
+    ):
+        for item in list(store):
+            if item in before or getattr(item, "users", 0) > 0:
+                continue
+            try:
+                store.remove(item)
+            except Exception:
+                pass
+    return actions
+
+
+def _apply_animations(objects: list[bpy.types.Object], extras: dict) -> tuple[set[bpy.types.Object], int, list[dict]]:
+    """Assign real skeletal clips to matched animated prop armatures.
+
+    Returns `(animated_members, animated_armature_count, prop_summary_list)`.
+    Unmatched props stay static in Geometry; an export/clip failure is skipped.
+    """
+    raw_props = extras.get("animated_props") if isinstance(extras, dict) else None
+    if not raw_props:
+        return set(), 0, []
+    props: list[maplive.AnimatedProp] = []
+    for data in raw_props:
+        prop = maplive.AnimatedProp.from_dict(data) if isinstance(data, dict) else None
+        if prop is not None and prop.model:
+            props.append(prop)
+    if not props:
+        return set(), 0, []
+
+    action_maps: dict[str, dict[str, bpy.types.Action]] = {}
+    imported_names: set[str] = set()
+    for model in maplive.unique_prop_models(props):
+        file = next((prop.file for prop in props if prop.model == model and prop.file), "")
+        if not file:
+            continue
+        path = Path(file)
+        if not path.is_file():
+            continue
+        actions = _import_actions(path)
+        imported_names.update(action.name for action in actions.values())
+        if actions:
+            action_maps[model] = actions
+    if not action_maps:
+        return set(), 0, []
+
+    candidates = [(obj.name, tuple(obj.matrix_world.translation)) for obj in objects if obj.type == "ARMATURE"]
+    matches = maplive.match_props(props, candidates)
+    members: set[bpy.types.Object] = set()
+    summaries: list[dict] = []
+    assigned_names: set[str] = set()
+    armature_count = 0
+    for prop_index, armature_name in matches:
+        prop = props[prop_index]
+        actions = action_maps.get(prop.model)
+        if not actions:
+            continue
+        chosen = maplive.choose_clip(list(actions.keys()), prop.clip)
+        if chosen is None:
+            print("MAP prop clip not found:", prop.model, prop.clip)
+            continue
+        armature = bpy.data.objects.get(armature_name)
+        if armature is None or armature.type != "ARMATURE":
+            continue
+        action = actions[chosen]
+        animation_data = armature.animation_data_create()
+        for track in list(getattr(animation_data, "nla_tracks", ())):
+            animation_data.nla_tracks.remove(track)
+        animation_data.action = action
+        slot = _action_slot(action)
+        if slot is not None:
+            animation_data.action_slot = slot
+        if prop.loop:
+            _add_cycles_modifiers(action, animation_data.action_slot)
+        _set_action_range(action, prop.loop)
+        armature[PROP_MODEL_PROP] = prop.model
+        armature[PROP_CLIP_PROP] = action.name
+        armature[PROP_LOOP_PROP] = bool(prop.loop)
+        members.add(armature)
+        for child in armature.children_recursive:
+            members.add(child)
+        assigned_names.add(action.name)
+        armature_count += 1
+        summary = prop.as_dict()
+        summary["armature"] = armature.name
+        summary["action"] = action.name
+        summaries.append(summary)
+    for action in list(bpy.data.actions):
+        if action.name not in imported_names:
+            continue
+        action.use_fake_user = False
+        if action.name in assigned_names:
+            continue
+        if getattr(action, "users", 0) == 0:
+            try:
+                bpy.data.actions.remove(action)
+            except Exception:
+                pass
+    summaries.sort(key=lambda item: str(item.get("armature", "")))
+    return members, armature_count, summaries
+
+
+# ---------------------------------------------------------------------------
+# Shared CS2_Live_Wetness node group
+# ---------------------------------------------------------------------------
+
+
+def _output(node: bpy.types.Node, *names: str):
+    for name in names:
+        socket = node.outputs.get(name)
+        if socket is not None:
+            return socket
+    raise KeyError(names[0])
+
+
+def _mix_socket(sockets, identifier: str):
+    for socket in sockets:
+        if socket.identifier == identifier:
+            return socket
+    raise KeyError(identifier)
+
+
+def _make_wetness_group() -> bpy.types.ShaderNodeTree:
+    """Build the single shared ShaderNodeTree that drives every wet map surface."""
+    group = bpy.data.node_groups.new(WETNESS_GROUP_NAME, "ShaderNodeTree")
+    group.use_fake_user = True
+    interface = group.interface
+    sockets = (
+        ("Base Color", "NodeSocketColor"),
+        ("Roughness", "NodeSocketFloat"),
+        ("Normal", "NodeSocketVector"),
+        ("Coat Weight", "NodeSocketFloat"),
+    )
+    defaults = {
+        "Base Color": (0.8, 0.8, 0.8, 1.0),
+        "Roughness": 0.5,
+        "Normal": (0.0, 0.0, 1.0),
+        "Coat Weight": 0.0,
+    }
+    for name, kind in sockets:
+        socket = interface.new_socket(name=name, in_out="INPUT", socket_type=kind)
+        try:
+            socket.default_value = defaults[name]
+        except (AttributeError, TypeError, ValueError):
+            pass
+    for name, kind in sockets:
+        interface.new_socket(name=name, in_out="OUTPUT", socket_type=kind)
+
+    nodes = group.nodes
+    links = group.links
+    group_in = nodes.new("NodeGroupInput")
+    group_in.name = "Wetness Inputs"
+    group_in.location = (-1020, 0)
+    group_out = nodes.new("NodeGroupOutput")
+    group_out.name = "Wetness Outputs"
+    group_out.location = (900, 0)
+
+    # wet = clamp(View Layer "cs2_wetness", 0, 1)
+    attribute = nodes.new("ShaderNodeAttribute")
+    attribute.name = "Wetness Attribute"
+    attribute.attribute_type = "VIEW_LAYER"
+    attribute.attribute_name = WETNESS_ATTR
+    attribute.location = (-840, 340)
+    wet_clamp = nodes.new("ShaderNodeClamp")
+    wet_clamp.name = "Wetness Clamp"
+    wet_clamp.location = (-640, 340)
+    wet_clamp.inputs["Min"].default_value = 0.0
+    wet_clamp.inputs["Max"].default_value = 1.0
+    links.new(_output(attribute, "Factor", "Fac"), wet_clamp.inputs["Value"])
+    wet = wet_clamp.outputs["Result"]
+
+    geometry = nodes.new("ShaderNodeNewGeometry")
+    geometry.name = "Wetness Geometry"
+    geometry.location = (-840, -100)
+
+    # up_mask: floor-only MapRange on world-space N.z (0.82..0.96)
+    normal_sep = nodes.new("ShaderNodeSeparateXYZ")
+    normal_sep.name = "Wetness Normal Z"
+    normal_sep.location = (-640, -40)
+    links.new(geometry.outputs["Normal"], normal_sep.inputs["Vector"])
+    up_range = nodes.new("ShaderNodeMapRange")
+    up_range.name = "Wetness Up Mask"
+    up_range.clamp = True
+    up_range.location = (-440, -40)
+    up_range.inputs["From Min"].default_value = 0.82
+    up_range.inputs["From Max"].default_value = 0.96
+    up_range.inputs["To Min"].default_value = 0.0
+    up_range.inputs["To Max"].default_value = 1.0
+    links.new(normal_sep.outputs["Z"], up_range.inputs["Value"])
+    up_mask = up_range.outputs["Result"]
+
+    # puddle: world-space noise mask above 0.52..0.62, on upward faces while wet
+    noise = nodes.new("ShaderNodeTexNoise")
+    noise.name = "Wetness Puddle Noise"
+    noise.noise_dimensions = "3D"
+    noise.location = (-640, -360)
+    noise.inputs["Scale"].default_value = 0.35
+    noise.inputs["Detail"].default_value = 2.0
+    noise.inputs["Roughness"].default_value = 0.5
+    links.new(geometry.outputs["Position"], noise.inputs["Vector"])
+    puddle_range = nodes.new("ShaderNodeMapRange")
+    puddle_range.name = "Wetness Puddle Mask"
+    puddle_range.clamp = True
+    puddle_range.location = (-440, -360)
+    puddle_range.inputs["From Min"].default_value = 0.52
+    puddle_range.inputs["From Max"].default_value = 0.62
+    puddle_range.inputs["To Min"].default_value = 0.0
+    puddle_range.inputs["To Max"].default_value = 1.0
+    links.new(_output(noise, "Factor", "Fac"), puddle_range.inputs["Value"])
+    puddle_noise = puddle_range.outputs["Result"]
+
+    wet_floor = nodes.new("ShaderNodeMath")
+    wet_floor.name = "Wetness Wet Floor"
+    wet_floor.operation = "MULTIPLY"
+    wet_floor.location = (-200, -120)
+    links.new(wet, wet_floor.inputs[0])
+    links.new(up_mask, wet_floor.inputs[1])
+    puddle = nodes.new("ShaderNodeMath")
+    puddle.name = "Wetness Puddle"
+    puddle.operation = "MULTIPLY"
+    puddle.location = (0, -240)
+    links.new(puddle_noise, puddle.inputs[0])
+    links.new(wet_floor.outputs[0], puddle.inputs[1])
+    puddle_fac = puddle.outputs[0]
+
+    # Base Color: Mix(RGBA, MULTIPLY, Factor=wet*0.5, A=Base Color, B=0.65 grey)
+    darken_factor = nodes.new("ShaderNodeMath")
+    darken_factor.name = "Wetness Darken Factor"
+    darken_factor.operation = "MULTIPLY"
+    darken_factor.location = (-200, 480)
+    links.new(wet, darken_factor.inputs[0])
+    darken_factor.inputs[1].default_value = 0.5
+    base_mix = nodes.new("ShaderNodeMix")
+    base_mix.name = "Wetness Base Color"
+    base_mix.data_type = "RGBA"
+    base_mix.blend_type = "MULTIPLY"
+    base_mix.clamp_factor = True
+    base_mix.location = (240, 420)
+    links.new(darken_factor.outputs[0], _mix_socket(base_mix.inputs, "Factor_Float"))
+    links.new(group_in.outputs["Base Color"], _mix_socket(base_mix.inputs, "A_Color"))
+    _mix_socket(base_mix.inputs, "B_Color").default_value = (0.65, 0.65, 0.65, 1.0)
+    links.new(_mix_socket(base_mix.outputs, "Result_Color"), group_out.inputs["Base Color"])
+
+    # Roughness: Mix(FLOAT, puddle, Mix(FLOAT, wet*0.85, Roughness, 0.08), 0.015)
+    rough_factor = nodes.new("ShaderNodeMath")
+    rough_factor.name = "Wetness Rough Factor"
+    rough_factor.operation = "MULTIPLY"
+    rough_factor.location = (-200, 180)
+    links.new(wet, rough_factor.inputs[0])
+    rough_factor.inputs[1].default_value = 0.85
+    rough_inner = nodes.new("ShaderNodeMix")
+    rough_inner.name = "Wetness Wet Roughness"
+    rough_inner.data_type = "FLOAT"
+    rough_inner.location = (40, 200)
+    links.new(rough_factor.outputs[0], _mix_socket(rough_inner.inputs, "Factor_Float"))
+    links.new(group_in.outputs["Roughness"], _mix_socket(rough_inner.inputs, "A_Float"))
+    _mix_socket(rough_inner.inputs, "B_Float").default_value = 0.08
+    rough_outer = nodes.new("ShaderNodeMix")
+    rough_outer.name = "Wetness Puddle Roughness"
+    rough_outer.data_type = "FLOAT"
+    rough_outer.location = (460, 180)
+    links.new(puddle_fac, _mix_socket(rough_outer.inputs, "Factor_Float"))
+    links.new(_mix_socket(rough_inner.outputs, "Result_Float"), _mix_socket(rough_outer.inputs, "A_Float"))
+    _mix_socket(rough_outer.inputs, "B_Float").default_value = 0.015
+    links.new(_mix_socket(rough_outer.outputs, "Result_Float"), group_out.inputs["Roughness"])
+
+    # Normal: Mix(VECTOR, Factor=puddle, A=Normal, B=Geometry.Normal) in WORLD space
+    normal_mix = nodes.new("ShaderNodeMix")
+    normal_mix.name = "Wetness Flat Normal"
+    normal_mix.data_type = "VECTOR"
+    normal_mix.location = (460, -180)
+    links.new(puddle_fac, _mix_socket(normal_mix.inputs, "Factor_Float"))
+    links.new(group_in.outputs["Normal"], _mix_socket(normal_mix.inputs, "A_Vector"))
+    links.new(geometry.outputs["Normal"], _mix_socket(normal_mix.inputs, "B_Vector"))
+    links.new(_mix_socket(normal_mix.outputs, "Result_Vector"), group_out.inputs["Normal"])
+
+    # Coat Weight: Maximum(Coat Weight, wet*0.35)
+    coat_factor = nodes.new("ShaderNodeMath")
+    coat_factor.name = "Wetness Coat Factor"
+    coat_factor.operation = "MULTIPLY"
+    coat_factor.location = (-200, -540)
+    links.new(wet, coat_factor.inputs[0])
+    coat_factor.inputs[1].default_value = 0.35
+    coat_max = nodes.new("ShaderNodeMath")
+    coat_max.name = "Wetness Coat Weight"
+    coat_max.operation = "MAXIMUM"
+    coat_max.location = (460, -540)
+    links.new(group_in.outputs["Coat Weight"], coat_max.inputs[0])
+    links.new(coat_factor.outputs[0], coat_max.inputs[1])
+    links.new(coat_max.outputs[0], group_out.inputs["Coat Weight"])
+    return group
+
+
+def _inject_wetness(material: bpy.types.Material, group: bpy.types.ShaderNodeTree) -> bool:
+    if material is None or material.get(WETNESS_MATERIAL_PROP):
+        return False
+    lowered = material.name.lower()
+    if any(word in lowered for word in WETNESS_SKIP_WORDS):
+        return False
+    if getattr(material, "surface_render_method", "") == "BLENDED":
+        return False
+    tree = material.node_tree
+    if tree is None:
+        return False
+    principled = next((node for node in tree.nodes if node.type == "BSDF_PRINCIPLED"), None)
+    if principled is None:
+        return False
+    transmission = principled.inputs.get("Transmission Weight")
+    if transmission is not None and (transmission.is_linked or float(transmission.default_value) > 0.0):
+        return False
+    alpha = principled.inputs.get("Alpha")
+    if alpha is not None and alpha.is_linked:
+        return False
+    if any(node.type == "GROUP" and node.node_tree == group for node in tree.nodes):
+        return False
+
+    node = tree.nodes.new("ShaderNodeGroup")
+    node.name = WETNESS_GROUP_NAME
+    node.label = WETNESS_GROUP_NAME
+    node.node_tree = group
+    node.location = (principled.location.x - 260.0, principled.location.y)
+    links = tree.links
+    for socket_name in ("Base Color", "Roughness", "Normal", "Coat Weight"):
+        target = principled.inputs.get(socket_name)
+        source_in = node.inputs.get(socket_name)
+        source_out = node.outputs.get(socket_name)
+        if target is None or source_in is None or source_out is None:
+            continue
+        if target.is_linked:
+            link = target.links[0]
+            upstream = link.from_socket
+            links.remove(link)
+            links.new(upstream, source_in)
+        elif socket_name == "Base Color":
+            constant = tree.nodes.new("ShaderNodeRGB")
+            constant.name = "Wetness Input Base Color"
+            constant.location = (principled.location.x - 500.0, principled.location.y + 120.0)
+            values = tuple(target.default_value)
+            if len(values) == 3:
+                values = (*values, 1.0)
+            constant.outputs[0].default_value = values
+            links.new(constant.outputs[0], source_in)
+        elif socket_name == "Roughness":
+            constant = tree.nodes.new("ShaderNodeValue")
+            constant.name = "Wetness Input Roughness"
+            constant.location = (principled.location.x - 500.0, principled.location.y)
+            constant.outputs[0].default_value = float(target.default_value)
+            links.new(constant.outputs[0], source_in)
+        elif socket_name == "Normal":
+            constant = tree.nodes.new("ShaderNodeNewGeometry")
+            constant.name = "Wetness Input Normal"
+            constant.location = (principled.location.x - 500.0, principled.location.y - 120.0)
+            links.new(constant.outputs["Normal"], source_in)
+        elif socket_name == "Coat Weight":
+            constant = tree.nodes.new("ShaderNodeValue")
+            constant.name = "Wetness Input Coat Weight"
+            constant.location = (principled.location.x - 500.0, principled.location.y - 240.0)
+            constant.outputs[0].default_value = float(target.default_value)
+            links.new(constant.outputs[0], source_in)
+        else:
+            continue
+        links.new(source_out, target)
+    material[WETNESS_MATERIAL_PROP] = 1
+    return True
+
+
+def _add_wetness(top: bpy.types.Collection) -> int:
+    group = _make_wetness_group()
+    injected = 0
+    for material in list(bpy.data.materials):
+        try:
+            if _inject_wetness(material, group):
+                injected += 1
+        except Exception as exc:
+            print("MAP wetness material skipped:", material.name, exc)
+    top[WETNESS_READY_PROP] = True
+    return injected
+
+
+# ---------------------------------------------------------------------------
+# Lights, sky and probes
+# ---------------------------------------------------------------------------
 
 
 def _add_lights(collection: bpy.types.Collection, lights: list[dict]) -> int:
@@ -232,7 +743,6 @@ def _environment_world(
     tint: tuple[float, float, float] | None = None,
 ) -> None:
     """Point a world at an equirectangular image, turned to Blender's u = 0.5 at +X."""
-    world.use_nodes = True
     nodes = world.node_tree.nodes
     links = world.node_tree.links
     nodes.clear()
@@ -325,6 +835,6 @@ def _add_probe_worlds(probes: list[dict] | None, name: str) -> list[dict]:
 
 
 if __name__ == "__main__":
-    args = sys.argv[sys.argv.index("--") + 1:]
+    args = sys.argv[sys.argv.index("--") + 1 :]
     result = build(Path(args[0]), Path(args[1]), args[2], Path(args[3]) if len(args) > 3 else None)
     print("MAP BUILT", result)
