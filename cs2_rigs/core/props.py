@@ -29,6 +29,21 @@ KIND_GRENADE = "grenade"
 KIND_EQUIPMENT = "equipment"
 KIND_CHICKEN = "chicken"
 
+# The handheld defuse multimeter: its 22-bone skeleton has the body on the
+# `multimeter` root bone and two ten-bone cable chains, `cable_a000`..`009`
+# and `cable_b000`..`009`, leaving the body through the ports at their roots.
+DEFUSER_KEY = "defuser_multimeter"
+DEFUSER_C4_KEY = "c4"
+DEFUSER_HAND_BONE = "hand_L"
+DEFUSER_BODY_BONE = "multimeter"
+DEFUSER_CABLE_SIDES = ("a", "b")
+DEFUSER_CABLE_SEGMENTS = 10
+DEFAULT_CABLE_SAG = 0.20
+CABLE_SAG_MIN = 0.0
+CABLE_SAG_MAX = 1.0
+# Where the cable target rests on the floor when there is no C4 to plug into.
+DEFUSER_TARGET_GROUND_Z = 0.03
+
 # CS2's own bomb code, the one the display shows in game.
 DEFAULT_C4_CODE = "7355608"
 C4_CODE_MAX_LEN = 8
@@ -278,6 +293,103 @@ def c4_led_pixels(text: str | int, width: int = C4_LED_WIDTH, height: int = C4_L
                     if pixels[index] < C4_LED_GLOW[0]:
                         pixels[index:index + 4] = list(C4_LED_GLOW)
     return pixels
+
+
+# --------------------------------------------------------------------------- #
+# defuser cable curve math
+# --------------------------------------------------------------------------- #
+def clamp_cable_sag(sag) -> float:
+    """The Cable Sag slider value in metres, kept inside its usable range."""
+    try:
+        value = float(sag)
+    except (TypeError, ValueError):
+        return DEFAULT_CABLE_SAG
+    if value != value:  # NaN
+        return DEFAULT_CABLE_SAG
+    return max(CABLE_SAG_MIN, min(CABLE_SAG_MAX, value))
+
+
+def cable_sag(sag) -> float:
+    """How far the middle of the cable hangs below the straight chord, in metres."""
+    return clamp_cable_sag(sag)
+
+
+def _point(start, end, t: float) -> tuple[float, float, float]:
+    return (
+        start[0] + (end[0] - start[0]) * t,
+        start[1] + (end[1] - start[1]) * t,
+        start[2] + (end[2] - start[2]) * t,
+    )
+
+
+def cable_control_points(
+    start: tuple[float, float, float],
+    end: tuple[float, float, float],
+    sag=DEFAULT_CABLE_SAG,
+) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+    """The three points of a hanging cable spline: port, sagging middle, target.
+
+    Blender's Bezier spline runs through each of these points, so the middle
+    point is the straight chord's midpoint dropped by exactly ``sag`` metres.
+    With zero sag all three points lie on the straight chord.
+    """
+    p0 = (float(start[0]), float(start[1]), float(start[2]))
+    p2 = (float(end[0]), float(end[1]), float(end[2]))
+    middle = _point(p0, p2, 0.5)
+    return (
+        p0,
+        (middle[0], middle[1], middle[2] - cable_sag(sag)),
+        p2,
+    )
+
+
+def cable_curve_control(
+    start: tuple[float, float, float],
+    end: tuple[float, float, float],
+    sag=DEFAULT_CABLE_SAG,
+) -> tuple[float, float, float]:
+    """The quadratic Bezier control point matching the three-point hanging spline.
+
+    A quadratic curve `(1-t)^2 P0 + 2t(1-t) Q + t^2 P2` passes through the dropped
+    middle point at t = 0.5 when `Q = 2 * middle - chord_midpoint`.
+    """
+    p0, middle, p2 = cable_control_points(start, end, sag)
+    chord_mid = _point(p0, p2, 0.5)
+    return (
+        2.0 * middle[0] - chord_mid[0],
+        2.0 * middle[1] - chord_mid[1],
+        2.0 * middle[2] - chord_mid[2],
+    )
+
+
+def cable_point_at(
+    start: tuple[float, float, float],
+    end: tuple[float, float, float],
+    t: float,
+    sag=DEFAULT_CABLE_SAG,
+) -> tuple[float, float, float]:
+    """A point on the smoothly sagging cable at parameter t in [0, 1]."""
+    p0 = (float(start[0]), float(start[1]), float(start[2]))
+    p2 = (float(end[0]), float(end[1]), float(end[2]))
+    control = cable_curve_control(p0, p2, sag)
+    t = max(0.0, min(1.0, float(t)))
+    u = 1.0 - t
+    return (
+        u * u * p0[0] + 2.0 * u * t * control[0] + t * t * p2[0],
+        u * u * p0[1] + 2.0 * u * t * control[1] + t * t * p2[1],
+        u * u * p0[2] + 2.0 * u * t * control[2] + t * t * p2[2],
+    )
+
+
+def cable_sag_at_midpoint(start, end, sag=DEFAULT_CABLE_SAG) -> float:
+    """How far the curve's middle hangs below the straight chord's middle."""
+    chord_mid = _point(
+        (float(start[0]), float(start[1]), float(start[2])),
+        (float(end[0]), float(end[1]), float(end[2])),
+        0.5,
+    )
+    middle = cable_control_points(start, end, sag)[1]
+    return chord_mid[2] - middle[2]
 
 
 # --------------------------------------------------------------------------- #

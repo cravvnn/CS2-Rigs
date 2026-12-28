@@ -296,3 +296,91 @@ def test_detail_layer_moves_between_atlas_cells_with_the_offset():
 def test_detail_layer_skips_missing_and_default_details():
     assert pr.detail_layer({}) is None
     assert pr.detail_layer({"g_tDetail": "materials/default/default_detail_tga_7a7467a1.vtex_c"}) is None
+
+
+# --------------------------------------------------------------------------- #
+# handheld defuser cable curves
+# --------------------------------------------------------------------------- #
+def test_defuser_cable_constants_match_the_real_model():
+    assert pr.DEFUSER_KEY == "defuser_multimeter"
+    assert pr.DEFUSER_C4_KEY == "c4"
+    assert pr.DEFUSER_HAND_BONE == "hand_L"
+    assert pr.DEFUSER_BODY_BONE == "multimeter"
+    assert pr.DEFUSER_CABLE_SIDES == ("a", "b")
+    assert pr.DEFUSER_CABLE_SEGMENTS == 10
+    assert 0.15 <= pr.DEFAULT_CABLE_SAG <= 0.25
+    assert pr.CABLE_SAG_MIN == 0.0 and pr.CABLE_SAG_MAX > pr.DEFAULT_CABLE_SAG
+
+
+def test_cable_sag_is_clamped_and_bad_values_fall_back_to_the_default():
+    assert pr.clamp_cable_sag(0.2) == pytest.approx(0.2)
+    assert pr.clamp_cable_sag(0) == 0.0
+    assert pr.clamp_cable_sag(-5) == pr.CABLE_SAG_MIN
+    assert pr.clamp_cable_sag(99) == pr.CABLE_SAG_MAX
+    assert pr.clamp_cable_sag("0.35") == pytest.approx(0.35)
+    assert pr.clamp_cable_sag(None) == pr.DEFAULT_CABLE_SAG
+    assert pr.clamp_cable_sag("nope") == pr.DEFAULT_CABLE_SAG
+    assert pr.clamp_cable_sag(float("nan")) == pr.DEFAULT_CABLE_SAG
+    assert pr.cable_sag(0.9) == pr.clamp_cable_sag(0.9)
+
+
+def test_cable_control_points_run_from_port_to_target_through_the_sagging_middle():
+    start = (0.0, 0.0, 1.0)
+    end = (2.0, 0.0, 1.0)
+    p0, middle, p2 = pr.cable_control_points(start, end, 0.2)
+    assert p0 == start and p2 == end
+    assert middle == pytest.approx((1.0, 0.0, 0.8))
+
+
+def test_cable_control_points_are_straight_at_zero_sag_and_clamp_large_sag():
+    start = (0.0, 0.0, 1.0)
+    end = (1.0, 2.0, 0.5)
+    p0, middle, p2 = pr.cable_control_points(start, end, 0.0)
+    assert middle == pytest.approx((0.5, 1.0, 0.75))
+    p0, middle, p2 = pr.cable_control_points(start, end, 5.0)
+    assert middle[2] == pytest.approx(0.75 - pr.CABLE_SAG_MAX)
+
+
+def test_cable_point_at_passes_through_start_middle_and_end():
+    start = (0.0, 0.0, 1.0)
+    end = (2.0, 0.0, 1.0)
+    assert pr.cable_point_at(start, end, 0.0, 0.25) == pytest.approx(start)
+    assert pr.cable_point_at(start, end, 1.0, 0.25) == pytest.approx(end)
+    assert pr.cable_point_at(start, end, 0.5, 0.25) == pytest.approx((1.0, 0.0, 0.75))
+
+
+def test_cable_point_at_zero_sag_is_a_straight_line():
+    start = (0.0, 0.0, 1.0)
+    end = (4.0, -2.0, 0.0)
+    for t in (0.0, 0.25, 0.5, 0.75, 1.0):
+        x = 4.0 * t
+        y = -2.0 * t
+        z = 1.0 - t
+        assert pr.cable_point_at(start, end, t, 0.0) == pytest.approx((x, y, z))
+
+
+def test_cable_sag_at_midpoint_matches_the_requested_sag():
+    start = (0.0, 0.0, 0.6)
+    end = (0.8, -0.5, 0.05)
+    for sag in (0.0, 0.1, 0.2, 0.33):
+        assert pr.cable_sag_at_midpoint(start, end, sag) == pytest.approx(sag)
+        points = pr.cable_control_points(start, end, sag)
+        assert pr.cable_point_at(start, end, 0.5, sag) == pytest.approx(points[1])
+
+
+def test_the_quadratic_control_point_matches_the_dropped_middle():
+    start = (0.0, 0.0, 0.6)
+    end = (1.0, 0.0, 0.2)
+    control = pr.cable_curve_control(start, end, 0.2)
+    chord_mid = (0.5, 0.0, 0.4)
+    # The curve is pulled down by twice the sag at the control point.
+    assert control == pytest.approx((0.5, 0.0, 0.0))
+    assert control[2] == pytest.approx(chord_mid[2] - 2.0 * 0.2)
+
+
+def test_a_deeper_sag_lowers_the_middle_of_the_cable():
+    start = (0.0, 0.0, 1.0)
+    end = (1.0, 0.0, 1.0)
+    low = pr.cable_point_at(start, end, 0.5, 0.1)[2]
+    deeper = pr.cable_point_at(start, end, 0.5, 0.3)[2]
+    assert deeper < low < 1.0

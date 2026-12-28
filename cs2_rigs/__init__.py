@@ -548,8 +548,15 @@ def _on_c4_code_changed(self, context) -> None:
         props_mod.update_c4_code(root, self.cs2rig_c4_code)
 
 
+def _on_cable_sag_changed(self, context) -> None:
+    """Re-hang the defuser's cables as the Cable Sag slider moves."""
+    if _syncing_prop or context is None:
+        return
+    props_mod.set_defusers_sag(context, self.cs2rig_cable_sag)
+
+
 def _sync_prop_controls(context) -> None:
-    """Point the Props dropdown and C4 code at the prop being acted on."""
+    """Point the Props dropdown, C4 code and Cable Sag slider at the prop being acted on."""
     global _syncing_prop
     if context is None:
         return
@@ -566,6 +573,8 @@ def _sync_prop_controls(context) -> None:
         _choose(wm, "cs2rig_prop", key, _prop_items)
         if key == "c4":
             wm.cs2rig_c4_code = props_mod.c4_code(root)
+        elif key == props_mod.DEFUSER_KEY:
+            wm.cs2rig_cable_sag = props_mod.defuser_sag(root)
     finally:
         _syncing_prop = False
 
@@ -1634,7 +1643,9 @@ class CS2RIG_OT_import_weapon(bpy.types.Operator):
         if weapon is None:
             _report_error(self, context, "Choose a weapon first.")
             return {"CANCELLED"}
-        importer.import_weapon(context, session.get(), weapon)
+        root = importer.import_weapon(context, session.get(), weapon)
+        if weapon.key == "c4":
+            props_mod.auto_connect_defusers(context, root)
         self.report({"INFO"}, f"Imported {_weapon_title(weapon)}.")
         return {"FINISHED"}
 
@@ -1659,7 +1670,9 @@ class CS2RIG_OT_attach_weapon(_CharacterOperator):
             return {"CANCELLED"}
         armature = importer.find_character_rig(context)
         with importer.working_on(context, armature):
-            importer.attach_weapon(context, session.get(), armature, weapon)
+            root = importer.attach_weapon(context, session.get(), armature, weapon)
+        if weapon.key == "c4":
+            props_mod.auto_connect_defusers(context, root)
         _fill_clips(context)
         self.report({"INFO"}, f"Holding {weapon.label}.")
         return {"FINISHED"}
@@ -2381,6 +2394,102 @@ class CS2RIG_OT_remove_prop(bpy.types.Operator):
             self.report({"WARNING"}, "There is no prop to remove.")
             return {"CANCELLED"}
         self.report({"INFO"}, f"Removed {label}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_attach_defuser(bpy.types.Operator):
+    bl_idname = "cs2rig.attach_defuser"
+    bl_label = "Attach to Hand"
+    bl_description = (
+        "Put the handheld defuser in the selected agent's left hand, with its two cables hanging "
+        "to the C4 when one is in the scene (or resting on the floor in front of the agent)"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        root = props_mod.find_prop(context)
+        return (
+            props_mod.defuser_is(root)
+            and not props_mod.defuser_attached(root)
+            and importer.find_agent_armature(context) is not None
+        )
+
+    @_reports_errors
+    def execute(self, context):
+        root = props_mod.find_prop(context)
+        agent = importer.find_agent_armature(context)
+        if not props_mod.attach_defuser(context, session.get(), root, agent, sag=context.window_manager.cs2rig_cable_sag):
+            self.report({"WARNING"}, "Select a handheld defuser and an imported agent first.")
+            return {"CANCELLED"}
+        _sync_prop_controls(context)
+        self.report({"INFO"}, f"Put {props_mod.prop_label(root)} in {agent.name}'s left hand.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_detach_defuser(bpy.types.Operator):
+    bl_idname = "cs2rig.detach_defuser"
+    bl_label = "Detach from Hand"
+    bl_description = "Take the handheld defuser out of the agent's hand and stand it on the floor beside them"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        root = props_mod.find_prop(context)
+        return props_mod.defuser_is(root) and props_mod.defuser_attached(root)
+
+    @_reports_errors
+    def execute(self, context):
+        root = props_mod.find_prop(context)
+        label = props_mod.prop_label(root)
+        if not props_mod.detach_defuser(context, root):
+            self.report({"WARNING"}, "There is no held defuser to detach.")
+            return {"CANCELLED"}
+        _sync_prop_controls(context)
+        self.report({"INFO"}, f"Set {label} down on the floor.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_connect_defuser_c4(bpy.types.Operator):
+    bl_idname = "cs2rig.connect_defuser_c4"
+    bl_label = "Connect to C4"
+    bl_description = "Snap the defuser's cable target onto the C4 and follow the bomb wherever it goes"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        root = props_mod.find_prop(context)
+        return props_mod.defuser_is(root) and bool(props_mod.c4_roots())
+
+    @_reports_errors
+    def execute(self, context):
+        root = props_mod.find_prop(context)
+        c4 = props_mod.preferred_c4(props_mod.defuser_agent(root))
+        if c4 is None or not props_mod.connect_defuser_to_c4(context, root, c4):
+            self.report({"WARNING"}, "Import or hold a C4 first.")
+            return {"CANCELLED"}
+        _sync_prop_controls(context)
+        self.report({"INFO"}, "Connected the defuser's cables to the C4.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_disconnect_defuser_c4(bpy.types.Operator):
+    bl_idname = "cs2rig.disconnect_defuser_c4"
+    bl_label = "Disconnect from C4"
+    bl_description = "Unplug the defuser's cable target from the C4, leaving it where it is"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        root = props_mod.find_prop(context)
+        return props_mod.defuser_is(root) and props_mod.defuser_c4(root) is not None
+
+    @_reports_errors
+    def execute(self, context):
+        root = props_mod.find_prop(context)
+        props_mod.disconnect_defuser_from_c4(context, root)
+        _sync_prop_controls(context)
+        self.report({"INFO"}, "Unplugged the defuser's cables from the C4.")
         return {"FINISHED"}
 
 
@@ -4102,8 +4211,40 @@ def _props_header(context) -> str:
     if root is None:
         return "None"
     label = props_mod.prop_label(root)
+    if props_mod.defuser_is(root):
+        if props_mod.defuser_attached(root):
+            return f"{label} · In Hand"
+        if props_mod.defuser_c4(root) is not None:
+            return f"{label} · Cables to C4"
+        return label
     code = props_mod.c4_code(root)
     return f"{label} · {code}" if code else label
+
+
+def _draw_defuser_props(body, context, root: bpy.types.Object) -> None:
+    wm = context.window_manager
+    attached = props_mod.defuser_attached(root)
+    agent = props_mod.defuser_agent(root)
+    if attached:
+        body.operator("cs2rig.detach_defuser", icon="X")
+        name = agent.name if agent is not None else "the agent"
+        body.label(text=f"Held in {name}'s left hand.", icon="CHECKMARK")
+    else:
+        body.operator("cs2rig.attach_defuser", icon="ARMATURE_DATA")
+        body.label(text="On the floor. Attach it to an agent's left hand.", icon="INFO")
+    body.prop(wm, "cs2rig_cable_sag", slider=True)
+    c4 = props_mod.defuser_c4(root)
+    has_c4 = bool(props_mod.c4_roots())
+    row = body.row(align=True)
+    row.operator("cs2rig.connect_defuser_c4", icon="CON_KINEMATIC")
+    if c4 is not None:
+        row.operator("cs2rig.disconnect_defuser_c4", text="", icon="X")
+    if c4 is not None:
+        body.label(text="Cables connected to the C4.", icon="CHECKMARK")
+    elif has_c4:
+        body.label(text="Cables rest on the floor. Connect to C4 to plug them in.", icon="INFO")
+    else:
+        body.label(text="No C4 in the scene: the cable ends rest on the floor.", icon="INFO")
 
 
 def _draw_props(layout, context) -> None:
@@ -4125,6 +4266,8 @@ def _draw_props(layout, context) -> None:
     if props_mod.is_c4(root):
         body.prop(wm, "cs2rig_c4_code")
         body.label(text="The LED shows this code live on the C4's screen.", icon="LIGHT")
+    elif props_mod.defuser_is(root):
+        _draw_defuser_props(body, context, root)
     else:
         body.label(text=f"{props_mod.prop_label(root)} is in the scene.", icon="OBJECT_DATA")
 
@@ -4448,6 +4591,10 @@ _classes = (
     CS2RIG_OT_remove_patch,
     CS2RIG_OT_import_prop,
     CS2RIG_OT_remove_prop,
+    CS2RIG_OT_attach_defuser,
+    CS2RIG_OT_detach_defuser,
+    CS2RIG_OT_connect_defuser_c4,
+    CS2RIG_OT_disconnect_defuser_c4,
     CS2RIG_OT_apply_gloves,
     CS2RIG_OT_remove_gloves,
     CS2RIG_OT_build_rig,
@@ -4692,6 +4839,15 @@ def register():
         maxlen=8,
         default=props_core.DEFAULT_C4_CODE,
         update=_on_c4_code_changed,
+    )
+    wm.cs2rig_cable_sag = FloatProperty(
+        name="Cable Sag",
+        description="How far the defuser's two cables hang below the straight line from the hand to the target, in metres",
+        min=props_core.CABLE_SAG_MIN,
+        max=props_core.CABLE_SAG_MAX,
+        default=props_core.DEFAULT_CABLE_SAG,
+        precision=3,
+        update=_on_cable_sag_changed,
     )
     wm.cs2rig_glove = EnumProperty(name="Gloves", description="The glove finish to put on the selected agent's hands", items=_glove_enum)
     wm.cs2rig_glove_wear = FloatProperty(
@@ -5126,6 +5282,7 @@ def unregister():
         "cs2rig_preset",
         "cs2rig_gen_code",
         "cs2rig_c4_code",
+        "cs2rig_cable_sag",
         "cs2rig_prop",
         "cs2rig_holster_slot",
         "cs2rig_holster_weapon",

@@ -417,6 +417,10 @@ LABELS = {
     cs2_rigs.CS2RIG_OT_select_parts: "Select Parts",
     cs2_rigs.CS2RIG_OT_import_prop: "Import Prop",
     cs2_rigs.CS2RIG_OT_remove_prop: "Remove Prop",
+    cs2_rigs.CS2RIG_OT_attach_defuser: "Attach to Hand",
+    cs2_rigs.CS2RIG_OT_detach_defuser: "Detach from Hand",
+    cs2_rigs.CS2RIG_OT_connect_defuser_c4: "Connect to C4",
+    cs2_rigs.CS2RIG_OT_disconnect_defuser_c4: "Disconnect from C4",
 }
 for operator, label in LABELS.items():
     assert operator.bl_label == label, (operator.bl_idname, operator.bl_label)
@@ -472,6 +476,7 @@ PROPERTY_NAMES = {
     "cs2rig_patch_slot": "Patch Slot",
     "cs2rig_prop": "Prop",
     "cs2rig_c4_code": "C4 Code",
+    "cs2rig_cable_sag": "Cable Sag",
 }
 for name, label in PROPERTY_NAMES.items():
     assert bpy.types.WindowManager.bl_rna.properties[name].name == label, (name, bpy.types.WindowManager.bl_rna.properties[name].name)
@@ -960,6 +965,48 @@ grenade_drawn = draw("an HE grenade", context)
 assert "cs2rig_c4_code" not in grenade_drawn["names"]
 assert "HE Grenade is in the scene." in grenade_drawn["texts"]
 assert bpy.ops.cs2rig.remove_prop() == {"FINISHED"}
+
+# Handheld defuser: importing it with an agent present puts it in the left hand;
+# the Props panel shows Cable Sag, Detach from Hand and Connect to C4.
+wm.cs2rig_prop = "defuser_multimeter"
+assert bpy.ops.cs2rig.import_prop() == {"FINISHED"}
+defuser = cs2_rigs.props_mod.find_prop(context)
+assert defuser is not None and cs2_rigs.props_mod.defuser_attached(defuser)
+defuser_drawn = draw("a held defuser with sagging cables", context)
+assert {"cs2rig_cable_sag", "cs2rig_prop"} <= set(defuser_drawn["names"]), defuser_drawn["names"]
+assert {"cs2rig.import_prop", "cs2rig.remove_prop", "cs2rig.detach_defuser", "cs2rig.connect_defuser_c4"} <= set(defuser_drawn["operators"]), defuser_drawn["operators"]
+assert "Attach to Hand" not in defuser_drawn["texts"], defuser_drawn["texts"]
+assert "Detach from Hand" in defuser_drawn["texts"] and "Connect to C4" in defuser_drawn["texts"]
+assert "Cable Sag" in defuser_drawn["texts"]
+assert any("left hand" in text for text in defuser_drawn["texts"]), defuser_drawn["texts"]
+defuser_closed = draw("a held defuser, collapsed", context, all_closed=True)
+assert defuser_closed["sections"]["cs2rig_props"]["header_texts"] == ["Props", "Defuser (Handheld) · In Hand"], defuser_closed["sections"]["cs2rig_props"]
+wm.cs2rig_cable_sag = 0.3
+assert abs(cs2_rigs.props_mod.defuser_sag(defuser) - 0.3) < 1e-5
+wm.cs2rig_prop = "c4"
+assert bpy.ops.cs2rig.import_prop() == {"FINISHED"}
+c4_for_defuser = next(obj for obj in bpy.data.objects if obj.get(cs2_rigs.props_mod.PROP_ROOT_PROP) and obj.get(cs2_rigs.props_mod.PROP_KEY_PROP) == "c4")
+assert cs2_rigs.props_mod.defuser_c4(defuser) is c4_for_defuser, "importing a C4 did not connect the held defuser"
+cs2_rigs.importer._make_active(context, defuser)
+defuser_plugged = draw("a held defuser connected to a C4", context)
+assert "cs2rig.disconnect_defuser_c4" in defuser_plugged["operators"], defuser_plugged["operators"]
+assert "Cables connected to the C4." in defuser_plugged["texts"], defuser_plugged["texts"]
+assert bpy.ops.cs2rig.disconnect_defuser_c4() == {"FINISHED"}
+assert cs2_rigs.props_mod.defuser_c4(defuser) is None
+assert bpy.ops.cs2rig.connect_defuser_c4() == {"FINISHED"}
+assert cs2_rigs.props_mod.defuser_c4(defuser) is c4_for_defuser
+assert bpy.ops.cs2rig.detach_defuser() == {"FINISHED"}
+assert not cs2_rigs.props_mod.defuser_attached(defuser)
+detached_drawn = draw("a defuser set down on the floor", context)
+assert "Attach to Hand" in detached_drawn["texts"] and "Detach from Hand" not in detached_drawn["texts"], detached_drawn["texts"]
+assert bpy.ops.cs2rig.attach_defuser() == {"FINISHED"}
+assert cs2_rigs.props_mod.defuser_attached(defuser) and cs2_rigs.props_mod.defuser_c4(defuser) is c4_for_defuser
+cs2_rigs.importer._make_active(context, c4_for_defuser)
+assert bpy.ops.cs2rig.remove_prop() == {"FINISHED"}
+cs2_rigs.importer._make_active(context, defuser)
+assert bpy.ops.cs2rig.remove_prop() == {"FINISHED"}
+assert not [obj for obj in bpy.data.objects if obj.get(cs2_rigs.props_mod.DEFUSER_RIG_PROP)], "defuser helpers were left behind"
+assert "Defuser (Handheld)" not in [collection.name for collection in bpy.data.collections]
 cs2_rigs.importer._make_active(context, cs2_rigs.importer.find_agent_armature(context))
 
 # NLA chaining + Clip Mode -> Rig Mode capture on an NLA chain.

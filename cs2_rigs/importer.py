@@ -359,6 +359,7 @@ def remove_weapon(target: bpy.types.Object) -> None:
     if key == "c4":
         from . import props as props_mod
 
+        props_mod.release_c4_targets(root)
         props_mod.cleanup_c4_led(root)
     collections = list(root.users_collection) if is_standalone_weapon(root) else []
     for obj in [root, *root.children_recursive]:

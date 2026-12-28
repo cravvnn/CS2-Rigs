@@ -19,7 +19,7 @@
 
 Import any CT or T agent with a 71-control full-body rig (or first-person viewmodel arms with a 52-control pose rig and calibrated POV camera), apply any finish with render-time pearlescence, gloves with cloth sheen and anisotropy, glitter/holo/foil/lenticular stickers, charms, StatTrak, Name Tags, agent patches or utility props — or paste a `!gen` code to build a loadout in one click — chain the game's own animation clips, and drop the scene into a real CS2 map with live view-distance cropping, spawns, camera paths, real skies and lighting. Everything is converted from the game files on your disk, offline.
 
-**Current release: 0.7.1-alpha · Windows x64 · Blender 5.3.**
+**Current release: 0.7.2-alpha · Windows x64 · Blender 5.3.**
 
 > **Alpha.** Expect rough edges and report what breaks. CS2 Rigs only reads the
 > game files on disk. It never opens, injects into or talks to the running game.
@@ -30,6 +30,14 @@ Import any CT or T agent with a 71-control full-body rig (or first-person viewmo
 ## Showcase
 
 <table>
+  <tr>
+    <td width="50%"><img src="docs/live-maps-hybrid.png" alt="Dust II with toggleable Hybrid Lightmaps, live wetness puddles and dynamic CT agent sun shadow"></td>
+    <td width="50%"><img src="docs/defuser-c4-cables.png" alt="CT agent holding the Defuse Multimeter with live gravity-hanging coiled cables plugged into the glowing 7355608 C4"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>Toggleable Hybrid Lightmaps & Live Wetness</b> · Real CS2 GI, live Sun shadows & puddles on linked maps</sub></td>
+    <td align="center"><sub><b>Handheld Defuser & Live C4 Cables</b> · In-hand multimeter with live Spline IK cables into the C4</sub></td>
+  </tr>
   <tr>
     <td width="50%"><img src="docs/fp-rig.png" alt="First-person control rig posed with AK-47 | Inheritance, Sport Gloves | Vice and SAS sleeves"></td>
     <td width="50%"><img src="docs/pearlescent-printstream.png" alt="Desert Eagle | Printstream with render-time pearlescence shader"></td>
@@ -114,9 +122,9 @@ In **Agent**, press **Import First-Person** to bring in the game's viewmodel arm
 
 ### Finishes, gloves, stickers and `!gen` loadouts
 
-- **Finishes & Gloves:** 1,384 weapon/knife finishes and all 94 glove finishes are built from the game's own pattern, wear, grime and normal textures with matching pattern seeds (Case Hardened, Fade, etc.). Older finishes automatically switch the weapon to its legacy body.
+- **Finishes & Gloves:** 1,384 weapon/knife finishes (with searchable Doppler `(Ruby)`, `(Sapphire)`, `(Black Pearl)`, `(Emerald)` and `(Phase 1–4)` labels) and all 94 glove finishes are built from the game's own pattern, wear, grime and normal textures with matching pattern seeds (Case Hardened, Fade, etc.). Older finishes automatically switch the weapon to its legacy body.
 - **Stickers:** Pick a slot (1–5), search across all 11,918 stickers and press **Apply Sticker**. Stickers are layered live in the shader on native weapon UVs so **Scrape**, **Offset X/Y**, **Scale** and **Rotation** update immediately and survive finish swaps and save/reopen.
-- **Loadouts (`!gen` & Presets):** Paste a community server or marketplace `!gen` / `!g` / `!s` / `!gengl` code and press **Apply !gen** to import the weapon and apply its finish, wear, seed, stickers or gloves in one click. Use **Copy !gen** to export the active weapon, or **Save / Load** named loadout presets.
+- **Loadouts (`!gen` & Presets):** Paste codes or links from `cs-gencodes.com`, `skinweb.io` (`G2:...`), `cs2inspects.com` (`!g` / `!gens` / `!i`), or `steam://rungame/730/.../+csgo_econ_action_preview` and press **Apply !gen** to import the weapon and apply its finish, wear, seed, all 5 custom-placed stickers, charm (at its exact model position), StatTrak, name tag, or gloves in one click. Use **Copy !gen** to export the active weapon, or **Save / Load** named loadout presets.
 
 <table>
   <tr>
@@ -160,17 +168,19 @@ Open **Attachments** on any held, first-person or standalone weapon:
   </tr>
 </table>
 
-### Maps, teleport, campaths and lighting
+### Maps, live environments, hybrid lightmaps, teleport & campaths
 
-Choose a map and press **Add Map** (3–5 minutes and ~1 GB the first time, seconds after). Maps come with the game's real HDR `.exr` skybox, calibrated sun and interior lights, and baked indoor cubemap HDR probes switchable via **Cubemap Probe**.
+Choose a map and press **Add Map** (3–5 minutes and ~1 GB the first time, seconds after), or press **Add Map Environment** to drop just the map's real HDR `.exr` skybox, calibrated sun, interior lights, distance fog, 4 indoor cubemap probes and teleport spots in ~3–4 seconds with zero geometry build.
 
-- **Teleport & Map Cameras:** **Map Location** lists CT/T/deathmatch spawns, bombsites, map cameras and callouts — press **Teleport** to place your agent, first-person rig, studio or camera grounded at that spot with exact map yaw, or **Camera View** on map cameras.
+- **Toggleable Hybrid Lightmaps:** Toggle **Baked Lightmaps** live on linked maps in Cycles and EEVEE (using CS2's real `irradiance` + `directional_irradiance` normal-aware shading + contact AO paired with Blender's live Sun so agents still cast crisp shadows), upgrade older cached maps in place in ~10 seconds, or flip **Off** for untouched custom lighting.
+- **Live Environment Controls:** Switch 1-click **Time of Day** presets (`Default`, `Golden Hour`, `Overcast`, `Night`), rotate **Sun Azimuth** in sync with the HDR sky, toggle real CS2 **Distance Fog** (`env_gradient_fog` / `env_cubemap_fog`), dial live **Wetness & Puddles** right through linked map materials, and toggle or scale speed (`0.1x–4.0x`) on real animated `prop_dynamic` fans, flags, cloth, vents and seagulls.
+- **Cropping, Teleport & Map Cameras:** Use **Crop Around View**, **Live View** real-time distance streaming (works in Walk/Fly mode and Camera View), **Crop to Location**, and **Teleport** to any CT/T/deathmatch spawn, bombsite, map camera or callout.
 - **Camera Paths:** **Import Camera Path** imports HLAE `.xml`/`.bvh` and SourceMVM `.campath.json` camera paths keyframed at the scene's FPS with matching Source Hor+ FOV.
 - **Studio & CS2 HDRIs:** open **Studio** to light any scene with 21 standalone CS2 skies (live **HDRI Strength** and **HDRI Rotation**) or a one-click 3-point **Studio** (`Studio`, `Dark` or `Rim`), seamless backdrop, framed camera and turntable.
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/map-dust2.png" alt="Dust II map in Blender with real CS2 sky and lighting"></td>
+    <td width="50%"><img src="docs/live-maps-golden-fog.png" alt="Dust II in Golden Hour preset with real CS2 distance fog"></td>
     <td width="50%"><img src="docs/hdri-night.png" alt="Standalone AK-47 | Bloodsport lit by the Rain Night CS2 HDRI"></td>
   </tr>
 </table>
@@ -202,11 +212,11 @@ Include the CS2 Rigs version, what you chose and pressed, and `cs2-rigs.log` (**
 
 ## Development
 
-`cs2_rigs/core` has no Blender imports and is covered by 691 unit tests in `tests/`:
+`cs2_rigs/core` has no Blender imports and is covered by 700 unit tests in `tests/`:
 
     .venv\Scripts\python -m pytest -q tests
 
-Headless Blender checks live in `tools/` (`panel_check.py`, `rig_check.py`, `fp_rig_check.py`, `shader_check.py`, `parts_props_check.py`, `mapcrop_check.py`, `polish_check.py`, `weapon_check.py`, `reopen_check.py`, `map_check.py`, `smoke_blender.py`). Build the extension zip with:
+Headless Blender checks live in `tools/` (`panel_check.py`, `rig_check.py`, `fp_rig_check.py`, `eyes_check.py`, `shader_check.py`, `parts_props_check.py`, `mapcrop_check.py`, `livemaps_check.py`, `lightmaps_check.py`, `mapbuild_live_check.py`, `polish_check.py`, `weapon_check.py`, `reopen_check.py`, `map_check.py`, `smoke_blender.py`). Build the extension zip with:
 
     blender --command extension build --source-dir cs2_rigs --output-dir dist
 
