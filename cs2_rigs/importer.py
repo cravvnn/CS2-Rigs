@@ -29,6 +29,8 @@ from .core.targets import (
     DEFAULT_GLOVES_ROLE,
     FIRSTPERSON_ROOT_ROLE,
     GLOVE_ROLE,
+    HOLSTER_KEY_PROP,
+    HOLSTERED_ROLE,
     INSTANCE_PROP,
     POV_CAMERA_ROLE,
     ROLE_PROP,
@@ -40,9 +42,11 @@ from .core.targets import (
     held_weapon_key,
     held_weapon_objects,
     held_weapon_root,
+    holstered_weapon_above,
     is_agent,
     is_character_rig,
     is_firstperson_root,
+    is_holstered_weapon,
     is_pov_camera,
     is_standalone_weapon,
     is_viewmodel_arms,
@@ -345,16 +349,20 @@ def find_instance(instance: str) -> bpy.types.Object | None:
 
 
 def remove_weapon(target: bpy.types.Object) -> None:
-    """Remove an agent's held weapon, or delete a standalone weapon and its empty collection."""
+    """Remove an agent's held weapon, a selected holstered weapon, or a standalone weapon and its empty collection."""
     from . import attachments as attachments_mod
 
+    root = weapon_root(target)
+    if root is None:
+        return
+    if is_holstered_weapon(root):
+        agent = targets.agent_above(root)
+        attachments_mod.remove_holstered_instance(agent, root)
+        return
     attachments_mod.remove_dual_wield(targets.agent_above(target))
     attachments_mod.remove_charm(target)
     attachments_mod.remove_stat_trak(target)
     attachments_mod.remove_name_tag(target)
-    root = weapon_root(target)
-    if root is None:
-        return
     key = root.get(WEAPON_KEY_PROP, "")
     if key == "c4":
         from . import props as props_mod

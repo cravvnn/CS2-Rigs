@@ -527,3 +527,32 @@ def test_missing_output_names_a_path_too_long_for_windows(monkeypatch):
     deep = Path("C:/" + "d" * 300 + "/a.png")
     message = converter._missing_output(deep, "materials/a.vtex_c", package)
     assert "longer than Windows allows" in message and "Cache Folder" in message
+
+
+def test_targets_select_holstered_weapon_without_confusing_held_weapon():
+    from core import targets
+
+    class FakeObj(dict):
+        def __init__(self, name, obj_type="ARMATURE", parent=None, **props):
+            super().__init__(props)
+            self.name = name
+            self.type = obj_type
+            self.parent = parent
+            self.children_recursive = []
+
+    agent = FakeObj("ctm_sas", "ARMATURE", **{targets.ROLE_PROP: targets.AGENT_ROLE, targets.AGENT_KEY_PROP: "ctm_sas/ctm_sas"})
+    held = FakeObj("ak47.weapon", "ARMATURE", parent=agent, **{targets.ROLE_PROP: targets.WEAPON_ROOT_ROLE, targets.WEAPON_KEY_PROP: "ak47"})
+    holstered = FakeObj("awp.holstered", "ARMATURE", parent=agent, **{targets.ROLE_PROP: targets.HOLSTERED_ROLE, targets.HOLSTER_KEY_PROP: "awp"})
+    holstered_mesh = FakeObj("awp.holstered.body_hd", "MESH", parent=holstered, **{targets.ROLE_PROP: targets.WEAPON_BODY_ROLE})
+    holstered.children_recursive = [holstered_mesh]
+    agent.children_recursive = [held, holstered, holstered_mesh]
+    scene = [agent, held, holstered, holstered_mesh]
+
+    assert targets.held_weapon_root(agent) is held
+    assert targets.find_weapon_target(agent, [agent], scene) is agent
+    assert targets.weapon_key(agent) == "ak47"
+
+    assert targets.find_weapon_target(holstered_mesh, [holstered_mesh], scene) is holstered
+    assert targets.weapon_root(holstered_mesh) is holstered
+    assert targets.weapon_key(holstered) == "awp"
+    assert targets.find_agent_armature(holstered_mesh, [holstered_mesh], scene) is agent

@@ -311,8 +311,13 @@ def anchor_slot(defaults: BodyStickerDefaults | None, slot: int) -> int | None:
     own = defaults.slots.get(slot)
     if own is not None and own.scale > 0.0:
         return slot
-    candidates = sorted(index for index, entry in defaults.slots.items() if entry.scale > 0.0)
-    return candidates[0] if candidates else None
+    candidates = sorted(
+        index for index, entry in defaults.slots.items() if 0 <= index < MAX_SLOTS and entry.scale > 0.0
+    )
+    if candidates:
+        return candidates[0]
+    any_valid = sorted(index for index, entry in defaults.slots.items() if entry.scale > 0.0)
+    return any_valid[0] if any_valid else None
 
 
 def resolve_sticker_placement(
@@ -500,24 +505,48 @@ def merge_body_slots(
     vmat_defaults: BodyStickerDefaults,
     markup_slots: list[StickerSlotDefault] | None,
 ) -> BodyStickerDefaults:
-    """Attach SpecialIdentifier schemas from StickerMarkup onto runtime .vmat slot defaults.
+    """Merge StickerMarkup from the weapon .vmdl_c onto runtime .vmat slot defaults.
 
-    Runtime offsets/scales/rotations always come from the active body .vmat_c (what the
-    shader consumes). When a body has deprecated markup entries (such as M4A4 legacy, where
-    slots 0..2 match deprecated entries while non-deprecated entries are 3..6), non-deprecated
-    entries are matched to runtime slots by nearest offset so every slot gets its true schema.
+    Runtime offsets/scales/rotations come from the active body .vmat_c when it
+    populates a slot (`scale > 0`), with SpecialIdentifier schemas matched from
+    non-deprecated markup entries. Slots left at `scale == 0` in the .vmat_c
+    (such as slot 4 on USP-S / M4A1-S suppressors, G3SG1, R8 Revolver, MP5-SD,
+    and legacy models' non-deprecated index 4 like AWP) plus higher markup
+    indices (5..7 on legacy models) are populated from StickerMarkup so fifth
+    stickers resolve to their real anchor instead of collapsing onto slot 0.
     """
     if not markup_slots:
         return vmat_defaults
 
-    current_entries = [m for m in markup_slots if not m.deprecated and m.schema]
+    non_deprecated = [m for m in markup_slots if not m.deprecated and m.scale > 0.0]
+    current_entries = [m for m in non_deprecated if m.schema]
     by_index = {m.index: m for m in current_entries}
+    markup_by_index: dict[int, StickerSlotDefault] = {}
+    for entry in markup_slots:
+        if entry.scale <= 0.0:
+            continue
+        prev = markup_by_index.get(entry.index)
+        if prev is None or (prev.deprecated and not entry.deprecated):
+            markup_by_index[entry.index] = entry
 
     merged: dict[int, StickerSlotDefault] = {}
     used_schemas: set[str] = set()
     for idx, slot in vmat_defaults.slots.items():
         if slot.scale <= 0.0:
-            merged[idx] = slot
+            fill = markup_by_index.get(idx)
+            if fill is not None:
+                merged[idx] = StickerSlotDefault(
+                    index=idx,
+                    offset=fill.offset,
+                    scale=fill.scale,
+                    rotation_turns=fill.rotation_turns,
+                    schema=fill.schema,
+                    deprecated=False,
+                )
+                if fill.schema:
+                    used_schemas.add(fill.schema)
+            else:
+                merged[idx] = slot
             continue
         chosen_schema = ""
         direct = by_index.get(idx)
@@ -544,6 +573,18 @@ def merge_body_slots(
             schema=chosen_schema,
             deprecated=False,
         )
+
+    for entry in non_deprecated:
+        if entry.index >= MAX_SLOTS and entry.index not in merged:
+            merged[entry.index] = StickerSlotDefault(
+                index=entry.index,
+                offset=entry.offset,
+                scale=entry.scale,
+                rotation_turns=entry.rotation_turns,
+                schema=entry.schema,
+                deprecated=False,
+            )
+
     return BodyStickerDefaults(slots=merged, weapon_inputs=vmat_defaults.weapon_inputs)
 
 
@@ -552,11 +593,13 @@ def remap_stickers_for_body(
     new_defaults: BodyStickerDefaults,
 ) -> list[AppliedSticker]:
     """Remap applied stickers when switching bodies (legacy <-> HD), preserving schema mapping."""
-    schema_to_slot = {
-        slot.schema: idx
-        for idx, slot in new_defaults.slots.items()
-        if slot.schema and slot.scale > 0.0
-    }
+    schema_to_slot: dict[str, int] = {}
+    for idx in sorted(new_defaults.slots):
+        if not (0 <= idx < MAX_SLOTS):
+            continue
+        slot = new_defaults.slots[idx]
+        if slot.schema and slot.scale > 0.0 and slot.schema not in schema_to_slot:
+            schema_to_slot[slot.schema] = idx
     remapped: list[AppliedSticker] = []
     used_slots: set[int] = set()
     for item in applied:

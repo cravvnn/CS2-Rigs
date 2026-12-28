@@ -30,6 +30,7 @@ from .converter import Converter
 DEFINDEX_VERSION = 1
 PRESET_VERSION = 1
 MAX_STICKERS = 5
+MAX_ANCHOR_SLOT = 7  # StickerMarkup indices on legacy/5+ slot models reach 7 (3-bit G2 slot)
 GEN_COMMANDS = ("gen", "g", "s", "gengl", "gl")
 GLOVE_COMMANDS = ("gengl", "gl")
 GLOVE_DEFINDEXES = (4725, 5027, 5028, 5029, 5030, 5031, 5032, 5033, 5034, 5035)
@@ -504,7 +505,7 @@ def _g2_plausible(fields: dict) -> bool:
     for sticker in fields["stickers"]:
         if not sticker["id"]:
             continue
-        if not 0 <= sticker["slot"] < MAX_STICKERS:
+        if not 0 <= sticker["slot"] <= MAX_ANCHOR_SLOT:
             return False
         if not 0.005 <= sticker["scale"] <= 20.0:
             return False
@@ -796,6 +797,7 @@ def _parse_inspect_hex(
         raise LoadoutError("This inspect code could not be read as a CS2 item preview.")
     item = _item_for_code(fields["defindex"], fields["paintindex"], table, paints)
     slots = [EMPTY_STICKER] * MAX_STICKERS
+    has_explicit_slot = any(row["slot"] is not None for row in fields["stickers"][:MAX_STICKERS])
     next_slot = 0
     for row in fields["stickers"][:MAX_STICKERS]:
         sticker_id = int(row["id"])
@@ -804,6 +806,10 @@ def _parse_inspect_hex(
         if row["slot"] is not None:
             anchor = int(row["slot"])
             slot = anchor
+        elif has_explicit_slot:
+            # Protobuf3 omits scalar field 1 (`slot`) when its value is 0.
+            anchor = 0
+            slot = 0
         else:
             anchor = None
             slot = next_slot
@@ -934,15 +940,19 @@ def _claim_slot(slots: list[GenSticker], preferred: int, sticker: GenSticker) ->
     """Put a sticker in its declared slot, or the next free one when codes reuse an anchor.
 
     G2, inspect and cs2inspects codes carry the preset anchor in each sticker's
-    slot field. A free-placed sticker (the 5th slot on weapons with four presets)
-    can share its anchor with another sticker, so the second one takes the spare
-    slot instead of overwriting the first.
+    slot field. A free-placed sticker (or a legacy model whose non-deprecated
+    StickerMarkup index is 5..7) can collide with or sit above the five shader
+    slots, so it takes the first free shader slot while keeping its anchor.
     """
-    if not 0 <= preferred < MAX_STICKERS:
-        raise LoadoutError(f"Sticker slot must be between 0 and {MAX_STICKERS - 1}, got {preferred}.")
-    target = preferred
-    if slots[target].id:
-        target = next((index for index in range(MAX_STICKERS) if not slots[index].id), preferred)
+    if not 0 <= preferred <= MAX_ANCHOR_SLOT:
+        raise LoadoutError(f"Sticker slot must be between 0 and {MAX_ANCHOR_SLOT}, got {preferred}.")
+    if preferred < MAX_STICKERS and not slots[preferred].id:
+        target = preferred
+    else:
+        target = next(
+            (index for index in range(MAX_STICKERS) if not slots[index].id),
+            min(preferred, MAX_STICKERS - 1),
+        )
     slots[target] = sticker
     return target
 
@@ -1177,7 +1187,7 @@ def _parse_gens(
     slots = [EMPTY_STICKER] * MAX_STICKERS
     for record in range(MAX_STICKERS):
         base = record * 6
-        slot = _integer(trailing[base], f"Sticker {record + 1} slot", minimum=0, maximum=MAX_STICKERS - 1)
+        slot = _integer(trailing[base], f"Sticker {record + 1} slot", minimum=0, maximum=MAX_ANCHOR_SLOT)
         sticker_id = _integer(trailing[base + 1], f"Sticker {record + 1} id", minimum=0)
         scrape = _wear(trailing[base + 2], f"Sticker {record + 1} wear")
         rotation = _number(
@@ -1375,9 +1385,20 @@ class PresetCharm:
     name: str
     offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
     scale: float = 1.0
+    pattern: int = 0
+    wrapped_sticker: int = 0
 
     def to_dict(self) -> dict:
-        return {"name": self.name, "offset": [float(value) for value in self.offset], "scale": float(self.scale)}
+        row: dict = {
+            "name": self.name,
+            "offset": [float(value) for value in self.offset],
+            "scale": float(self.scale),
+        }
+        if self.pattern:
+            row["pattern"] = int(self.pattern)
+        if self.wrapped_sticker:
+            row["wrapped_sticker"] = int(self.wrapped_sticker)
+        return row
 
     @classmethod
     def from_dict(cls, data: dict) -> "PresetCharm":
@@ -1396,20 +1417,115 @@ class PresetCharm:
             scale = max(CHARM_SCALE_MIN, min(CHARM_SCALE_MAX, float(data.get("scale", 1.0))))
         except (TypeError, ValueError):
             scale = 1.0
-        return cls(name=str(data.get("name", "")), offset=triple, scale=scale)
+        try:
+            pattern = max(0, int(data.get("pattern", 0) or 0))
+        except (TypeError, ValueError):
+            pattern = 0
+        try:
+            wrapped = max(0, int(data.get("wrapped_sticker", 0) or 0))
+        except (TypeError, ValueError):
+            wrapped = 0
+        return cls(
+            name=str(data.get("name", "")),
+            offset=triple,
+            scale=scale,
+            pattern=pattern,
+            wrapped_sticker=wrapped,
+        )
+
+
+def _triple(value, default: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> tuple[float, float, float]:
+    if isinstance(value, (list, tuple)) and len(value) >= 3:
+        try:
+            vals = (float(value[0]), float(value[1]), float(value[2]))
+            if all(math.isfinite(v) for v in vals):
+                return vals
+        except (TypeError, ValueError):
+            pass
+    return default
 
 
 @dataclass(frozen=True)
 class PresetHolstered:
+    """A holstered weapon on Back/Hip/Belt, optionally with its full customization and moved offset."""
+
     key: str
     slot: str = "primary"
+    finish: str = ""
+    wear: float = 0.0
+    seed: int = 0
+    stickers: tuple[PresetSticker | None, ...] = ()
+    charm: PresetCharm | None = None
+    stattrak: int | None = None
+    nametag: str | None = None
+    location: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    rotation: tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+    def __post_init__(self) -> None:
+        if self.stickers:
+            slots = list(self.stickers[:MAX_STICKERS])
+            slots += [None] * (MAX_STICKERS - len(slots))
+            object.__setattr__(self, "stickers", tuple(slots))
+        if self.charm is not None and not self.charm.name:
+            object.__setattr__(self, "charm", None)
+        if self.stattrak is not None:
+            object.__setattr__(self, "stattrak", max(0, min(MAX_KILLS, int(self.stattrak))))
+        if self.nametag is not None:
+            object.__setattr__(self, "nametag", str(self.nametag)[:NAME_TAG_LIMIT])
+        object.__setattr__(self, "wear", max(0.0, min(1.0, float(self.wear))))
+        object.__setattr__(self, "seed", max(SEED_MIN, min(SEED_MAX, int(self.seed))))
+        object.__setattr__(self, "location", _triple(self.location))
+        object.__setattr__(self, "rotation", _triple(self.rotation))
 
     def to_dict(self) -> dict:
-        return {"key": self.key, "slot": self.slot}
+        row: dict = {"key": self.key, "slot": self.slot}
+        if self.finish:
+            row["finish"] = self.finish
+            row["wear"] = self.wear
+            row["seed"] = self.seed
+        if any(s is not None for s in self.stickers):
+            row["stickers"] = [s.to_dict() if s is not None else None for s in self.stickers]
+        if self.charm is not None:
+            row["charm"] = self.charm.to_dict()
+        if self.stattrak is not None:
+            row["stattrak"] = self.stattrak
+        if self.nametag is not None:
+            row["nametag"] = self.nametag
+        if any(abs(v) > 1e-6 for v in self.location):
+            row["location"] = [round(v, 5) for v in self.location]
+        if any(abs(v) > 1e-6 for v in self.rotation):
+            row["rotation"] = [round(v, 5) for v in self.rotation]
+        return row
 
     @classmethod
     def from_dict(cls, data: dict) -> "PresetHolstered":
-        return cls(key=str(data.get("key", "")), slot=str(data.get("slot", "primary")))
+        rows = data.get("stickers") if isinstance(data.get("stickers"), list) else []
+        stickers = tuple(
+            PresetSticker.from_dict(r) if isinstance(r, dict) and r.get("kit") else None
+            for r in rows[:MAX_STICKERS]
+        )
+        charm_row = data.get("charm")
+        charm = PresetCharm.from_dict(charm_row) if isinstance(charm_row, dict) and charm_row.get("name") else None
+        stat_row = data.get("stattrak")
+        try:
+            stattrak = int(stat_row) if stat_row is not None else None
+        except (TypeError, ValueError):
+            stattrak = None
+        nametag_row = data.get("nametag")
+        nametag = str(nametag_row) if nametag_row is not None else None
+        return cls(
+            key=str(data.get("key", "")),
+            slot=str(data.get("slot", "primary")),
+            finish=str(data.get("finish", "")),
+            wear=float(data.get("wear", 0.0)),
+            seed=int(data.get("seed", 0)),
+            stickers=stickers,
+            charm=charm,
+            stattrak=stattrak,
+            nametag=nametag,
+            location=_triple(data.get("location")),
+            rotation=_triple(data.get("rotation")),
+        )
 
 
 @dataclass(frozen=True)
@@ -1476,7 +1592,17 @@ class LoadoutPreset:
                 max(-CHARM_OFFSET_LIMIT, min(CHARM_OFFSET_LIMIT, float(values[index]))) for index in range(3)
             )
             scale = max(CHARM_SCALE_MIN, min(CHARM_SCALE_MAX, float(self.charm.scale)))
-            object.__setattr__(self, "charm", PresetCharm(name=self.charm.name, offset=offset, scale=scale))
+            object.__setattr__(
+                self,
+                "charm",
+                PresetCharm(
+                    name=self.charm.name,
+                    offset=offset,
+                    scale=scale,
+                    pattern=max(0, int(self.charm.pattern)),
+                    wrapped_sticker=max(0, int(self.charm.wrapped_sticker)),
+                ),
+            )
         if self.stattrak is not None:
             object.__setattr__(self, "stattrak", max(0, min(MAX_KILLS, int(self.stattrak))))
         if self.nametag is not None:

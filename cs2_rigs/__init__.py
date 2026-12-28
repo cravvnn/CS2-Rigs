@@ -463,6 +463,33 @@ def _charm_search_name(charm: attachments_core.Charm) -> str:
     return charm.label
 
 
+def _sticker_search_name_by_id(sticker_id: int) -> str:
+    if int(sticker_id or 0) <= 0:
+        return ""
+    for search, kit in _stickers_by_search.items():
+        if kit.id == int(sticker_id):
+            return search
+    return ""
+
+
+def _sticker_label_by_id(sticker_id: int) -> str:
+    if int(sticker_id or 0) <= 0:
+        return ""
+    for kit in _stickers_by_search.values():
+        if kit.id == int(sticker_id):
+            return kit.label or kit.name
+    return f"Sticker #{int(sticker_id)}"
+
+
+def _resolve_sticker_query(query: str):
+    chosen = query.strip()
+    kit = _stickers_by_search.get(chosen) or _stickers_by_material.get(chosen)
+    if kit is None and chosen:
+        hits = stickers_mod.search_stickers(list(_stickers_by_search.values()), chosen, limit=1)
+        kit = hits[0] if hits else None
+    return kit
+
+
 def _sync_attachment_controls(context) -> None:
     """Point the Attachments controls at what the active weapon and agent already carry."""
     global _syncing_attachment
@@ -478,6 +505,12 @@ def _sync_attachment_controls(context) -> None:
             wm.cs2rig_charm = _charm_search_name(charm)
             wm.cs2rig_charm_offset_x, wm.cs2rig_charm_offset_y, wm.cs2rig_charm_offset_z = charm.offset
             wm.cs2rig_charm_scale = charm.scale
+            if attachments_core.is_sticker_slab(charm):
+                wm.cs2rig_slab_sticker = _sticker_search_name_by_id(charm.wrapped_sticker)
+            else:
+                wm.cs2rig_slab_sticker = ""
+        else:
+            wm.cs2rig_slab_sticker = ""
         stat = attachment_mod.stat_trak_state(target)
         if stat is not None:
             wm.cs2rig_stattrak_kills = stat.kills
@@ -2172,6 +2205,57 @@ class CS2RIG_OT_remove_charm(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class CS2RIG_OT_set_slab_sticker(bpy.types.Operator):
+    bl_idname = "cs2rig.set_slab_sticker"
+    bl_label = "Set Slab Sticker"
+    bl_description = "Put the chosen CS2 sticker inside the attached Sticker Slab charm"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        if not _stickers_by_search:
+            cls.poll_message_set(_NEEDS_REFRESH)
+            return False
+        target = importer.find_weapon_target(context)
+        charm = attachment_mod.charm_state(target)
+        return charm is not None and attachments_core.is_sticker_slab(charm)
+
+    @_reports_errors
+    def execute(self, context):
+        kit = _resolve_sticker_query(context.window_manager.cs2rig_slab_sticker)
+        if kit is None:
+            _report_error(self, context, "Choose a sticker for the Sticker Slab first.")
+            return {"CANCELLED"}
+        target = importer.find_weapon_target(context)
+        if not attachment_mod.set_slab_sticker(session.get(), target, kit):
+            _report_error(self, context, "Attach a Sticker Slab charm first.")
+            return {"CANCELLED"}
+        _sync_attachment_controls(context)
+        self.report({"INFO"}, f"Placed {kit.label} inside the Sticker Slab.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_clear_slab_sticker(bpy.types.Operator):
+    bl_idname = "cs2rig.clear_slab_sticker"
+    bl_label = "Clear Slab Sticker"
+    bl_description = "Remove the wrapped sticker from the attached Sticker Slab charm"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        charm = attachment_mod.charm_state(target)
+        return charm is not None and attachments_core.is_sticker_slab(charm) and charm.wrapped_sticker > 0
+
+    @_reports_errors
+    def execute(self, context):
+        target = importer.find_weapon_target(context)
+        attachment_mod.set_slab_sticker(session.get(), target, None)
+        _sync_attachment_controls(context)
+        self.report({"INFO"}, "Cleared the Sticker Slab.")
+        return {"FINISHED"}
+
+
 class CS2RIG_OT_attach_stattrak(bpy.types.Operator):
     bl_idname = "cs2rig.attach_stattrak"
     bl_label = "Attach StatTrak"
@@ -2253,7 +2337,10 @@ class CS2RIG_OT_remove_nametag(bpy.types.Operator):
 class CS2RIG_OT_holster_weapon(bpy.types.Operator):
     bl_idname = "cs2rig.holster_weapon"
     bl_label = "Holster Weapon"
-    bl_description = "Put the chosen weapon on the selected agent's own back, hip or belt holster point"
+    bl_description = (
+        "Add the chosen weapon onto the selected agent's back, hip or belt holster point. "
+        "Multiple weapons can be stacked on the same slot and moved individually"
+    )
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -2269,17 +2356,83 @@ class CS2RIG_OT_holster_weapon(bpy.types.Operator):
             _report_error(self, context, "Select a third-person agent and a weapon first.")
             return {"CANCELLED"}
         slot = context.window_manager.cs2rig_holster_slot
-        attachment_mod.holster_weapon(session.get(), context, agent, weapon, slot)
-        _sync_attachment_controls(context)
-        self.report({"INFO"}, f"Holstered {weapon.label} ({slot}).")
+        root = attachment_mod.holster_weapon_root(session.get(), context, agent, weapon, slot, replace=False)
+        importer._make_active(context, root)
+        _sync_to_scene(context)
+        self.report({"INFO"}, f"Holstered {weapon.label} ({_HOLSTER_SLOT_LABELS.get(slot, slot)}).")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_holster_active_weapon(bpy.types.Operator):
+    bl_idname = "cs2rig.holster_active_weapon"
+    bl_label = "Holster Active"
+    bl_description = (
+        "Move the currently held or standalone weapon (keeping its finish, stickers, charm, StatTrak and name tag) "
+        "onto the agent's chosen holster slot"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        agent = importer.find_agent_armature(context)
+        if agent is None:
+            return False
+        target = importer.find_weapon_target(context)
+        if target is None or not importer.weapon_key(target):
+            return False
+        return True
+
+    @_reports_errors
+    def execute(self, context):
+        agent = importer.find_agent_armature(context)
+        target = importer.find_weapon_target(context)
+        if agent is None or target is None or not importer.weapon_key(target):
+            _report_error(self, context, "Select a third-person agent and a weapon first.")
+            return {"CANCELLED"}
+        slot = context.window_manager.cs2rig_holster_slot
+        root = attachment_mod.holster_existing_weapon(session.get(), context, agent, target, slot)
+        _sync_to_scene(context)
+        label = _weapon_title(_weapons.get(importer.weapon_key(root)))
+        self.report({"INFO"}, f"Moved {label} to {_HOLSTER_SLOT_LABELS.get(slot, slot)}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_select_holstered(bpy.types.Operator):
+    bl_idname = "cs2rig.select_holstered"
+    bl_label = "Select Holstered Weapon"
+    bl_description = "Select this holstered weapon so you can move it or apply finishes, !gen codes, stickers and charms"
+    bl_options = {"REGISTER", "UNDO"}
+
+    instance: StringProperty(options={"SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return importer.find_agent_armature(context) is not None
+
+    @_reports_errors
+    def execute(self, context):
+        agent = importer.find_agent_armature(context)
+        root = importer.find_instance(self.instance) if self.instance else None
+        if root is None or not importer.is_holstered_weapon(root):
+            _report_error(self, context, "That holstered weapon is no longer in the scene.")
+            return {"CANCELLED"}
+        current = importer.find_weapon_target(context)
+        if current is root and agent is not None:
+            importer._make_active(context, agent)
+        else:
+            importer._make_active(context, root)
+        _sync_to_scene(context)
         return {"FINISHED"}
 
 
 class CS2RIG_OT_remove_holstered(bpy.types.Operator):
     bl_idname = "cs2rig.remove_holstered"
     bl_label = "Remove Holstered"
-    bl_description = "Take the weapon out of the selected holster slot"
+    bl_description = "Remove one holstered weapon, a holster slot, or all holstered weapons from the agent"
     bl_options = {"REGISTER", "UNDO"}
+
+    instance: StringProperty(options={"SKIP_SAVE"})
+    all_slots: BoolProperty(options={"SKIP_SAVE"})
 
     @classmethod
     def poll(cls, context):
@@ -2289,12 +2442,19 @@ class CS2RIG_OT_remove_holstered(bpy.types.Operator):
     @_reports_errors
     def execute(self, context):
         agent = importer.find_agent_armature(context)
-        slot = context.window_manager.cs2rig_holster_slot
-        removed = attachment_mod.remove_holstered(agent, slot)
-        if not removed:
-            self.report({"WARNING"}, f"No holstered weapon in the {slot} slot.")
-            return {"CANCELLED"}
-        _sync_attachment_controls(context)
+        if self.instance:
+            removed = 1 if attachment_mod.remove_holstered_instance(agent, self.instance) else 0
+        elif self.all_slots:
+            removed = attachment_mod.remove_holstered(agent, "")
+        else:
+            slot = context.window_manager.cs2rig_holster_slot
+            removed = attachment_mod.remove_holstered(agent, slot)
+            if not removed:
+                self.report({"WARNING"}, f"No holstered weapon in the {_HOLSTER_SLOT_LABELS.get(slot, slot)} slot.")
+                return {"CANCELLED"}
+        if agent is not None:
+            importer._make_active(context, agent)
+        _sync_to_scene(context)
         self.report({"INFO"}, f"Removed {removed} holstered weapon(s).")
         return {"FINISHED"}
 
@@ -2490,6 +2650,35 @@ class CS2RIG_OT_disconnect_defuser_c4(bpy.types.Operator):
         props_mod.disconnect_defuser_from_c4(context, root)
         _sync_prop_controls(context)
         self.report({"INFO"}, "Unplugged the defuser's cables from the C4.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_defuse_pose(bpy.types.Operator):
+    bl_idname = "cs2rig.defuse_pose"
+    bl_label = "Defuse Pose"
+    bl_description = "Put the agent into CS2's crouching defuse animation so the handheld multimeter and cables sit cleanly"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        root = props_mod.find_prop(context)
+        agent = props_mod.defuser_agent(root) if props_mod.defuser_is(root) else None
+        if agent is None:
+            agent = importer.find_agent_armature(context)
+        return agent is not None
+
+    @_reports_errors
+    def execute(self, context):
+        root = props_mod.find_prop(context)
+        agent = props_mod.defuser_agent(root) if props_mod.defuser_is(root) else None
+        if agent is None:
+            agent = importer.find_agent_armature(context)
+        if agent is None:
+            _report_error(self, context, "Import a third-person agent first.")
+            return {"CANCELLED"}
+        clip = props_mod.load_defuse_pose(context, session.get(), agent)
+        _sync_to_scene(context)
+        self.report({"INFO"}, f"Loaded {catalog_mod.clip_label(clip)}.")
         return {"FINISHED"}
 
 
@@ -3915,26 +4104,97 @@ def _draw_parts(body, context, target: bpy.types.Object | None) -> None:
         body.label(text="Pose Mode shows the part controls.", icon="INFO")
 
 
+_HOLSTER_SLOT_LABELS = {
+    "primary": "Back",
+    "pistol": "Hip",
+    "knife": "Belt",
+}
+
+
+def _holstered_title(root: bpy.types.Object) -> str:
+    weapon = _weapons.get(importer.weapon_key(root))
+    title = _weapon_title(weapon) if weapon is not None else (importer.weapon_key(root) or root.name)
+    slot = _HOLSTER_SLOT_LABELS.get(str(root.get(attachment_mod.HOLSTER_SLOT_PROP, "")), "")
+    return f"{title} ({slot})" if slot else title
+
+
+def _draw_holster_block(body, context, target: bpy.types.Object | None, agent: bpy.types.Object | None) -> None:
+    if agent is None or importer.is_viewmodel_arms(agent) or not _weapons:
+        return
+    wm = context.window_manager
+    body.separator()
+    body.label(text="Holster on Agent", icon="ARMATURE_DATA")
+    row = body.row(align=True)
+    row.prop(wm, "cs2rig_holster_weapon", text="")
+    row.prop(wm, "cs2rig_holster_slot", text="")
+    row = body.row(align=True)
+    row.operator("cs2rig.holster_weapon", text="Holster", icon="ADD")
+    row.operator("cs2rig.holster_active_weapon", text="Holster Active", icon="IMPORT")
+    roots = attachment_mod.holstered_roots(agent)
+    if roots:
+        for root in roots:
+            slot = _HOLSTER_SLOT_LABELS.get(str(root.get(attachment_mod.HOLSTER_SLOT_PROP, "")), "")
+            weapon = _weapons.get(importer.weapon_key(root))
+            label = _weapon_title(weapon) if weapon is not None else importer.weapon_key(root)
+            skin = paint.worn_skin_settings(root)
+            if skin is not None:
+                kit = _kits.get(skin[0])
+                label = f"{label} | {kit.label if kit is not None else skin[0]}"
+            row = body.row(align=True)
+            selected = target is root
+            op = row.operator(
+                "cs2rig.select_holstered",
+                text=f"{slot} · {label}" if slot else label,
+                depress=selected,
+                icon="CHECKMARK" if selected else "OBJECT_DATA",
+            )
+            op.instance = importer.instance_id(root)
+            rem = row.operator("cs2rig.remove_holstered", text="", icon="X")
+            rem.instance = importer.instance_id(root)
+        if len(roots) > 1:
+            clear = body.operator("cs2rig.remove_holstered", text="Clear All Holstered", icon="TRASH")
+            clear.all_slots = True
+        body.label(text="Click a holstered weapon to move it or edit its finish & stickers.", icon="INFO")
+
+
 def _draw_weapon(
     layout,
     context,
     target: bpy.types.Object | None,
+    armature: bpy.types.Object | None = None,
 ) -> None:
     body = _section(layout, "cs2rig_weapon", "Weapon", _weapon_header(target))
     if body is None:
         return
     body.use_property_split = True
     wm = context.window_manager
+    body.prop(wm, "cs2rig_gen_code")
+    row = body.row(align=True)
+    row.operator("cs2rig.apply_gen_code", icon="IMPORT")
+    row.operator("cs2rig.copy_gen_code", icon="COPYDOWN")
+    body.separator()
     body.prop(wm, "cs2rig_weapon")
+    acting_on_holstered = target is not None and importer.is_holstered_weapon(target)
     acting_on_rig = target is not None and importer.is_character_rig(target)
+    has_rig = armature is not None
     row = body.row(align=True)
     if acting_on_rig:
         row.operator("cs2rig.attach_weapon", icon="ADD")
         row.operator("cs2rig.remove_weapon", text="", icon="X")
         body.operator("cs2rig.import_weapon", text="Import Standalone", icon="IMPORT")
-    else:
-        row.operator("cs2rig.import_weapon", icon="IMPORT")
+    elif acting_on_holstered:
+        row.operator("cs2rig.attach_weapon", icon="ADD")
         row.operator("cs2rig.remove_weapon", text="", icon="X")
+        body.operator("cs2rig.import_weapon", text="Import Standalone", icon="IMPORT")
+        body.label(text=f"Editing holstered: {_holstered_title(target)}", icon="OBJECT_DATA")
+    else:
+        if has_rig:
+            row.operator("cs2rig.attach_weapon", icon="ADD")
+            row.operator("cs2rig.remove_weapon", text="", icon="X")
+            body.operator("cs2rig.import_weapon", text="Import Standalone", icon="IMPORT")
+        else:
+            row.operator("cs2rig.import_weapon", icon="IMPORT")
+            row.operator("cs2rig.remove_weapon", text="", icon="X")
     if target is None or not importer.weapon_key(target):
         if acting_on_rig:
             body.label(text="No weapon held.", icon="INFO")
@@ -3942,6 +4202,7 @@ def _draw_weapon(
             body.label(text="Select an imported weapon.", icon="INFO")
         else:
             body.label(text="No weapon imported.", icon="INFO")
+        _draw_holster_block(body, context, target, armature)
         return
     body.prop(wm, "cs2rig_skin")
     body.prop(wm, "cs2rig_wear", slider=True)
@@ -3960,6 +4221,7 @@ def _draw_weapon(
         body.prop(wm, "cs2rig_c4_code")
         body.label(text="The LED shows this code live on the C4's screen.", icon="LIGHT")
     _draw_parts(body, context, target)
+    _draw_holster_block(body, context, target, armature)
 
 
 def _draw_loadouts(layout, context) -> None:
@@ -3969,11 +4231,6 @@ def _draw_loadouts(layout, context) -> None:
     if body is None:
         return
     body.use_property_split = True
-    body.prop(wm, "cs2rig_gen_code")
-    row = body.row(align=True)
-    row.operator("cs2rig.apply_gen_code", icon="IMPORT")
-    row.operator("cs2rig.copy_gen_code", icon="COPYDOWN")
-    body.separator()
     body.prop(wm, "cs2rig_preset")
     body.prop(wm, "cs2rig_preset_name")
     row = body.row(align=True)
@@ -3982,6 +4239,19 @@ def _draw_loadouts(layout, context) -> None:
     row.operator("cs2rig.delete_preset", text="", icon="X")
     if not loadouts.preset_store().names():
         body.label(text="No saved loadouts yet.", icon="INFO")
+    elif selected:
+        preset = loadouts.preset_store().get(selected)
+        if preset is not None:
+            parts = []
+            if preset.agent:
+                parts.append(preset.agent.rsplit("/", 1)[-1])
+            if preset.weapon:
+                parts.append(preset.weapon)
+            if preset.holstered:
+                n = len(preset.holstered)
+                parts.append(f"{n} holstered")
+            if parts:
+                body.label(text=" · ".join(parts), icon="INFO")
 
 
 def _draw_stickers(layout, context, target: bpy.types.Object) -> None:
@@ -4019,9 +4289,6 @@ def _attachments_header(target: bpy.types.Object | None, armature: bpy.types.Obj
         parts.append(f"StatTrak {stat.kills:,}")
     if attachment_mod.name_tag_state(target) is not None:
         parts.append("Name Tag")
-    holstered = attachment_mod.holstered_weapons(armature) if armature is not None and not importer.is_viewmodel_arms(armature) else []
-    if holstered:
-        parts.append("1 holstered" if len(holstered) == 1 else f"{len(holstered)} holstered")
     if armature is not None and not importer.is_viewmodel_arms(armature):
         applied = patches.applied_patches(armature)
         if applied:
@@ -4045,6 +4312,13 @@ def _draw_attachments(layout, context, target: bpy.types.Object | None, armature
         row.operator("cs2rig.remove_charm", text="", icon="X")
         charm = attachment_mod.charm_state(target)
         if charm is not None:
+            if attachments_core.is_sticker_slab(charm):
+                row = body.row(align=True)
+                row.prop_search(wm, "cs2rig_slab_sticker", wm, "cs2rig_stickers", text="Slab Sticker", icon="IMAGE_DATA")
+                row.operator("cs2rig.set_slab_sticker", text="", icon="ADD")
+                row.operator("cs2rig.clear_slab_sticker", text="", icon="X")
+                if charm.wrapped_sticker > 0:
+                    body.label(text=f"Slab: {_sticker_label_by_id(charm.wrapped_sticker)}", icon="CHECKMARK")
             body.prop(wm, "cs2rig_charm_offset_x")
             body.prop(wm, "cs2rig_charm_offset_y")
             body.prop(wm, "cs2rig_charm_offset_z")
@@ -4065,15 +4339,6 @@ def _draw_attachments(layout, context, target: bpy.types.Object | None, armature
         body.label(text="Hold or import a weapon to use charms, StatTrak and name tags.", icon="INFO")
 
     if armature is not None and not importer.is_viewmodel_arms(armature):
-        if _weapons:
-            body.label(text="Holstered Weapon", icon="ARMATURE_DATA")
-            row = body.row(align=True)
-            row.prop(wm, "cs2rig_holster_weapon", text="")
-            row.prop(wm, "cs2rig_holster_slot", text="")
-            row = body.row(align=True)
-            row.operator("cs2rig.holster_weapon", icon="ADD")
-            row.operator("cs2rig.remove_holstered", text="", icon="X")
-
         body.label(text="Agent Patch", icon="MOD_CLOTH")
         slot_items = _patch_slots_for(context)
         if not any(item[0] != "NONE" for item in slot_items):
@@ -4226,7 +4491,9 @@ def _draw_defuser_props(body, context, root: bpy.types.Object) -> None:
     attached = props_mod.defuser_attached(root)
     agent = props_mod.defuser_agent(root)
     if attached:
-        body.operator("cs2rig.detach_defuser", icon="X")
+        row = body.row(align=True)
+        row.operator("cs2rig.defuse_pose", icon="PLAY")
+        row.operator("cs2rig.detach_defuser", icon="X")
         name = agent.name if agent is not None else "the agent"
         body.label(text=f"Held in {name}'s left hand.", icon="CHECKMARK")
     else:
@@ -4485,7 +4752,10 @@ class CS2RIG_PT_main(bpy.types.Panel):
         is_fp = armature is not None and importer.is_viewmodel_arms(armature)
         weapon_target = _weapon_target(context)
         standalone = weapon_target if weapon_target is not None and importer.is_standalone_weapon(weapon_target) else None
-        if standalone is not None:
+        holstered_target = weapon_target if weapon_target is not None and importer.is_holstered_weapon(weapon_target) else None
+        if holstered_target is not None:
+            layout.label(text=f"Acting on Holstered · {_holstered_title(holstered_target)}", icon="OBJECT_DATA")
+        elif standalone is not None:
             layout.label(text=f"Acting on {_standalone_title(standalone)}", icon="OBJECT_DATA")
         elif is_fp:
             layout.label(text=f"Acting on First-Person · {_agent_title(armature)}", icon="VIEW_CAMERA")
@@ -4505,16 +4775,11 @@ class CS2RIG_PT_main(bpy.types.Panel):
         if not _agent_items:
             return
         _draw_agent(layout, context, armature)
-        _draw_weapon(layout, context, weapon_target)
+        _draw_weapon(layout, context, weapon_target, armature)
         _draw_loadouts(layout, context)
         has_weapon = weapon_target is not None and bool(importer.weapon_key(weapon_target))
         if has_weapon:
             _draw_stickers(layout, context, weapon_target)
-        holstered = (
-            armature is not None
-            and not is_fp
-            and bool(attachment_mod.holstered_weapons(armature))
-        )
         patch_agent = (
             armature is not None
             and not is_fp
@@ -4523,7 +4788,7 @@ class CS2RIG_PT_main(bpy.types.Panel):
                 or any(item[0] != "NONE" for item in _patch_slots_for(context))
             )
         )
-        if has_weapon or holstered or patch_agent:
+        if has_weapon or patch_agent:
             _draw_attachments(layout, context, weapon_target, armature)
         if armature is not None:
             _draw_gloves(layout, context, armature)
@@ -4581,11 +4846,15 @@ _classes = (
     CS2RIG_OT_delete_preset,
     CS2RIG_OT_attach_charm,
     CS2RIG_OT_remove_charm,
+    CS2RIG_OT_set_slab_sticker,
+    CS2RIG_OT_clear_slab_sticker,
     CS2RIG_OT_attach_stattrak,
     CS2RIG_OT_remove_stattrak,
     CS2RIG_OT_attach_nametag,
     CS2RIG_OT_remove_nametag,
     CS2RIG_OT_holster_weapon,
+    CS2RIG_OT_holster_active_weapon,
+    CS2RIG_OT_select_holstered,
     CS2RIG_OT_remove_holstered,
     CS2RIG_OT_apply_patch,
     CS2RIG_OT_remove_patch,
@@ -4595,6 +4864,7 @@ _classes = (
     CS2RIG_OT_detach_defuser,
     CS2RIG_OT_connect_defuser_c4,
     CS2RIG_OT_disconnect_defuser_c4,
+    CS2RIG_OT_defuse_pose,
     CS2RIG_OT_apply_gloves,
     CS2RIG_OT_remove_gloves,
     CS2RIG_OT_build_rig,
@@ -4787,6 +5057,10 @@ def register():
         step=10,
         precision=2,
         update=_on_charm_placement_changed,
+    )
+    wm.cs2rig_slab_sticker = StringProperty(
+        name="Slab Sticker",
+        description="Search and choose a CS2 sticker to display inside an attached Sticker Slab charm",
     )
     wm.cs2rig_stattrak_kills = IntProperty(
         name="Kills",
@@ -5288,6 +5562,7 @@ def unregister():
         "cs2rig_holster_weapon",
         "cs2rig_nametag_text",
         "cs2rig_stattrak_kills",
+        "cs2rig_slab_sticker",
         "cs2rig_charm_scale",
         "cs2rig_charm_offset_z",
         "cs2rig_charm_offset_y",

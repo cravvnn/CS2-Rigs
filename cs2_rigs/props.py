@@ -51,12 +51,15 @@ CABLE_LAST_BONE_LENGTH = 0.001  # the last helper bone only carries the tip fram
 C4_PLUG_HEIGHT = 0.012  # metres above the C4's top face where the probes land
 C4_PLUG_MARGIN = 0.018  # metres in from the C4's edges
 # Placement of the multimeter root in the left hand's weapon_hand_l grip frame.
-# That frame is the game's left-hand mount: +Y runs back up the palm, +Z is the
-# face of the held device and -Y points out through the fingers. The multimeter
-# lies along the palm the same way, sitting just above it so its underside
-# rests on the glove instead of sinking through it.
-DEFUSER_GRIP_OFFSET = Vector((0.0, -0.01, 0.03))
-DEFUSER_GRIP_TILT = Euler((0.0, 0.0, 0.0), "XYZ")
+# In weapon_hand_l space, +X runs out the back of the hand, -X faces out of the
+# palm toward the agent, +Y runs toward the wrist, -Y toward the fingertips, and
+# +Z runs toward the thumb/up. The multimeter has its LCD screen & dial on +Z,
+# cable jacks at the top (-Y), and ribbed back on -Z. Rotating by (-70°, 0, +90°)
+# puts the screen right-side up facing the agent, cradles the back in the curled
+# fingers clear of the thumb, and aims the top jacks forward toward the C4.
+DEFUSER_GRIP_OFFSET = Vector((-0.024, -0.048, 0.006))
+DEFUSER_GRIP_TILT = Euler((-math.radians(70.0), 0.0, math.pi / 2.0), "XYZ")
+DEFUSER_PORT_HANDLE = 0.13  # metres along -Y so cables exit straight out of the jacks
 
 
 # --------------------------------------------------------------------------- #
@@ -575,10 +578,16 @@ def ensure_defuser_rig(context: bpy.types.Context, root: bpy.types.Object) -> bo
         curve.bevel_depth = 0.0
         spline = curve.splines.new("BEZIER")
         spline.bezier_points.add(len(points) - 1)
-        for point, value in zip(spline.bezier_points, points):
+        for index, (point, value) in enumerate(zip(spline.bezier_points, points)):
             point.co = value
-            point.handle_left_type = "AUTO"
-            point.handle_right_type = "AUTO"
+            if index == 0:
+                point.handle_left_type = "FREE"
+                point.handle_right_type = "FREE"
+                point.handle_left = point.co + Vector((0.0, DEFUSER_PORT_HANDLE * 0.5, 0.0))
+                point.handle_right = point.co + Vector((0.0, -DEFUSER_PORT_HANDLE, 0.0))
+            else:
+                point.handle_left_type = "AUTO"
+                point.handle_right_type = "AUTO"
         curve_obj = bpy.data.objects.new(curve.name, curve)
         collection.objects.link(curve_obj)
         curve_obj.hide_render = True
@@ -865,6 +874,33 @@ def attach_defuser(context: bpy.types.Context, session: Session, root, agent, sa
     root.update_tag()
     context.view_layer.update()
     return True
+
+
+def load_defuse_pose(context: bpy.types.Context, session: Session, agent: bpy.types.Object) -> str:
+    """Put the agent into CS2's crouching defuse clip so the handheld multimeter sits naturally."""
+    if agent is None or agent.type != "ARMATURE" or importer.is_viewmodel_arms(agent):
+        raise RuntimeError("Select a third-person agent first.")
+    clips = session.catalog().get("clips", [])
+    chosen = next((c for c in clips if c.endswith("/defuse_crouch_loop")), "")
+    if not chosen:
+        chosen = next((c for c in clips if "defuse_crouch_loop" in c), "")
+    if not chosen:
+        raise RuntimeError("No defuse animation clip was found in the game files.")
+    action = importer.load_clip(context, session, agent, chosen)
+    start = int(round(action.frame_range[0]))
+    end = int(round(action.frame_range[1]))
+    context.scene.frame_set(min(end, start + 10))
+    context.view_layer.update()
+    for root in prop_roots():
+        if defuser_is(root) and defuser_agent(root) is agent:
+            if defuser_c4(root) is None:
+                c4_root = preferred_c4(agent)
+                if c4_root is not None:
+                    connect_defuser_to_c4(context, root, c4_root)
+            _apply_defuser_sag(root)
+            root.update_tag()
+    context.view_layer.update()
+    return chosen
 
 
 def detach_defuser(context: bpy.types.Context, root) -> bool:
@@ -1233,7 +1269,7 @@ def setup_c4_weapon(context: bpy.types.Context, root: bpy.types.Object) -> bpy.t
     the LED mesh sits flush on its screen and shows CS2's 7355608 code, kept on
     the weapon root so removing or saving the weapon preserves it.
     """
-    if root is None or root.get(targets.WEAPON_KEY_PROP) != "c4":
+    if root is None or importer.weapon_key(root) != "c4":
         return None
     if root.get(C4_CODE_PROP) in (None, ""):
         root[C4_CODE_PROP] = props_mod.DEFAULT_C4_CODE

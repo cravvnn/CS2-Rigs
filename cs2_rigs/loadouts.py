@@ -77,13 +77,32 @@ def _resolve(
 
 
 def _weapon_target(context: bpy.types.Context, session: Session, weapon: catalog_mod.Weapon) -> bpy.types.Object:
-    """Use the active weapon, put the weapon in the active rig's hands, or import it alone."""
+    """Use the active weapon (held, holstered or standalone), put it in the active rig's hands, or import it alone."""
     target = importer.find_weapon_target(context)
     rig = importer.find_character_rig(context)
     if target is not None:
         current = importer.weapon_key(target)
         if current == weapon.key:
             return target
+        if importer.is_holstered_weapon(target):
+            agent = importer.find_agent_armature(context)
+            slot = str(target.get(attachments.HOLSTER_SLOT_PROP, "primary"))
+            location = tuple(float(v) for v in target.location)
+            rotation = tuple(float(v) for v in target.rotation_euler)
+            attachments.remove_holstered_instance(agent, target)
+            if agent is not None:
+                root = attachments.holster_weapon_root(
+                    session,
+                    context,
+                    agent,
+                    weapon,
+                    slot,
+                    replace=False,
+                    location=location,
+                    rotation=rotation,
+                )
+                importer._make_active(context, root)
+                return root
         if importer.is_character_rig(target):
             return importer.attach_weapon(context, session, target, weapon)
         importer.remove_weapon(target)
@@ -326,18 +345,68 @@ def copy_code(context: bpy.types.Context, session: Session, target: bpy.types.Ob
     return loadouts_mod.encode_gen_code(code)
 
 
-def capture_preset(context: bpy.types.Context, session: Session, name: str) -> loadouts_mod.LoadoutPreset:
-    """Read the scene's agent, weapon, finish, gloves, stickers, attachments and patches into a preset."""
-    rig = importer.find_character_rig(context)
-    target = importer.find_weapon_target(context)
-    agent = str(rig.get(importer.AGENT_KEY_PROP, "")) if rig is not None else ""
-    key = importer.weapon_key(target) if target is not None else ""
-
-    finish = ""
-    wear, seed = 0.0, 0
-    skin = paint.worn_skin_settings(target) if target is not None else None
+def _capture_weapon_details(session: Session, target: bpy.types.Object | None):
+    """Capture finish, stickers, charm (including slab sticker), StatTrak and name tag from any weapon target."""
+    if target is None or not importer.weapon_key(target):
+        return "", 0.0, 0, (None,) * loadouts_mod.MAX_STICKERS, None, None, None
+    finish, wear, seed = "", 0.0, 0
+    skin = paint.worn_skin_settings(target)
     if skin is not None:
         finish, wear, seed = skin
+    slots: list[loadouts_mod.PresetSticker | None] = [None] * loadouts_mod.MAX_STICKERS
+    for applied in stickers.applied_stickers(target):
+        if not 0 <= applied.slot < loadouts_mod.MAX_STICKERS:
+            continue
+        kit = _sticker_by_material(session, applied.material)
+        if kit is None:
+            continue
+        slots[applied.slot] = loadouts_mod.PresetSticker(
+            kit=kit.name,
+            wear=applied.wear,
+            offset=applied.offset,
+            scale=applied.scale,
+            rotation=applied.rotation_deg,
+        )
+    charm = attachments.charm_state(target)
+    preset_charm = (
+        loadouts_mod.PresetCharm(
+            name=charm.name,
+            offset=charm.offset,
+            scale=charm.scale,
+            pattern=charm.pattern,
+            wrapped_sticker=charm.wrapped_sticker,
+        )
+        if charm is not None
+        else None
+    )
+    stat = attachments.stat_trak_state(target)
+    name_tag = attachments.name_tag_state(target)
+    return (
+        finish,
+        wear,
+        seed,
+        tuple(slots),
+        preset_charm,
+        stat.kills if stat is not None else None,
+        name_tag.text if name_tag is not None else None,
+    )
+
+
+def capture_preset(context: bpy.types.Context, session: Session, name: str) -> loadouts_mod.LoadoutPreset:
+    """Read the scene's agent, weapon, finish, gloves, stickers, attachments, holstered stack and patches into a preset."""
+    rig = importer.find_character_rig(context)
+    target = importer.find_weapon_target(context)
+    # If the user currently has a holstered weapon selected on an agent, save
+    # the agent's held weapon as `weapon` and capture every holstered weapon
+    # (including the selected one) inside `holstered`.
+    if rig is not None and (target is None or importer.is_holstered_weapon(target)):
+        primary_target = rig if importer.held_weapon_key(rig) else None
+    else:
+        primary_target = target
+
+    agent = str(rig.get(importer.AGENT_KEY_PROP, "")) if rig is not None else ""
+    key = importer.weapon_key(primary_target) if primary_target is not None else ""
+    finish, wear, seed, slots, preset_charm, stattrak, nametag = _capture_weapon_details(session, primary_target)
 
     glove_kit = ""
     glove_wear, glove_seed = 0.0, 0
@@ -345,27 +414,38 @@ def capture_preset(context: bpy.types.Context, session: Session, name: str) -> l
     if worn is not None:
         glove_kit, glove_wear, glove_seed = worn
 
-    slots: list[loadouts_mod.PresetSticker | None] = [None] * loadouts_mod.MAX_STICKERS
-    if target is not None:
-        for applied in stickers.applied_stickers(target):
-            if not 0 <= applied.slot < loadouts_mod.MAX_STICKERS:
-                continue
-            kit = _sticker_by_material(session, applied.material)
-            if kit is None:
-                continue
-            slots[applied.slot] = loadouts_mod.PresetSticker(
-                kit=kit.name,
-                wear=applied.wear,
-                offset=applied.offset,
-                scale=applied.scale,
-                rotation=applied.rotation_deg,
-            )
-
-    charm = attachments.charm_state(target)
-    stat = attachments.stat_trak_state(target)
-    name_tag = attachments.name_tag_state(target)
     is_agent = rig is not None and not importer.is_viewmodel_arms(rig)
-    holstered = attachments.holstered_weapons(rig) if is_agent else []
+    holstered_items: list[loadouts_mod.PresetHolstered] = []
+    if is_agent:
+        roots = attachments.holstered_roots(rig)
+        if roots:
+            for root in roots:
+                hkey = str(root.get(attachments.HOLSTER_KEY_PROP, ""))
+                hslot = str(root.get(attachments.HOLSTER_SLOT_PROP, "primary"))
+                if not hkey:
+                    continue
+                hf, hw, hs, hst, hch, hstat, hnt = _capture_weapon_details(session, root)
+                loc = tuple(float(v) for v in root.location)
+                rot = tuple(float(v) for v in root.rotation_euler)
+                holstered_items.append(
+                    loadouts_mod.PresetHolstered(
+                        key=hkey,
+                        slot=hslot,
+                        finish=hf,
+                        wear=hw,
+                        seed=hs,
+                        stickers=hst,
+                        charm=hch,
+                        stattrak=hstat,
+                        nametag=hnt,
+                        location=loc,
+                        rotation=rot,
+                    )
+                )
+        else:
+            for item in attachments.holstered_weapons(rig):
+                holstered_items.append(loadouts_mod.PresetHolstered(key=item.key, slot=item.slot))
+
     patch_items = patches.applied_patches(rig) if is_agent else []
 
     return loadouts_mod.LoadoutPreset(
@@ -378,15 +458,11 @@ def capture_preset(context: bpy.types.Context, session: Session, name: str) -> l
         glove_kit=glove_kit,
         glove_wear=glove_wear,
         glove_seed=glove_seed,
-        stickers=tuple(slots),
-        charm=(
-            loadouts_mod.PresetCharm(name=charm.name, offset=charm.offset, scale=charm.scale)
-            if charm is not None
-            else None
-        ),
-        stattrak=stat.kills if stat is not None else None,
-        nametag=name_tag.text if name_tag is not None else None,
-        holstered=tuple(loadouts_mod.PresetHolstered(key=item.key, slot=item.slot) for item in holstered),
+        stickers=slots,
+        charm=preset_charm,
+        stattrak=stattrak,
+        nametag=nametag,
+        holstered=tuple(holstered_items),
         patches=tuple(
             loadouts_mod.PresetPatch(slot=item.slot, name=item.name, material=item.material) for item in patch_items
         ),
@@ -499,6 +575,53 @@ def apply_preset(context: bpy.types.Context, session: Session, preset: loadouts_
     )
 
 
+def _apply_weapon_attachments_from(
+    session: Session,
+    context: bpy.types.Context,
+    target: bpy.types.Object,
+    charm_spec: loadouts_mod.PresetCharm | None,
+    stattrak: int | None,
+    nametag: str | None,
+    warnings: list[str],
+) -> int:
+    attachments.remove_charm(target)
+    attachments.remove_stat_trak(target)
+    attachments.remove_name_tag(target)
+    count = 0
+    if charm_spec is not None:
+        charm = _charm_by_name(session, charm_spec.name)
+        if charm is None:
+            warnings.append(f"The preset's charm '{charm_spec.name}' is not in the installed game.")
+        else:
+            try:
+                attachments.attach_charm(
+                    session,
+                    context,
+                    target,
+                    charm,
+                    offset=charm_spec.offset,
+                    scale=charm_spec.scale,
+                    pattern=charm_spec.pattern,
+                    wrapped_sticker=charm_spec.wrapped_sticker,
+                )
+                count += 1
+            except RuntimeError as exc:
+                warnings.append(str(exc))
+    if stattrak is not None:
+        try:
+            attachments.attach_stat_trak(session, context, target, stattrak)
+            count += 1
+        except RuntimeError as exc:
+            warnings.append(str(exc))
+    if nametag is not None:
+        try:
+            attachments.attach_name_tag(session, context, target, nametag)
+            count += 1
+        except RuntimeError as exc:
+            warnings.append(str(exc))
+    return count
+
+
 def _apply_preset_attachments(
     session: Session,
     context: bpy.types.Context,
@@ -511,40 +634,15 @@ def _apply_preset_attachments(
         if preset.charm is not None or preset.stattrak is not None or preset.nametag is not None:
             warnings.append("The preset has weapon attachments, but the scene has no weapon.")
         return 0
-    attachments.remove_charm(target)
-    attachments.remove_stat_trak(target)
-    attachments.remove_name_tag(target)
-    count = 0
-    if preset.charm is not None:
-        charm = _charm_by_name(session, preset.charm.name)
-        if charm is None:
-            warnings.append(f"The preset's charm '{preset.charm.name}' is not in the installed game.")
-        else:
-            try:
-                attachments.attach_charm(
-                    session,
-                    context,
-                    target,
-                    charm,
-                    offset=preset.charm.offset,
-                    scale=preset.charm.scale,
-                )
-                count += 1
-            except RuntimeError as exc:
-                warnings.append(str(exc))
-    if preset.stattrak is not None:
-        try:
-            attachments.attach_stat_trak(session, context, target, preset.stattrak)
-            count += 1
-        except RuntimeError as exc:
-            warnings.append(str(exc))
-    if preset.nametag is not None:
-        try:
-            attachments.attach_name_tag(session, context, target, preset.nametag)
-            count += 1
-        except RuntimeError as exc:
-            warnings.append(str(exc))
-    return count
+    return _apply_weapon_attachments_from(
+        session,
+        context,
+        target,
+        preset.charm,
+        preset.stattrak,
+        preset.nametag,
+        warnings,
+    )
 
 
 def _apply_preset_holstered(
@@ -554,7 +652,7 @@ def _apply_preset_holstered(
     preset: loadouts_mod.LoadoutPreset,
     warnings: list[str],
 ) -> int:
-    """Replace the agent's holstered weapons with the preset's; return how many went on."""
+    """Replace the agent's holstered weapons with the preset's stack, including finishes, stickers, attachments and offsets."""
     attachments.remove_holstered(rig)
     count = 0
     for row in preset.holstered:
@@ -563,10 +661,58 @@ def _apply_preset_holstered(
             warnings.append(f"The preset's holstered weapon '{row.key}' is not in the installed game.")
             continue
         try:
-            attachments.holster_weapon(session, context, rig, weapon, row.slot)
-            count += 1
+            root = attachments.holster_weapon_root(
+                session,
+                context,
+                rig,
+                weapon,
+                row.slot,
+                replace=False,
+                location=row.location,
+                rotation=row.rotation,
+            )
         except RuntimeError as exc:
             warnings.append(str(exc))
+            continue
+        if row.finish:
+            finish = _kit_by_name(session, row.finish)
+            if finish is None:
+                warnings.append(f"The preset's holstered finish '{row.finish}' is not in the installed game.")
+            else:
+                try:
+                    paint.apply_skin(context, session, root, finish, row.wear, row.seed)
+                except RuntimeError as exc:
+                    warnings.append(str(exc))
+        for slot_idx, sticker_row in enumerate(row.stickers):
+            if sticker_row is None:
+                continue
+            kit = _sticker_by_name(session, sticker_row.kit)
+            if kit is None:
+                warnings.append(f"The preset's holstered sticker '{sticker_row.kit}' is not in the installed game.")
+                continue
+            try:
+                stickers.apply_sticker(
+                    session,
+                    root,
+                    kit,
+                    slot_idx,
+                    wear=sticker_row.wear,
+                    offset=sticker_row.offset,
+                    scale=sticker_row.scale,
+                    rotation_deg=sticker_row.rotation,
+                )
+            except RuntimeError as exc:
+                warnings.append(str(exc))
+        _apply_weapon_attachments_from(
+            session,
+            context,
+            root,
+            row.charm,
+            row.stattrak,
+            row.nametag,
+            warnings,
+        )
+        count += 1
     return count
 
 

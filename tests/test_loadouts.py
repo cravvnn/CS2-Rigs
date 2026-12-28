@@ -1012,3 +1012,76 @@ def test_missing_presets_fall_back_cleanly():
     assert placement.offset == pytest.approx((0.1, -0.3))
     assert placement.scale == pytest.approx(sticker_core.FALLBACK_SCALE)
     assert sticker_core.resolve_sticker_placement(None, 0).offset == pytest.approx(sticker_core.FALLBACK_OFFSET)
+
+
+def test_gens_accepts_legacy_markup_anchor_indices_up_to_7():
+    # Legacy models like M4A4/Five-SeveN/P250/MP5-SD have non-deprecated markup indices 5..7.
+    text = (
+        "!gens 16 1353 36 0.07 "
+        "3 3533 0 0 0 0 "
+        "4 3533 0 0 0 0 "
+        "5 3533 0 0 0.01 -0.02 "
+        "6 3533 0 0 0 0 "
+        "4 3533 0 45 -0.05 0.05 "
+        "0 0 37 0 0 0 3533"
+    )
+    code = lo.parse_gen_code(text, TABLE, paints=CS2INSPECTS_PAINTS, stickers=CS2INSPECTS_STICKERS)
+    assert code.sticker_count == 5
+    anchors = sorted(s.anchor for s in code.stickers)
+    assert anchors == [3, 4, 4, 5, 6]
+    assert code.charm is not None and code.charm.wrapped_sticker == 3533
+
+
+def test_preset_charm_and_stacked_holstered_weapons_round_trip(tmp_path: Path):
+    store = lo.PresetStore(tmp_path / "presets.json")
+    preset = lo.LoadoutPreset(
+        name="Full Stacked Kit",
+        agent="ctm_sas/ctm_sas",
+        weapon="ak47",
+        finish="gs_ak47_bloodsport",
+        wear=0.07,
+        seed=42,
+        charm=lo.PresetCharm(name="kc_sticker_display_case", offset=(1.0, 2.0, 3.0), scale=1.0, pattern=3533, wrapped_sticker=3533),
+        holstered=(
+            lo.PresetHolstered(
+                key="awp",
+                slot="primary",
+                finish="gs_awp_gungnir",
+                wear=0.03,
+                seed=247,
+                stickers=(lo.PresetSticker(kit="kat2014_titan_holo"), None, None, None, None),
+                charm=lo.PresetCharm(name="kc_sticker_display_case", wrapped_sticker=3533),
+                stattrak=999,
+                nametag="Sniper 1",
+                location=(0.0, 0.0, 0.0),
+                rotation=(0.0, 0.0, 0.0),
+            ),
+            lo.PresetHolstered(
+                key="m4a4",
+                slot="primary",
+                finish="cu_m4a4_howl",
+                wear=0.04,
+                seed=10,
+                location=(0.08, -0.02, 0.05),
+                rotation=(0.1, -0.2, 0.3),
+            ),
+            lo.PresetHolstered(key="usp_silencer", slot="pistol", location=(0.0, 0.04, 0.0)),
+            lo.PresetHolstered(key="deagle", slot="pistol", location=(0.0, -0.04, 0.0)),
+        ),
+    )
+    store.save(preset)
+    loaded = store.get("Full Stacked Kit")
+    assert loaded == preset
+    assert loaded.charm.wrapped_sticker == 3533
+    assert len(loaded.holstered) == 4
+    assert [h.slot for h in loaded.holstered] == ["primary", "primary", "pistol", "pistol"]
+    assert loaded.holstered[0].finish == "gs_awp_gungnir"
+    assert loaded.holstered[0].charm.wrapped_sticker == 3533
+    assert loaded.holstered[1].location == pytest.approx((0.08, -0.02, 0.05))
+    assert loaded.holstered[1].rotation == pytest.approx((0.1, -0.2, 0.3))
+
+    # Backward compatibility: legacy presets with only {"key", "slot"} still load cleanly.
+    legacy = lo.LoadoutPreset.from_dict("Old", {"holstered": [{"key": "awp", "slot": "primary"}]})
+    assert len(legacy.holstered) == 1
+    assert legacy.holstered[0].key == "awp" and legacy.holstered[0].finish == ""
+    assert legacy.holstered[0].location == (0.0, 0.0, 0.0)

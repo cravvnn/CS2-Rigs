@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 
 import bpy
-from mathutils import Matrix, Quaternion, Vector
+from mathutils import Euler, Matrix, Quaternion, Vector
 
 from . import importer
 from .core import attachments as attachments_mod
@@ -30,10 +30,10 @@ SLOT_PROP = "cs2rig_attachment_slot"
 CHARM_ROLE = "charm"
 STAT_TRAK_ROLE = "stattrak"
 NAME_TAG_ROLE = "nametag"
-HOLSTERED_ROLE = "holstered_weapon"
+HOLSTERED_ROLE = targets.HOLSTERED_ROLE
 
 HOLSTER_SLOT_PROP = "cs2rig_holster_slot"
-HOLSTER_KEY_PROP = "cs2rig_holster_key"
+HOLSTER_KEY_PROP = targets.HOLSTER_KEY_PROP
 DUAL_WIELD_PROP = "cs2rig_dual_wield"
 DUAL_WIELD_CONSTRAINT = "CS2 Rigs Dual Wield"
 
@@ -367,9 +367,57 @@ def name_tag_state(target: bpy.types.Object | None) -> attachments_mod.AttachedN
     return attachments_mod.deserialize_name_tag(str(root.get(attachments_mod.NAME_TAG_PROP, "")))
 
 
+def holstered_roots(agent: bpy.types.Object | None) -> list[bpy.types.Object]:
+    """Live holstered weapon root objects attached to `agent`, ordered by slot then name."""
+    if agent is None or agent.type != "ARMATURE":
+        return []
+    owner = agent.get(importer.INSTANCE_PROP, "")
+    found = [
+        obj
+        for obj in bpy.data.objects
+        if obj.get(ROLE_PROP) == HOLSTERED_ROLE
+        and obj.get(GROUP_ROOT_PROP)
+        and (
+            (owner and obj.get(OWNER_PROP) == owner)
+            or targets.agent_above(obj) is agent
+        )
+    ]
+    slot_rank = {slot: index for index, slot in enumerate(attachments_mod.HOLSTER_SLOTS)}
+    found.sort(key=lambda obj: (slot_rank.get(str(obj.get(HOLSTER_SLOT_PROP, "primary")), 99), obj.name))
+    return found
+
+
+def _sync_holstered_prop(agent: bpy.types.Object | None) -> list[attachments_mod.HolsteredWeapon]:
+    if agent is None or agent.type != "ARMATURE":
+        return []
+    items = [
+        attachments_mod.HolsteredWeapon(
+            key=str(obj.get(HOLSTER_KEY_PROP, "")),
+            slot=str(obj.get(HOLSTER_SLOT_PROP, "primary")),
+        )
+        for obj in holstered_roots(agent)
+        if obj.get(HOLSTER_KEY_PROP) and obj.get(HOLSTER_SLOT_PROP) in attachments_mod.HOLSTER_SLOTS
+    ]
+    if items:
+        agent[attachments_mod.HOLSTERED_PROP] = attachments_mod.serialize_holstered(items)
+    elif attachments_mod.HOLSTERED_PROP in agent.keys():
+        del agent[attachments_mod.HOLSTERED_PROP]
+    return items
+
+
 def holstered_weapons(agent: bpy.types.Object | None) -> list[attachments_mod.HolsteredWeapon]:
     if agent is None or agent.type != "ARMATURE":
         return []
+    roots = holstered_roots(agent)
+    if roots:
+        return [
+            attachments_mod.HolsteredWeapon(
+                key=str(obj.get(HOLSTER_KEY_PROP, "")),
+                slot=str(obj.get(HOLSTER_SLOT_PROP, "primary")),
+            )
+            for obj in roots
+            if obj.get(HOLSTER_KEY_PROP) and obj.get(HOLSTER_SLOT_PROP) in attachments_mod.HOLSTER_SLOTS
+        ]
     return attachments_mod.deserialize_holstered(str(agent.get(attachments_mod.HOLSTERED_PROP, "")))
 
 
@@ -551,6 +599,12 @@ def _set_display_material(objects: list[bpy.types.Object]) -> int | None:
     return None
 
 
+def _sticker_kit_by_id(session: Session, sticker_id: int):
+    if int(sticker_id or 0) <= 0:
+        return None
+    return next((kit for kit in session.stickers() if kit.id == int(sticker_id)), None)
+
+
 def attach_charm(
     session: Session,
     context: bpy.types.Context,
@@ -577,6 +631,14 @@ def attach_charm(
     _parent_to_bone(charm_root, root, point.parent_bone, placement)
     _tag_group(objects, CHARM_ROLE, owner, charm_root, slot=slot)
     _apply_charm_material(session, objects, charm.material)
+    applied_wrapped = 0
+    if attachments_mod.is_sticker_slab(charm) and int(wrapped_sticker or 0) > 0:
+        kit = _sticker_kit_by_id(session, int(wrapped_sticker))
+        if kit is not None:
+            from . import stickers as stickers_mod
+
+            if stickers_mod.apply_slab_sticker(session, objects, kit):
+                applied_wrapped = kit.id
     state = attachments_mod.AttachedCharm(
         name=charm.name,
         label=charm.label,
@@ -585,17 +647,52 @@ def attach_charm(
         offset=offset,
         scale=scale,
         pattern=int(pattern),
-        wrapped_sticker=int(wrapped_sticker),
+        wrapped_sticker=applied_wrapped or int(wrapped_sticker or 0),
     )
     _store(root, attachments_mod.CHARM_PROP, attachments_mod.serialize_charm(state))
     return state
+
+
+def set_slab_sticker(
+    session: Session,
+    target: bpy.types.Object,
+    kit,
+) -> bool:
+    """Apply or clear the wrapped sticker inside an attached Sticker Slab charm."""
+    root = importer.weapon_root(target)
+    state = charm_state(target)
+    if root is None or state is None or not attachments_mod.is_sticker_slab(state):
+        return False
+    objects = _owned(CHARM_ROLE, _owner(root))
+    if not objects:
+        return False
+    from . import stickers as stickers_mod
+
+    if not stickers_mod.apply_slab_sticker(session, objects, kit):
+        return False
+    updated = attachments_mod.AttachedCharm(
+        name=state.name,
+        label=state.label,
+        model=state.model,
+        slot=state.slot,
+        offset=state.offset,
+        scale=state.scale,
+        pattern=state.pattern,
+        wrapped_sticker=int(kit.id) if kit is not None else 0,
+    )
+    _store(root, attachments_mod.CHARM_PROP, attachments_mod.serialize_charm(updated))
+    return True
 
 
 def remove_charm(target: bpy.types.Object) -> None:
     root = importer.weapon_root(target)
     if root is None:
         return
-    _remove_owned(CHARM_ROLE, _owner(root))
+    owner = _owner(root)
+    from . import stickers as stickers_mod
+
+    stickers_mod.clear_slab_sticker(_owned(CHARM_ROLE, owner))
+    _remove_owned(CHARM_ROLE, owner)
     _store(root, attachments_mod.CHARM_PROP, None)
 
 
@@ -824,6 +921,7 @@ def _setup_holstered(
     agent: bpy.types.Object,
     slot: str,
 ) -> None:
+    importer.ensure_scope_lens_materials(objects)
     meshes = [obj for obj in objects if obj.type == "MESH"]
     has_hd = any("body_hd" in obj.name for obj in meshes)
     for obj in objects:
@@ -835,8 +933,10 @@ def _setup_holstered(
             if (has_hd and "legacy" in part) or "eholster" in part:
                 obj.hide_set(True)
                 obj.hide_render = True
-    root.name = f"{weapon.key}.holstered"
+    root.name = _unique_object_name(f"{weapon.key}.holstered")
     root[targets.ROLE_PROP] = HOLSTERED_ROLE
+    if targets.WEAPON_KEY_PROP in root.keys():
+        del root[targets.WEAPON_KEY_PROP]
     root[HOLSTER_KEY_PROP] = weapon.key
     root[HOLSTER_SLOT_PROP] = slot
     root[OWNER_PROP] = importer.instance_id(agent)
@@ -846,26 +946,45 @@ def _setup_holstered(
         bone.matrix_basis.identity()
 
 
-def holster_weapon(
+def _holster_mount_matrix(
     session: Session,
-    context: bpy.types.Context,
     agent: bpy.types.Object,
     weapon: catalog_mod.Weapon,
-    slot: str = "primary",
-) -> attachments_mod.HolsteredWeapon:
-    """Put a weapon on an agent's real primary/pistol/knife holster attachment."""
-    if slot not in attachments_mod.HOLSTER_SLOTS:
-        raise RuntimeError(f"Unknown holster slot '{slot}'.")
-    if agent.type != "ARMATURE":
-        raise RuntimeError("Select a third-person agent first.")
-    remove_holstered(agent, slot)
+    slot: str,
+) -> tuple[str, Matrix]:
     agent_point, agent_matrix = _agent_point(session, agent, slot)
     weapon_points = session.model_attachments(weapon.model_path)
     holster = weapon_points.get("weapon_holster_center")
     if holster is None:
         raise RuntimeError(f"{weapon.label} has no weapon_holster_center attachment.")
+    holster_matrix = attachment_matrix(_weapon_glb(session, weapon), holster)
+    return agent_point.parent_bone, agent_matrix @ holster_matrix.inverted()
+
+
+def holster_weapon_root(
+    session: Session,
+    context: bpy.types.Context,
+    agent: bpy.types.Object,
+    weapon: catalog_mod.Weapon,
+    slot: str = "primary",
+    *,
+    replace: bool = False,
+    location: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    rotation: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> bpy.types.Object:
+    """Put a weapon on an agent's real primary/pistol/knife holster attachment and return its root.
+
+    With `replace=False` (the default), multiple weapons can be stacked on the
+    same slot and moved individually via their local transform.
+    """
+    if slot not in attachments_mod.HOLSTER_SLOTS:
+        raise RuntimeError(f"Unknown holster slot '{slot}'.")
+    if agent.type != "ARMATURE":
+        raise RuntimeError("Select a third-person agent first.")
+    if replace:
+        remove_holstered(agent, slot)
+    parent_bone, mount_matrix = _holster_mount_matrix(session, agent, weapon, slot)
     weapon_glb = _weapon_glb(session, weapon)
-    holster_matrix = attachment_matrix(weapon_glb, holster)
 
     objects, root = importer._import_weapon_glb(context, weapon_glb)
     collection = _unique_collection(f"{weapon.name or weapon.label} (holstered)")
@@ -874,44 +993,144 @@ def holster_weapon(
             old.objects.unlink(obj)
         collection.objects.link(obj)
     _setup_holstered(objects, root, weapon, agent, slot)
-    _parent_to_bone(root, agent, agent_point.parent_bone, agent_matrix @ holster_matrix.inverted())
+    if weapon.key == "c4":
+        from . import props as props_mod
+
+        props_mod.setup_c4_weapon(context, root)
+    _parent_to_bone(root, agent, parent_bone, mount_matrix)
     if root.animation_data:
         root.animation_data.action = None
     for bone in root.pose.bones:
         bone.matrix_basis.identity()
+    root.location = Vector(location)
+    root.rotation_euler = Euler(rotation, "XYZ")
+    _sync_holstered_prop(agent)
+    context.view_layer.update()
+    return root
 
-    state = attachments_mod.HolsteredWeapon(key=weapon.key, slot=slot)
-    items = [item for item in holstered_weapons(agent) if item.slot != slot]
-    items.append(state)
-    items.sort(key=lambda item: attachments_mod.HOLSTER_SLOTS.index(item.slot))
-    agent[attachments_mod.HOLSTERED_PROP] = attachments_mod.serialize_holstered(items)
-    return state
+
+def holster_weapon(
+    session: Session,
+    context: bpy.types.Context,
+    agent: bpy.types.Object,
+    weapon: catalog_mod.Weapon,
+    slot: str = "primary",
+    *,
+    replace: bool = False,
+) -> attachments_mod.HolsteredWeapon:
+    """Put a weapon on an agent's real primary/pistol/knife holster attachment."""
+    holster_weapon_root(session, context, agent, weapon, slot, replace=replace)
+    return attachments_mod.HolsteredWeapon(key=weapon.key, slot=slot)
+
+
+def holster_existing_weapon(
+    session: Session,
+    context: bpy.types.Context,
+    agent: bpy.types.Object,
+    target: bpy.types.Object,
+    slot: str = "primary",
+) -> bpy.types.Object:
+    """Move an existing held, standalone or holstered weapon (keeping finishes, stickers and attachments) onto a holster slot."""
+    if slot not in attachments_mod.HOLSTER_SLOTS:
+        raise RuntimeError(f"Unknown holster slot '{slot}'.")
+    if agent is None or agent.type != "ARMATURE" or importer.is_viewmodel_arms(agent):
+        raise RuntimeError("Select a third-person agent first.")
+    root = importer.weapon_root(target)
+    if root is None:
+        raise RuntimeError("Select or hold a weapon first.")
+    key = importer.weapon_key(root)
+    weapon = next((w for w in catalog_mod.catalog_weapons(session.catalog()) if w.key == key), None)
+    if weapon is None:
+        raise RuntimeError(f"'{key}' is not a known weapon.")
+    parent_bone, mount_matrix = _holster_mount_matrix(session, agent, weapon, slot)
+
+    was_held_by = targets.agent_above(root) if not targets.is_holstered_weapon(root) else None
+    if was_held_by is not None and key == "elite":
+        remove_dual_wield(was_held_by)
+
+    # Give the moved weapon its own collection if it shared the agent's collection.
+    agent_collections = set(agent.users_collection)
+    if not targets.is_holstered_weapon(root) and (set(root.users_collection) & agent_collections):
+        collection = _unique_collection(f"{weapon.name or weapon.label} (holstered)")
+        for obj in [root, *root.children_recursive]:
+            if obj.get(ROLE_PROP) in (CHARM_ROLE, STAT_TRAK_ROLE, NAME_TAG_ROLE):
+                continue
+            for old in list(obj.users_collection):
+                old.objects.unlink(obj)
+            collection.objects.link(obj)
+
+    if targets.WEAPON_KEY_PROP in root.keys():
+        del root[targets.WEAPON_KEY_PROP]
+    root.name = _unique_object_name(f"{weapon.key}.holstered")
+    root[targets.ROLE_PROP] = HOLSTERED_ROLE
+    root[HOLSTER_KEY_PROP] = weapon.key
+    root[HOLSTER_SLOT_PROP] = slot
+    root[OWNER_PROP] = importer.instance_id(agent)
+    root[GROUP_ROOT_PROP] = True
+    importer.instance_id(root)
+
+    if root.animation_data:
+        root.animation_data.action = None
+    for bone in getattr(root, "pose", None).bones if hasattr(root, "pose") else []:
+        bone.matrix_basis.identity()
+
+    _parent_to_bone(root, agent, parent_bone, mount_matrix)
+    _sync_holstered_prop(agent)
+    importer._make_active(context, root)
+    context.view_layer.update()
+    return root
+
+
+def remove_holstered_instance(agent: bpy.types.Object | None, root_or_id) -> bool:
+    """Remove a single holstered weapon (by root object or instance id) with all its attachments."""
+    root = root_or_id if isinstance(root_or_id, bpy.types.Object) else importer.find_instance(str(root_or_id))
+    if root is None or root.get(ROLE_PROP) != HOLSTERED_ROLE:
+        return False
+    if agent is None:
+        agent = targets.agent_above(root)
+        if agent is None and root.get(OWNER_PROP):
+            agent = importer.find_instance(str(root.get(OWNER_PROP)))
+    remove_charm(root)
+    remove_stat_trak(root)
+    remove_name_tag(root)
+    from . import stickers as stickers_mod
+
+    stickers_mod.strip_sticker_materials(root)
+    if root.get(HOLSTER_KEY_PROP) == "c4":
+        from . import props as props_mod
+
+        props_mod.release_c4_targets(root)
+        props_mod.cleanup_c4_led(root)
+    group = [root, *root.children_recursive]
+    collections = {collection for child in group for collection in child.users_collection}
+    meshes = {child.data for child in group if child.type == "MESH" and child.data is not None}
+    armatures = {child.data for child in group if child.type == "ARMATURE" and child.data is not None}
+    for child in group:
+        bpy.data.objects.remove(child, do_unlink=True)
+    for mesh in meshes:
+        if mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+    for armature in armatures:
+        if armature.users == 0:
+            bpy.data.armatures.remove(armature)
+    scene_roots = {scene.collection for scene in bpy.data.scenes}
+    for collection in collections:
+        if collection not in scene_roots and (collection.users == 0 or (not collection.objects and not collection.children)):
+            bpy.data.collections.remove(collection)
+    _sync_holstered_prop(agent)
+    return True
 
 
 def remove_holstered(agent: bpy.types.Object, slot: str = "") -> int:
     if agent is None or agent.type != "ARMATURE":
         return 0
-    items = holstered_weapons(agent)
     removed = 0
-    for obj in [o for o in bpy.data.objects if o.get(ROLE_PROP) == HOLSTERED_ROLE and o.get(OWNER_PROP) == importer.instance_id(agent)]:
-        if not obj.get(GROUP_ROOT_PROP):
+    for root in list(holstered_roots(agent)):
+        if slot and str(root.get(HOLSTER_SLOT_PROP, "")) != slot:
             continue
-        if slot and obj.get(HOLSTER_SLOT_PROP, "") != slot:
-            continue
-        group = [obj, *obj.children_recursive]
-        collections = {collection for child in group for collection in child.users_collection}
-        for child in group:
-            bpy.data.objects.remove(child, do_unlink=True)
-        for collection in collections:
-            if collection.users == 0 or (not collection.objects and not collection.children):
-                bpy.data.collections.remove(collection)
-        removed += 1
-    if removed:
-        items = [item for item in items if not (slot and item.slot == slot)] if slot else []
-        if items:
-            agent[attachments_mod.HOLSTERED_PROP] = attachments_mod.serialize_holstered(items)
-        elif attachments_mod.HOLSTERED_PROP in agent.keys():
-            del agent[attachments_mod.HOLSTERED_PROP]
+        if remove_holstered_instance(agent, root):
+            removed += 1
+    _sync_holstered_prop(agent)
     return removed
 
 

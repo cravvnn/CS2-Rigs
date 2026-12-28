@@ -403,11 +403,15 @@ LABELS = {
     cs2_rigs.CS2RIG_OT_delete_preset: "Delete Preset",
     cs2_rigs.CS2RIG_OT_attach_charm: "Attach Charm",
     cs2_rigs.CS2RIG_OT_remove_charm: "Remove Charm",
+    cs2_rigs.CS2RIG_OT_set_slab_sticker: "Set Slab Sticker",
+    cs2_rigs.CS2RIG_OT_clear_slab_sticker: "Clear Slab Sticker",
     cs2_rigs.CS2RIG_OT_attach_stattrak: "Attach StatTrak",
     cs2_rigs.CS2RIG_OT_remove_stattrak: "Remove StatTrak",
     cs2_rigs.CS2RIG_OT_attach_nametag: "Attach Name Tag",
     cs2_rigs.CS2RIG_OT_remove_nametag: "Remove Name Tag",
     cs2_rigs.CS2RIG_OT_holster_weapon: "Holster Weapon",
+    cs2_rigs.CS2RIG_OT_holster_active_weapon: "Holster Active",
+    cs2_rigs.CS2RIG_OT_select_holstered: "Select Holstered Weapon",
     cs2_rigs.CS2RIG_OT_remove_holstered: "Remove Holstered",
     cs2_rigs.CS2RIG_OT_apply_patch: "Attach Patch",
     cs2_rigs.CS2RIG_OT_remove_patch: "Remove Patch",
@@ -421,6 +425,7 @@ LABELS = {
     cs2_rigs.CS2RIG_OT_detach_defuser: "Detach from Hand",
     cs2_rigs.CS2RIG_OT_connect_defuser_c4: "Connect to C4",
     cs2_rigs.CS2RIG_OT_disconnect_defuser_c4: "Disconnect from C4",
+    cs2_rigs.CS2RIG_OT_defuse_pose: "Defuse Pose",
 }
 for operator, label in LABELS.items():
     assert operator.bl_label == label, (operator.bl_idname, operator.bl_label)
@@ -468,6 +473,7 @@ PROPERTY_NAMES = {
     "cs2rig_charm_offset_y": "Offset Y",
     "cs2rig_charm_offset_z": "Offset Z",
     "cs2rig_charm_scale": "Scale",
+    "cs2rig_slab_sticker": "Slab Sticker",
     "cs2rig_stattrak_kills": "Kills",
     "cs2rig_nametag_text": "Name",
     "cs2rig_holster_weapon": "Weapon",
@@ -857,16 +863,17 @@ assert selected and all(bone.name.startswith("CTL_") for bone in selected), sele
 bpy.ops.object.mode_set(mode="OBJECT")
 assert bpy.ops.cs2rig.pose_mode() == {"FINISHED"}
 
-# A second weapon on the agent's real back holster point.
+# Stackable holstered weapons on the agent's real back holster point.
 wm.cs2rig_holster_weapon = "awp"
 wm.cs2rig_holster_slot = "primary"
 assert bpy.ops.cs2rig.holster_weapon() == {"FINISHED"}
-holstered = draw("agent with a holstered AWP", context)
-assert "cs2rig.remove_holstered" in holstered["operators"]
-assert any(obj.get("cs2rig_holster_key") == "awp" for obj in context.scene.objects)
-holstered_closed = draw("agent with a holstered AWP, collapsed", context, all_closed=True)
-assert holstered_closed["sections"]["cs2rig_attachments"]["header_texts"] == ["Attachments", "1 holstered"]
-assert bpy.ops.cs2rig.remove_holstered() == {"FINISHED"}
+wm.cs2rig_holster_weapon = "m4a4"
+wm.cs2rig_holster_slot = "primary"
+assert bpy.ops.cs2rig.holster_weapon() == {"FINISHED"}
+holstered = draw("agent with stacked holstered weapons", context)
+assert {"cs2rig.holster_active_weapon", "cs2rig.select_holstered", "cs2rig.remove_holstered"} <= set(holstered["operators"])
+assert len([obj for obj in context.scene.objects if obj.get("cs2rig_holster_key")]) == 2
+assert bpy.ops.cs2rig.remove_holstered(all_slots=True) == {"FINISHED"}
 assert not any(obj.get("cs2rig_holster_key") for obj in context.scene.objects)
 
 # Agent patches: the agent's outfit slots, a real patch, and the header count.

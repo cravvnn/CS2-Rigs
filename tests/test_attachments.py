@@ -297,3 +297,33 @@ def test_holster_slot_matches_the_weapon_kind():
     assert at.holster_slot_for_kind("snip") == "primary"
     assert at.holster_slot_for_kind("pist") == "pistol"
     assert at.holster_slot_for_kind("knife") == "knife"
+
+
+def test_is_sticker_slab_detects_charm_and_attached_state():
+    slab = at.Charm(
+        id=at.STICKER_SLAB_ID,
+        name=at.STICKER_SLAB_NAME,
+        label="Sticker Slab",
+        model="weapons/keychains/sticker_display_case/kc_sticker_display_case.vmdl",
+        rarity="common",
+        collection="Sticker Display Case",
+    )
+    banana = at.Charm(
+        id=5,
+        name="kc_missinglink_banana",
+        label="That's Bananas",
+        model="weapons/keychains/missinglink/vmdl/kc_missinglink_banana.vmdl",
+        rarity="common",
+        collection="Missing Link",
+    )
+    assert at.is_sticker_slab(slab)
+    assert not at.is_sticker_slab(banana)
+    assert not at.is_sticker_slab(None)
+    attached = at.AttachedCharm(
+        name=at.STICKER_SLAB_NAME,
+        label="Sticker Slab",
+        model=slab.model,
+        wrapped_sticker=3533,
+    )
+    assert at.is_sticker_slab(attached)
+    assert at.deserialize_charm(at.serialize_charm(attached)) == attached

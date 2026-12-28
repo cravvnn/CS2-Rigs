@@ -97,6 +97,18 @@ class AttachedCharm:
 
 GAME_INCH_TO_METRE = 0.0254
 STICKER_SLAB_ID = 37
+STICKER_SLAB_NAME = "kc_sticker_display_case"
+
+
+def is_sticker_slab(charm: Charm | AttachedCharm | None) -> bool:
+    """True when `charm` is CS2's Sticker Slab display case that wraps a sticker inside."""
+    if charm is None:
+        return False
+    if getattr(charm, "id", 0) == STICKER_SLAB_ID:
+        return True
+    name = str(getattr(charm, "name", "") or "").lower()
+    model = str(getattr(charm, "model", "") or "").lower()
+    return name == STICKER_SLAB_NAME or "sticker_display_case" in model
 
 
 def game_charm_point(position: tuple[float, float, float]) -> tuple[float, float, float]:

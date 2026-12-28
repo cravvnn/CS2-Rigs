@@ -1251,3 +1251,162 @@ def reset_slot_transform(session: Session, target: bpy.types.Object, slot: int) 
     ]
     _store_applied(target, cleaned)
     return True
+
+
+def clear_slab_sticker(objects) -> None:
+    """Unwrap any sticker layer applied to a Sticker Slab charm's display case material."""
+    removed_groups: list[bpy.types.NodeTree] = []
+    for obj in objects:
+        if obj.type != "MESH":
+            continue
+        for slot in obj.material_slots:
+            mat = slot.material
+            if mat is None or STICKER_BASE_MATERIAL_PROP not in mat.keys():
+                continue
+            base = _sticker_base_material(mat)
+            if base is None:
+                continue
+            if mat.node_tree is not None:
+                for node in mat.node_tree.nodes:
+                    if (
+                        node.type == "GROUP"
+                        and node.node_tree is not None
+                        and node.node_tree.name.startswith(STICKER_GROUP_PREFIX)
+                    ):
+                        removed_groups.append(node.node_tree)
+            slot.material = base
+            if mat.users == 0:
+                bpy.data.materials.remove(mat)
+    for ng in removed_groups:
+        if ng.users == 0:
+            bpy.data.node_groups.remove(ng)
+
+
+def _find_slab_slot(objects) -> tuple[bpy.types.Object | None, bpy.types.MaterialSlot | None, str]:
+    """Find the Sticker Slab mesh and its F_STICKERS display-case material slot."""
+    for obj in objects:
+        if obj.type != "MESH":
+            continue
+        for sl in obj.material_slots:
+            if sl.material is None:
+                continue
+            clean = _unwrap_material(sl.material) or sl.material
+            vm = _game_material(clean) or _game_material(sl.material)
+            low = f"{vm} {clean.name}".lower()
+            if "clip" in low:
+                continue
+            if "sticker_display_case" in low and _principled(clean) is not None:
+                return obj, sl, vm
+    return None, None, ""
+
+
+def apply_slab_sticker(
+    session: Session,
+    objects,
+    kit: StickerKit | None,
+) -> bool:
+    """Render a CS2 sticker inside a Sticker Slab charm using its native F_STICKERS UV1 slot."""
+    clear_slab_sticker(objects)
+    if kit is None:
+        return True
+    body, mat_slot, body_vmat = _find_slab_slot(objects)
+    if body is None or mat_slot is None or mat_slot.material is None:
+        return False
+
+    defaults = stickers_mod.parse_body_vmat_slots(session.material(body_vmat)) if body_vmat else BodyStickerDefaults(slots={})
+    slot0 = defaults.slots.get(0)
+    off = slot0.offset if slot0 is not None and slot0.scale > 0.0 else (0.0, 0.0)
+    sc = slot0.scale if slot0 is not None and slot0.scale > 0.0 else 1.0
+    rot = slot0.rotation_turns if slot0 is not None and slot0.scale > 0.0 else 0.0
+
+    spec = stickers_mod.sticker_material_spec(session.material(kit.vmat_path), kit.material, kit.label)
+    if not spec["albedo"]:
+        return False
+    alb_img = _load_image_packed(session.texture(spec["albedo"], raw=False), colorspace="sRGB", channel_packed=True)
+    nrm_img = _load_image_packed(session.texture(spec["normal_roughness"], raw=True), colorspace="Non-Color", channel_packed=True)
+    scratches_img = _load_image_packed(session.texture(SCRATCHES_VTEX, raw=True), colorspace="Non-Color", channel_packed=True)
+    wep_inputs_img = (
+        _load_image_packed(session.texture(defaults.weapon_inputs, raw=True), colorspace="Non-Color", channel_packed=True)
+        if defaults.weapon_inputs
+        else None
+    )
+    sfx_img = (
+        _load_image_packed(session.texture(spec["sfx_mask"], raw=True), colorspace="Non-Color", channel_packed=True)
+        if (spec["is_holo"] or spec["is_lenticular"] or spec["is_glitter"] or spec["foil_uses_glitter_mask"])
+        else None
+    )
+    holo_img = (
+        _load_image_packed(session.texture(spec["holo_spectrum"], raw=False), colorspace="sRGB", channel_packed=True)
+        if (spec["is_holo"] or spec["is_lenticular"])
+        else None
+    )
+    glitter_img = (
+        _load_image_packed(session.texture(spec["glitter_normal"], raw=True), colorspace="Non-Color", channel_packed=True)
+        if spec["is_glitter"]
+        else None
+    )
+
+    base_mat = mat_slot.material
+    wrapped = base_mat.copy()
+    wrapped.name = f"{base_mat.name}.slab_sticker"
+    wrapped[STICKER_BASE_MATERIAL_PROP] = base_mat
+    mat_slot.material = wrapped
+
+    tree = wrapped.node_tree
+    bsdf = _principled(wrapped)
+    if tree is None or bsdf is None:
+        return False
+
+    ng = build_sticker_layer_nodegroup(
+        name=f"{STICKER_GROUP_PREFIX}_Slab_{kit.id}",
+        spec=spec,
+        albedo_img=alb_img,
+        nrm_rough_img=nrm_img,
+        scratches_img=scratches_img,
+        wep_inputs_img=wep_inputs_img,
+        sfx_mask_img=sfx_img,
+        holo_spec_img=holo_img,
+        glitter_normal_img=glitter_img,
+        offset=off,
+        scale=sc,
+        rotation_turns=rot,
+        wear=0.0,
+        uv0_name=_uv0_name(body),
+        uv1_name=_uv1_name(body),
+        is_gap_mat=False,
+    )
+    gnode = tree.nodes.new("ShaderNodeGroup")
+    gnode.node_tree = ng
+    gnode.label = f"Slab Sticker: {kit.label or kit.material}"
+    gnode.location = (bsdf.location.x - 260, bsdf.location.y)
+    gnode[STICKER_SLOT_PROP] = 0
+
+    for bsdf_in, grp_in, grp_out in (
+        ("Base Color", "Base Color", "Color"),
+        ("Roughness", "Base Roughness", "Roughness"),
+        ("Metallic", "Base Metallic", "Metallic"),
+        ("Normal", "Base Normal", "Normal"),
+    ):
+        sock = bsdf.inputs[bsdf_in]
+        if sock.links:
+            tree.links.new(sock.links[0].from_socket, gnode.inputs[grp_in])
+            for link in list(sock.links):
+                tree.links.remove(link)
+        elif bsdf_in == "Base Color":
+            gnode.inputs[grp_in].default_value = tuple(sock.default_value)
+        elif bsdf_in != "Normal":
+            gnode.inputs[grp_in].default_value = float(sock.default_value)
+        tree.links.new(gnode.outputs[grp_out], sock)
+
+    if "Emission Color" in bsdf.inputs:
+        em = bsdf.inputs["Emission Color"]
+        if em.links:
+            tree.links.new(em.links[0].from_socket, gnode.inputs["Base Emission"])
+            for link in list(em.links):
+                tree.links.remove(link)
+        else:
+            gnode.inputs["Base Emission"].default_value = (0.0, 0.0, 0.0, 1.0)
+        tree.links.new(gnode.outputs["Emission"], em)
+        if "Emission Strength" in bsdf.inputs and not bsdf.inputs["Emission Strength"].links:
+            bsdf.inputs["Emission Strength"].default_value = 1.0
+    return True

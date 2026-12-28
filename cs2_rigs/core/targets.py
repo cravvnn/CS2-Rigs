@@ -4,6 +4,7 @@ from __future__ import annotations
 
 AGENT_KEY_PROP = "cs2rig_agent"
 WEAPON_KEY_PROP = "cs2rig_weapon"
+HOLSTER_KEY_PROP = "cs2rig_holster_key"
 CLIP_KEY_PROP = "cs2rig_clip"
 COMPOSED_PROP = "cs2rig_composed"  # an additive clip shown over the bind pose
 INSTANCE_PROP = "cs2rig_instance"  # one imported agent or weapon, so a job still finds it after a rename
@@ -19,6 +20,7 @@ DEFAULT_GLOVES_ROLE = "default_gloves"
 GLOVE_ROLE = "glove"
 WEAPON_ROOT_ROLE = "weapon_root"
 WEAPON_BODY_ROLE = "weapon_body"
+HOLSTERED_ROLE = "holstered_weapon"
 
 LEGACY_MARK = "legacy"
 CURRENT_MARK = "_hd"
@@ -58,6 +60,18 @@ def is_weapon_root(obj) -> bool:
     return obj is not None and (
         obj.get(ROLE_PROP) == WEAPON_ROOT_ROLE or WEAPON_KEY_PROP in obj.keys()
     )
+
+
+def is_holstered_weapon(obj) -> bool:
+    return obj is not None and obj.get(ROLE_PROP) == HOLSTERED_ROLE
+
+
+def holstered_weapon_above(obj):
+    while obj is not None:
+        if is_holstered_weapon(obj):
+            return obj
+        obj = obj.parent
+    return None
 
 
 def agent_above(obj):
@@ -126,11 +140,14 @@ def held_weapon_key(armature) -> str:
 
 
 def weapon_root(target):
-    """The weapon root for a character rig (its held weapon) or for a weapon object itself."""
+    """The weapon root for a character rig (its held weapon) or for a standalone/holstered weapon."""
     if target is None:
         return None
     if is_character_rig(target):
         return held_weapon_root(target)
+    holstered = holstered_weapon_above(target)
+    if holstered is not None:
+        return holstered
     return weapon_root_above(target)
 
 
@@ -141,9 +158,11 @@ def weapon_objects(target) -> list:
 
 
 def weapon_key(target) -> str:
-    """The catalogue key of a held weapon or a standalone weapon, or ''."""
+    """The catalogue key of a held, standalone or holstered weapon, or ''."""
     root = weapon_root(target)
-    return root.get(WEAPON_KEY_PROP, "") if root is not None else ""
+    if root is None:
+        return ""
+    return root.get(WEAPON_KEY_PROP) or root.get(HOLSTER_KEY_PROP, "")
 
 
 def weapon_body_kind(part: str) -> str:
@@ -220,18 +239,26 @@ def find_standalone_weapon(active, selected, scene_objects):
 
 
 def find_weapon_target(active, selected, scene_objects):
-    """What the Weapon section acts on: a character rig (for its held weapon) or a standalone weapon.
+    """What the Weapon section acts on: a selected holstered weapon, a character rig (for its held weapon), or a standalone weapon.
 
     An explicit selection wins (active object first, then other selected objects).
-    When neither is selected, a sole character rig takes precedence over a sole standalone
-    weapon so single-rig scenes keep their default target.
+    Selecting a holstered weapon targets it directly so finishes, !gen codes,
+    stickers and attachments can be applied to it. Otherwise, a sole character
+    rig takes precedence over a sole standalone weapon.
     """
+    holstered = holstered_weapon_above(active)
+    if holstered is not None:
+        return holstered
     rig = rig_above(active)
     if rig is not None:
         return rig
     standalone = standalone_weapon_above(active)
     if standalone is not None:
         return standalone
+    for obj in selected:
+        holstered = holstered_weapon_above(obj)
+        if holstered is not None:
+            return holstered
     for obj in selected:
         rig = rig_above(obj)
         if rig is not None:

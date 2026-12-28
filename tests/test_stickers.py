@@ -265,3 +265,86 @@ def test_sticker_material_spec_and_applied_serialization(tmp_path: Path):
     sample_markup = {"current": [st.StickerSlotDefault(0, (0.1, -0.4), 14.1, 0.0, "Autograph")]}
     st.store_markup_cache(tmp_path, "weapons/models/ak47/weapon_rif_ak47.vmdl_c", sample_markup)
     assert st.read_markup_cache(tmp_path, "weapons/models/ak47/weapon_rif_ak47.vmdl_c") == sample_markup
+
+
+def test_merge_body_slots_populates_slot4_from_markup_for_usp_and_awp_legacy():
+    # USP-S legacy has 4 populated slots in .vmat_c and slot 4 (suppressor) only in StickerMarkup.
+    usp_vmat = st.BodyStickerDefaults(
+        slots={
+            0: st.StickerSlotDefault(0, (0.374, -0.245), 9.85, 0.033),
+            1: st.StickerSlotDefault(1, (0.355, -0.395), 9.80, 0.0),
+            2: st.StickerSlotDefault(2, (0.237, -0.398), 9.90, 0.0),
+            3: st.StickerSlotDefault(3, (0.091, -0.402), 9.90, 0.0),
+            4: st.StickerSlotDefault(4, (0.0, 0.0), 0.0, 0.0),
+        }
+    )
+    usp_markup = [
+        st.StickerSlotDefault(0, (0.374, -0.245), 9.80, 0.033, schema="Map"),
+        st.StickerSlotDefault(1, (0.355, -0.395), 9.80, 0.0, schema="Autograph"),
+        st.StickerSlotDefault(2, (0.237, -0.398), 9.80, 0.0, schema="Team1"),
+        st.StickerSlotDefault(3, (0.091, -0.402), 9.80, 0.0, schema="Team2"),
+        st.StickerSlotDefault(4, (-0.144, -0.426), 9.80, 0.0, schema=""),
+    ]
+    merged = st.merge_body_slots(usp_vmat, usp_markup)
+    assert merged.slots[4].scale == pytest.approx(9.80)
+    assert merged.slots[4].offset == pytest.approx((-0.144, -0.426))
+    placement = st.resolve_sticker_placement(merged, 4)
+    assert placement.anchor == 4
+    assert placement.offset == pytest.approx((-0.144, -0.426))
+
+    # AWP legacy marks index 1 deprecated and puts non-deprecated Autograph at index 4.
+    awp_vmat = st.BodyStickerDefaults(
+        slots={
+            0: st.StickerSlotDefault(0, (0.336, -0.372), 22.0, 0.0),
+            1: st.StickerSlotDefault(1, (0.168, -0.395), 20.0, 0.0),
+            2: st.StickerSlotDefault(2, (0.105, -0.385), 22.8, 0.0),
+            3: st.StickerSlotDefault(3, (0.041, -0.454), 23.5, 0.0),
+            4: st.StickerSlotDefault(4, (0.0, 0.0), 0.0, 0.0),
+        }
+    )
+    awp_markup = [
+        st.StickerSlotDefault(0, (0.336, -0.372), 22.0, 0.0, schema="Map"),
+        st.StickerSlotDefault(1, (0.168, -0.395), 20.0, 0.0, deprecated=True),
+        st.StickerSlotDefault(2, (0.105, -0.385), 22.0, 0.0, schema="Team1"),
+        st.StickerSlotDefault(3, (0.041, -0.454), 22.0, 0.0, schema="Team2"),
+        st.StickerSlotDefault(4, (0.168, -0.395), 22.0, 0.0, schema="Autograph"),
+    ]
+    merged_awp = st.merge_body_slots(awp_vmat, awp_markup)
+    assert merged_awp.slots[4].scale == pytest.approx(22.0)
+    assert merged_awp.slots[4].offset == pytest.approx((0.168, -0.395))
+    # Remapping from HD keeps Autograph on the lower shader slot (1), never out-of-range.
+    remapped = st.remap_stickers_for_body(
+        [st.AppliedSticker(slot=1, material="x", schema="Autograph")],
+        merged_awp,
+    )
+    assert remapped[0].slot == 1
+
+
+def test_merge_body_slots_keeps_higher_legacy_anchors_without_breaking_remap():
+    m4_legacy_vmat = st.BodyStickerDefaults(
+        slots={
+            0: st.StickerSlotDefault(0, (0.091, -0.370), 15.0, 0.0),
+            1: st.StickerSlotDefault(1, (0.015, -0.399), 15.05, 0.0),
+            2: st.StickerSlotDefault(2, (-0.027, -0.350), 12.55, 0.0),
+            3: st.StickerSlotDefault(3, (0.301, -0.394), 13.57, 0.0),
+            4: st.StickerSlotDefault(4, (0.0, 0.0), 0.0, 0.0),
+        }
+    )
+    m4_legacy_markup = [
+        st.StickerSlotDefault(0, (0.091, -0.370), 15.0, 0.0, deprecated=True),
+        st.StickerSlotDefault(1, (0.015, -0.399), 15.05, 0.0, deprecated=True),
+        st.StickerSlotDefault(2, (-0.027, -0.350), 12.55, 0.0, deprecated=True),
+        st.StickerSlotDefault(3, (0.301, -0.394), 13.57, 0.0, schema="Map"),
+        st.StickerSlotDefault(4, (0.092, -0.370), 13.57, 0.0, schema="Autograph"),
+        st.StickerSlotDefault(5, (0.015, -0.399), 13.57, 0.0, schema="Team1"),
+        st.StickerSlotDefault(6, (-0.027, -0.350), 13.57, 0.0, schema="Team2"),
+    ]
+    merged = st.merge_body_slots(m4_legacy_vmat, m4_legacy_markup)
+    assert 5 in merged.slots and 6 in merged.slots
+    assert st.resolve_sticker_placement(merged, 0, anchor=5).offset == pytest.approx((0.015, -0.399))
+    assert st.resolve_sticker_placement(merged, 1, anchor=6).offset == pytest.approx((-0.027, -0.350))
+    remapped = st.remap_stickers_for_body(
+        [st.AppliedSticker(slot=2, material="x", schema="Team2")],
+        merged,
+    )
+    assert 0 <= remapped[0].slot < st.MAX_SLOTS
