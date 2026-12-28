@@ -4166,7 +4166,7 @@ def _draw_map(layout, context) -> None:
                     speed_row = live_col.row(align=True)
                     speed_row.enabled = bool(wm.cs2rig_props_on)
                     speed_row.prop(wm, "cs2rig_props_speed")
-                else:
+                elif not maplive_mod.has_wetness(target_collection):
                     live_col.label(text="Rebuild map to enable animated props", icon="INFO")
     body.operator("cs2rig.import_campath", icon="IMPORT")
     for name in maps.missing_maps():

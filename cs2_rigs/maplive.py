@@ -822,9 +822,9 @@ def _apply_sky(world, st: dict) -> None:
                 _mix_socket(tint_node.inputs, "Factor_Float").default_value = 1.0
         if tint_node is not None:
             combined = (
-                _clamp(base_tint[0] * sky_tint[0], 0.0, 1.0),
-                _clamp(base_tint[1] * sky_tint[1], 0.0, 1.0),
-                _clamp(base_tint[2] * sky_tint[2], 0.0, 1.0),
+                _clamp(sky_tint[0], 0.0, 1.0),
+                _clamp(sky_tint[1], 0.0, 1.0),
+                _clamp(sky_tint[2], 0.0, 1.0),
                 1.0,
             )
             _mix_socket(tint_node.inputs, "B_Color").default_value = combined
