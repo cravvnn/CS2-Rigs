@@ -161,3 +161,36 @@ def test_step_pendulum_static_tilted_matches_static_gravity_hang_without_snap():
     dot2 = abs(sum(a * b for a, b in zip(q2_s, q2_d)))
     dot3 = abs(sum(a * b for a, b in zip(q3_s, q3_d)))
     assert dot2 > 0.9999 and dot3 > 0.9999
+
+
+def test_rear_slide_mounted_charm_hangs_cleanly_behind_backplate_without_clipping():
+    from core import attachments as at
+
+    # USP-S rear slide backplate normal in Source 2 space: (-0.95, +0.15, +0.28).
+    x_ax, y_ax, z_ax = at.locator_mount_basis((-0.95, 0.15, 0.28))
+    mount: cp.Mat3 = (
+        (x_ax[0], y_ax[0], z_ax[0]),
+        (x_ax[1], y_ax[1], z_ax[1]),
+        (x_ax[2], y_ax[2], z_ax[2]),
+    )
+    # Upright pistol: charm hangs downward behind the backplate (+X_arm >= 0, world Z < -0.9).
+    q2, q3 = cp.static_gravity_hang(mount)
+    arm_dir = cp.mat3_mul_vec(cp.mat3_from_quat(cp.quat_mul(q2, q3)), cp.REST_HANG_DIR)
+    world_dir = _world_hang_dir(mount, q2, q3)
+    assert arm_dir[0] >= cp.DEFAULT_MIN_OUTWARD_X - 1e-5
+    assert world_dir[2] < -0.9
+
+    # Pistol tilted muzzle-up by 60 deg (gravity pulls toward the slide in -X_arm):
+    # -X receiver plane clamp keeps arm_dir.x >= min_outward_x (ZERO slide clipping!).
+    pitched = cp.mat3_mul(_rot_x(60.0), mount)
+    q2_p, q3_p = cp.static_gravity_hang(pitched)
+    arm_dir_p = cp.mat3_mul_vec(cp.mat3_from_quat(cp.quat_mul(q2_p, q3_p)), cp.REST_HANG_DIR)
+    assert arm_dir_p[0] >= cp.DEFAULT_MIN_OUTWARD_X - 1e-5
+
+    # Dynamic swing on a rear-slide recoil kick stays behind the backplate on every frame.
+    state = cp.initial_state((0.0, 0.0, 0.0), mount, frame=0)
+    for frame in range(1, 30):
+        y = 0.06 if frame <= 3 else 0.0
+        state, q2_s, q3_s = cp.step_pendulum(state, (0.0, y, 0.0), mount, 1.0 / 60.0, frame=frame)
+        d = cp.mat3_mul_vec(cp.mat3_from_quat(cp.quat_mul(q2_s, q3_s)), cp.REST_HANG_DIR)
+        assert d[0] >= -1e-5

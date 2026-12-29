@@ -455,3 +455,116 @@ def test_stattrak_cell_and_u_exact_digits():
     assert at.stattrak_u(3.02, 1337) == pytest.approx(3.02 - 2 * at.STATTRAK_DIGIT_CELL + 2 * at.STATTRAK_DIGIT_CELL)
     assert at.stattrak_u(6.02, 1337) == pytest.approx(6.02 - 5 * at.STATTRAK_DIGIT_CELL + 8 * at.STATTRAK_DIGIT_CELL)
     assert at.stattrak_u(6.02, 999999) == pytest.approx(6.02 - 5 * at.STATTRAK_DIGIT_CELL + 10 * at.STATTRAK_DIGIT_CELL)
+
+
+SAMPLE_KEYCHAIN_MARKUP = """
+m_keyValueText = \"\"\"
+{
+\tKeychainMarkup =
+\t[
+\t\t{
+\t\t\tLegacyModel = true
+\t\t\tBoneName = "slide"
+\t\t\tCorners =
+\t\t\t[
+\t\t\t\t7.326989, 0.48432732, 4.035818, 7.4970737,
+\t\t\t\t0.48433304, 4.0434256, 7.3464537, 0.48432922,
+\t\t\t\t3.936109, 7.4890094, 0.48433113, 3.9435308,
+\t\t\t]
+\t\t\tDefaultLocation = true
+\t\t},
+\t\t{
+\t\t\tBoneName = "slide"
+\t\t\tCorners =
+\t\t\t[
+\t\t\t\t2.0532405, 0.6293018, 4.0854654, 5.17173,
+\t\t\t\t0.6291826, 4.1066933, 1.8671457, 0.62894964,
+\t\t\t\t3.4395056, 5.139688, 0.6291821, 3.4421802,
+\t\t\t]
+\t\t},
+\t\t{
+\t\t\tBoneName = "slide"
+\t\t\tCorners =
+\t\t\t[
+\t\t\t\t2.0105352, 0.34304595, 4.4051714, 1.9702561,
+\t\t\t\t0.5536392, 4.1520815, 1.8722806, 0.34434414,
+\t\t\t\t3.9299946, 1.877217, 0.5427489, 3.8432755,
+\t\t\t]
+\t\t},
+\t\t{
+\t\t\tBoneName = "slide"
+\t\t\tCorners =
+\t\t\t[
+\t\t\t\t7.230113, 0.54995966, 4.100578, 7.3656163,
+\t\t\t\t0.5499592, 4.102085, 7.229787, 0.5499587,
+\t\t\t\t3.9829476, 7.3632, 0.5499592, 3.9847484,
+\t\t\t]
+\t\t\tDefaultLocation = true
+\t\t},
+\t]
+}
+\"\"\"
+"""
+
+
+def test_parse_keychain_markup_extracts_quads_normals_bones_and_flags():
+    locs = at.parse_keychain_markup(SAMPLE_KEYCHAIN_MARKUP)
+    assert len(locs) == 4
+    assert locs[0].legacy is True and locs[0].default_location is True and locs[0].bone_name == "slide"
+    assert locs[1].legacy is False and locs[1].default_location is False
+    # Side locator normal points along +Y in Source 2 weapon space.
+    assert locs[1].normal == pytest.approx((0.0, 1.0, 0.0), abs=1e-3)
+    # Rear slide backplate locator normal points backward (-X) and slightly left/up.
+    assert locs[2].normal[0] < -0.9 and locs[2].normal[1] > 0.1 and locs[2].normal[2] > 0.2
+    assert locs[3].legacy is False and locs[3].default_location is True
+
+
+def test_resolve_keychain_locator_picks_nearest_bounded_quad_and_respects_max_dist():
+    locs = at.parse_keychain_markup(SAMPLE_KEYCHAIN_MARKUP)
+    rear = at.resolve_keychain_locator(locs, (1.93, 0.45, 4.08), legacy=False)
+    assert rear is not None and rear is locs[2]
+    side = at.resolve_keychain_locator(locs, (3.5, 0.63, 3.75), legacy=False)
+    assert side is not None and side is locs[1]
+    default_hd = at.resolve_keychain_locator(locs, (7.30, 0.55, 4.04), legacy=False)
+    assert default_hd is not None and default_hd is locs[3]
+    default_leg = at.resolve_keychain_locator(locs, (7.41, 0.48, 3.99), legacy=True)
+    assert default_leg is not None and default_leg is locs[0]
+    # Point far away from all quads returns None.
+    assert at.resolve_keychain_locator(locs, (50.0, 50.0, 50.0), max_dist=1.5) is None
+
+
+def test_locator_mount_basis_and_point_conversion_match_default_and_rear_slide():
+    # Round-trip Source 2 inches -> glTF metres -> Blender Z-up -> Source 2 inches.
+    pt = (1.93, 0.45, 4.08)
+    gx, gy, gz = at.game_charm_point(pt)
+    # +90 deg around X maps (gx, gy, gz) -> (gx, -gz, gy)
+    bx, by, bz = gx, -gz, gy
+    assert at.blender_point_to_game_inches((bx, by, bz)) == pytest.approx(pt, abs=1e-6)
+
+    # Default side locator N_game = (0, +1, 0) -> identity basis in Blender space.
+    x_ax, y_ax, z_ax = at.locator_mount_basis((0.0, 1.0, 0.0))
+    assert x_ax == pytest.approx((1.0, 0.0, 0.0), abs=1e-6)
+    assert y_ax == pytest.approx((0.0, 1.0, 0.0), abs=1e-6)
+    assert z_ax == pytest.approx((0.0, 0.0, 1.0), abs=1e-6)
+
+    # Rear slide backplate N_game = (-1, 0, 0) -> +X points backward (+Y_bl), +Z stays up (+Z_bl).
+    rx, ry, rz = at.locator_mount_basis((-1.0, 0.0, 0.0))
+    assert rx == pytest.approx((0.0, 1.0, 0.0), abs=1e-6)
+    assert rz == pytest.approx((0.0, 0.0, 1.0), abs=1e-6)
+    assert ry == pytest.approx((-1.0, 0.0, 0.0), abs=1e-6)
+
+    # Nearly vertical normal uses safe fallback and remains orthonormal right-handed.
+    vx, vy, vz = at.locator_mount_basis((0.0, 0.0, 1.0))
+    assert vx == pytest.approx((0.0, 0.0, 1.0), abs=1e-6)
+    assert abs(at._vec3_dot(vx, vy)) < 1e-6
+    assert abs(at._vec3_dot(vx, vz)) < 1e-6
+    assert abs(at._vec3_dot(vy, vz)) < 1e-6
+
+
+def test_keychain_locators_cache_round_trip(tmp_path):
+    locs = at.parse_keychain_markup(SAMPLE_KEYCHAIN_MARKUP)
+    model = "weapons/models/usp_silencer/weapon_pist_usp_silencer.vmdl_c"
+    at.store_keychain_locators(tmp_path, model, locs)
+    loaded = at.read_keychain_locators(tmp_path, model)
+    assert loaded == locs
+    assert at.read_keychain_locators(tmp_path, "other/model.vmdl_c") is None

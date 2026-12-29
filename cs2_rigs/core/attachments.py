@@ -24,7 +24,7 @@ from . import skins as skins_mod
 from .converter import Converter
 
 CATALOGUE_VERSION = 1
-ATTACHMENT_CACHE_VERSION = 1
+ATTACHMENT_CACHE_VERSION = 2
 MAX_KILLS = 999999
 CHARM_SLOT = 0
 CHARM_PATTERN_MAX = 100000
@@ -115,6 +115,22 @@ class AttachmentPoint:
 
 
 @dataclass(frozen=True)
+class KeychainLocator:
+    """One KeychainMarkup quad on a weapon body (corners & outward normal in Source 2 weapon inches)."""
+
+    corners: tuple[
+        tuple[float, float, float],
+        tuple[float, float, float],
+        tuple[float, float, float],
+        tuple[float, float, float],
+    ]
+    normal: tuple[float, float, float]
+    bone_name: str
+    default_location: bool = False
+    legacy: bool = False
+
+
+@dataclass(frozen=True)
 class AttachedCharm:
     name: str
     label: str
@@ -154,6 +170,50 @@ def game_charm_point(position: tuple[float, float, float]) -> tuple[float, float
     values = (list(position) + [0.0, 0.0, 0.0])[:3]
     x, y, z = (float(value) for value in values)
     return (GAME_INCH_TO_METRE * y, GAME_INCH_TO_METRE * z, GAME_INCH_TO_METRE * x)
+
+
+def blender_point_to_game_inches(position: tuple[float, float, float]) -> tuple[float, float, float]:
+    """Inverse of `to_blender @ game_charm_point`: Blender armature metres -> Source 2 weapon inches."""
+    bx, by, bz = (float(position[0]), float(position[1]), float(position[2]))
+    inv = 1.0 / GAME_INCH_TO_METRE
+    return (-by * inv, bx * inv, bz * inv)
+
+
+def locator_mount_basis(
+    normal_game: tuple[float, float, float],
+) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+    """Orthonormal Blender armature-space basis `(X, Y, Z)` for a locator with Source 2 outward normal.
+
+    `+X` aligns to the locator's outward surface normal in Blender space `(ny, -nx, nz)`,
+    `+Z` is weapon up `(0, 0, 1)` orthogonalized against `+X` (falling back near vertical),
+    and `+Y = Z x X`. On the default side locator `N_game = (0, +1, 0)` this yields the
+    identity basis matching `attachment_matrix`.
+    """
+    nx, ny, nz = (float(normal_game[0]), float(normal_game[1]), float(normal_game[2]))
+    bx, by, bz = ny, -nx, nz
+    length = math.sqrt(bx * bx + by * by + bz * bz)
+    if length < 1e-8:
+        return ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    xx, xy, xz = bx / length, by / length, bz / length
+
+    # Project weapon up onto plane orthogonal to X; fall back to -Y (muzzle forward) near vertical.
+    ux, uy, uz = (0.0, -1.0, 0.0) if abs(xz) > 0.98 else (0.0, 0.0, 1.0)
+    dot = ux * xx + uy * xy + uz * xz
+    zx, zy, zz = ux - dot * xx, uy - dot * xy, uz - dot * xz
+    z_len = math.sqrt(zx * zx + zy * zy + zz * zz)
+    if z_len < 1e-8:
+        zx, zy, zz = (0.0, 0.0, 1.0)
+    else:
+        zx, zy, zz = zx / z_len, zy / z_len, zz / z_len
+
+    # Right-handed Y = Z x X.
+    yx = zy * xz - zz * xy
+    yy = zz * xx - zx * xz
+    yz = zx * xy - zy * xx
+    y_len = math.sqrt(yx * yx + yy * yy + yz * yz)
+    if y_len > 1e-8:
+        yx, yy, yz = yx / y_len, yy / y_len, yz / y_len
+    return ((xx, xy, xz), (yx, yy, yz), (zx, zy, zz))
 
 
 def is_default_charm_position(position: tuple[float, float, float]) -> bool:
@@ -500,6 +560,257 @@ def load_or_build_model_attachments(
     except OSError:
         pass
     return points
+
+
+_FLOAT_RE = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+
+
+def _vec3_sub(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _vec3_dot(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _vec3_cross(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _point_to_triangle_dist_sq(
+    p: tuple[float, float, float],
+    a: tuple[float, float, float],
+    b: tuple[float, float, float],
+    c: tuple[float, float, float],
+) -> float:
+    """Exact squared Euclidean distance from point `p` to triangle `(a, b, c)`."""
+    ab = _vec3_sub(b, a)
+    ac = _vec3_sub(c, a)
+    ap = _vec3_sub(p, a)
+    d1 = _vec3_dot(ab, ap)
+    d2 = _vec3_dot(ac, ap)
+    if d1 <= 0.0 and d2 <= 0.0:
+        return _vec3_dot(ap, ap)
+
+    bp = _vec3_sub(p, b)
+    d3 = _vec3_dot(ab, bp)
+    d4 = _vec3_dot(ac, bp)
+    if d3 >= 0.0 and d4 <= d3:
+        return _vec3_dot(bp, bp)
+
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
+        denom = d1 - d3
+        v = d1 / denom if denom > 1e-12 else 0.0
+        q = (a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2])
+        dq = _vec3_sub(p, q)
+        return _vec3_dot(dq, dq)
+
+    cp = _vec3_sub(p, c)
+    d5 = _vec3_dot(ab, cp)
+    d6 = _vec3_dot(ac, cp)
+    if d6 >= 0.0 and d5 <= d6:
+        return _vec3_dot(cp, cp)
+
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
+        denom = d2 - d6
+        w = d2 / denom if denom > 1e-12 else 0.0
+        q = (a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2])
+        dq = _vec3_sub(p, q)
+        return _vec3_dot(dq, dq)
+
+    va = d3 * d6 - d5 * d4
+    if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
+        denom = (d4 - d3) + (d5 - d6)
+        w = (d4 - d3) / denom if denom > 1e-12 else 0.0
+        bc = _vec3_sub(c, b)
+        q = (b[0] + w * bc[0], b[1] + w * bc[1], b[2] + w * bc[2])
+        dq = _vec3_sub(p, q)
+        return _vec3_dot(dq, dq)
+
+    denom = va + vb + vc
+    if denom <= 1e-12:
+        return _vec3_dot(ap, ap)
+    v = vb / denom
+    w = vc / denom
+    q = (
+        a[0] + ab[0] * v + ac[0] * w,
+        a[1] + ab[1] * v + ac[1] * w,
+        a[2] + ab[2] * v + ac[2] * w,
+    )
+    dq = _vec3_sub(p, q)
+    return _vec3_dot(dq, dq)
+
+
+def parse_keychain_markup(text: str) -> list[KeychainLocator]:
+    """Parse `KeychainMarkup` quads from a weapon `.vmdl_c` DATA block or decompiled text."""
+    locators: list[KeychainLocator] = []
+    search_from = 0
+    while True:
+        key = text.find("KeychainMarkup", search_from)
+        if key < 0:
+            break
+        # Avoid matching `KeychainMarkupLocator` or other substrings; require `KeychainMarkup = [`
+        after = text[key + len("KeychainMarkup"):]
+        eq_match = re.match(r"\s*=\s*\[", after)
+        if eq_match is None:
+            search_from = key + len("KeychainMarkup")
+            continue
+        array_start = key + len("KeychainMarkup") + eq_match.end() - 1
+        array_end = _matching_bracket(text, array_start)
+        if array_end < 0:
+            break
+        section = text[array_start + 1:array_end]
+        cursor = 0
+        while True:
+            brace = section.find("{", cursor)
+            if brace < 0:
+                break
+            end = _matching_brace(section, brace)
+            if end < 0:
+                break
+            body = section[brace + 1:end]
+            cursor = end + 1
+
+            corners_at = body.find("Corners")
+            if corners_at < 0:
+                continue
+            c_start = body.find("[", corners_at)
+            if c_start < 0:
+                continue
+            c_end = _matching_bracket(body, c_start)
+            if c_end < 0:
+                continue
+            nums = [float(v) for v in _FLOAT_RE.findall(body[c_start + 1:c_end])]
+            if len(nums) < 12:
+                continue
+            c0 = (nums[0], nums[1], nums[2])
+            c1 = (nums[3], nums[4], nums[5])
+            c2 = (nums[6], nums[7], nums[8])
+            c3 = (nums[9], nums[10], nums[11])
+            n = _vec3_cross(_vec3_sub(c1, c0), _vec3_sub(c2, c0))
+            n_len = math.sqrt(_vec3_dot(n, n))
+            if n_len < 1e-8:
+                n = _vec3_cross(_vec3_sub(c3, c1), _vec3_sub(c2, c1))
+                n_len = math.sqrt(_vec3_dot(n, n))
+            if n_len < 1e-8:
+                continue
+            normal = (n[0] / n_len, n[1] / n_len, n[2] / n_len)
+            bone_match = re.search(r'BoneName\s*=\s*"([^"]*)"', body)
+            bone_name = bone_match.group(1) if bone_match else ""
+            legacy = bool(re.search(r"LegacyModel\s*=\s*true", body))
+            default_location = bool(re.search(r"DefaultLocation\s*=\s*true", body))
+            locators.append(
+                KeychainLocator(
+                    corners=(c0, c1, c2, c3),
+                    normal=normal,
+                    bone_name=bone_name,
+                    default_location=default_location,
+                    legacy=legacy,
+                )
+            )
+        search_from = array_end + 1
+    return locators
+
+
+def resolve_keychain_locator(
+    locators: list[KeychainLocator] | tuple[KeychainLocator, ...],
+    point_inches: tuple[float, float, float],
+    *,
+    max_dist: float = 1.5,
+    legacy: bool | None = None,
+) -> KeychainLocator | None:
+    """Return the closest `KeychainLocator` quad to `point_inches` within `max_dist` inches.
+
+    Source 2 stores quad corners in row-major 2x2 order `(c0=TL, c1=TR, c2=BL, c3=BR)`,
+    so the two non-overlapping triangles covering the quad are `(c0, c1, c2)` and `(c1, c3, c2)`.
+    """
+    if not locators:
+        return None
+    p = (float(point_inches[0]), float(point_inches[1]), float(point_inches[2]))
+    limit_sq = float(max_dist) * float(max_dist)
+    best: KeychainLocator | None = None
+    best_sq = limit_sq + 1.0
+    for loc in locators:
+        if legacy is not None and loc.legacy != legacy:
+            continue
+        c0, c1, c2, c3 = loc.corners
+        d_sq = min(
+            _point_to_triangle_dist_sq(p, c0, c1, c2),
+            _point_to_triangle_dist_sq(p, c1, c3, c2),
+        )
+        if d_sq <= limit_sq:
+            if d_sq < best_sq - 1e-8 or (abs(d_sq - best_sq) <= 1e-8 and loc.default_location and (best is None or not best.default_location)):
+                best = loc
+                best_sq = d_sq
+    return best
+
+
+def _keychain_cache_path(folder: Path, model_path: str) -> Path:
+    digest = hashlib.sha1(model_path.encode("utf-8")).hexdigest()[:16]
+    return folder / f"{digest}_keychain.json"
+
+
+def read_keychain_locators(folder: Path, model_path: str) -> list[KeychainLocator] | None:
+    try:
+        data = json.loads(_keychain_cache_path(folder, model_path).read_text(encoding="utf-8"))
+        if data.get("version") != ATTACHMENT_CACHE_VERSION or data.get("path") != model_path:
+            return None
+        return [
+            KeychainLocator(
+                corners=tuple(tuple(float(v) for v in corner) for corner in row["corners"]),  # type: ignore[arg-type]
+                normal=tuple(float(v) for v in row["normal"]),  # type: ignore[arg-type]
+                bone_name=str(row.get("bone_name", "")),
+                default_location=bool(row.get("default_location", False)),
+                legacy=bool(row.get("legacy", False)),
+            )
+            for row in data["locators"]
+        ]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def store_keychain_locators(folder: Path, model_path: str, locators: list[KeychainLocator]) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    target = _keychain_cache_path(folder, model_path)
+    payload = {
+        "version": ATTACHMENT_CACHE_VERSION,
+        "path": model_path,
+        "locators": [asdict(loc) for loc in locators],
+    }
+    tmp = proc.temp_name(target)
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    proc.replace_file(tmp, target)
+
+
+def load_or_build_keychain_locators(
+    converter: Converter,
+    package: Path,
+    folder: Path,
+    model_path: str,
+) -> list[KeychainLocator]:
+    """The model's KeychainMarkup locators, read from its DATA block and cached on disk."""
+    path = model_path.replace("\\", "/")
+    if not path.endswith("_c"):
+        path += "_c"
+    cached = read_keychain_locators(folder, path)
+    if cached is not None:
+        return cached
+    try:
+        text = converter.dump_block(package, path, "DATA")
+    except RuntimeError:
+        return []
+    locators = parse_keychain_markup(text)
+    try:
+        store_keychain_locators(folder, path, locators)
+    except OSError:
+        pass
+    return locators
 
 
 def clamp_kills(value: int) -> int:

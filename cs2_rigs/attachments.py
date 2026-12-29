@@ -57,6 +57,7 @@ CHARM_PHYSICS_ACTION_PROP = "cs2rig_charm_physics_action"
 LED_WIDTH = 384
 
 _charm_states: dict[str, charm_physics.PendulumState] = {}
+_keychain_locators_cache: dict[tuple[str, str], list[attachments_mod.KeychainLocator]] = {}
 _baking_charm_physics = False
 LED_HEIGHT = 64
 LED_CELL = 64
@@ -1221,6 +1222,66 @@ def unregister_handlers() -> None:
         bpy.app.handlers.load_post.remove(reset_charm_physics_state)
 
 
+def _weapon_keychain_locators(session: Session, weapon: catalog_mod.Weapon) -> list[attachments_mod.KeychainLocator]:
+    path = weapon.model_path.replace("\\", "/")
+    if not path.endswith("_c"):
+        path += "_c"
+    cache_key = (str(session.cache.attachments_dir), path)
+    cached = _keychain_locators_cache.get(cache_key)
+    if cached is None:
+        cached = attachments_mod.load_or_build_keychain_locators(
+            session.converter, session.install.main_package, session.cache.attachments_dir, path
+        )
+        _keychain_locators_cache[cache_key] = cached
+    return cached
+
+
+def _resolve_charm_mount(
+    session: Session,
+    target: bpy.types.Object,
+    root: bpy.types.Object,
+    offset: tuple[float, float, float],
+    scale: float,
+) -> tuple[str, Matrix]:
+    """Compute the charm's parent bone and armature-space mount matrix.
+
+    Keeps `offset` (cm) in the weapon's base `keychain` attachment frame for smooth
+    UI sliders and backward compatibility, then queries `KeychainMarkup` quads at
+    the target point in weapon inches so rear-slide, angled, and silencer mounts
+    align `+X` cleanly along the surface outward normal and parent to the locator's
+    bone (e.g. `slide`, `silencer`, `clip`, `magazine`).
+    """
+    weapon = _weapon_model(session, target)
+    point, matrix = _weapon_point(session, target, "keychain")
+    scale_mat = Matrix.Diagonal((scale, scale, scale, 1.0))
+    if weapon is not None:
+        locators = _weapon_keychain_locators(session, weapon)
+        if locators:
+            target_pos = matrix @ (Vector(offset) * 0.01)
+            game_in = attachments_mod.blender_point_to_game_inches((target_pos.x, target_pos.y, target_pos.z))
+            legacy = _active_body_is_legacy(target)
+            locator = attachments_mod.resolve_keychain_locator(locators, game_in, legacy=legacy)
+            if locator is None:
+                locator = attachments_mod.resolve_keychain_locator(locators, game_in)
+            if locator is not None:
+                x_axis, y_axis, z_axis = attachments_mod.locator_mount_basis(locator.normal)
+                rot = Matrix((
+                    (x_axis[0], y_axis[0], z_axis[0], 0.0),
+                    (x_axis[1], y_axis[1], z_axis[1], 0.0),
+                    (x_axis[2], y_axis[2], z_axis[2], 0.0),
+                    (0.0, 0.0, 0.0, 1.0),
+                ))
+                placement = Matrix.Translation(target_pos) @ rot @ scale_mat
+                bone_name = (
+                    locator.bone_name
+                    if (locator.bone_name and _bone(root, locator.bone_name) is not None)
+                    else point.parent_bone
+                )
+                return bone_name, placement
+    placement = matrix @ Matrix.Translation(Vector(offset) * 0.01) @ scale_mat
+    return point.parent_bone, placement
+
+
 def attach_charm(
     session: Session,
     context: bpy.types.Context,
@@ -1242,11 +1303,10 @@ def attach_charm(
     if root is None or root.type != "ARMATURE":
         raise RuntimeError("Select a held or standalone weapon first.")
     remove_charm(target)
-    point, matrix = _weapon_point(session, target, "keychain")
+    bone_name, placement = _resolve_charm_mount(session, target, root, offset, scale)
     objects, charm_root, _collection = _import_group(context, _export_charm(session, charm), charm.label or charm.name)
     owner = _owner(root)
-    placement = matrix @ Matrix.Translation(Vector(offset) * 0.01) @ Matrix.Diagonal((scale, scale, scale, 1.0))
-    _parent_to_bone(charm_root, root, point.parent_bone, placement)
+    _parent_to_bone(charm_root, root, bone_name, placement)
     _tag_group(objects, CHARM_ROLE, owner, charm_root, slot=slot)
     _apply_charm_material(session, objects, charm.material)
     clamped_pattern = attachments_mod.clamp_pattern(pattern)
@@ -1373,7 +1433,6 @@ def set_charm_placement(
     state = charm_state(target)
     if root is None or state is None:
         return False
-    point, matrix = _weapon_point(session, target, "keychain")
     charm_root = next(
         (
             obj
@@ -1384,8 +1443,8 @@ def set_charm_placement(
     )
     if charm_root is None:
         return False
-    placement = matrix @ Matrix.Translation(Vector(offset) * 0.01) @ Matrix.Diagonal((scale, scale, scale, 1.0))
-    _parent_to_bone(charm_root, root, point.parent_bone, placement)
+    bone_name, placement = _resolve_charm_mount(session, target, root, offset, scale)
+    _parent_to_bone(charm_root, root, bone_name, placement)
     state = attachments_mod.AttachedCharm(
         name=state.name,
         label=state.label,

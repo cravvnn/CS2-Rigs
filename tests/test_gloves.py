@@ -591,3 +591,38 @@ def test_cuff_profile_fit_ignores_nan_rows_cleanly():
     arm = [(0.93, float("nan"), 0.0), (0.93, -0.03, 0.0), (0.93, 0.0, 0.03), (0.93, 0.0, -0.03)]
     cuff = [(0.91, 0.045, 0.0), (0.91, -0.045, 0.0), (0.91, 0.0, 0.045), (0.91, 0.0, -0.045)]
     assert gloves.cuff_profile_fit(arm, cuff) is None
+
+
+def test_cuff_profile_fit_never_inflates_and_preserves_double_wall_thickness():
+    # Off-center bare wrist (centroid at (+0.008, -0.005)) with watch outlier at r=5.2 cm.
+    arm = [(t, u + 0.008, v - 0.005) for t, u, v in ellipse_points(24, 0.027, 0.023, 0.90)]
+    arm += [(0.90, 0.008 + 0.052, -0.005), (0.90, 0.008 + 0.051, -0.002)]  # watch outlier
+    # Double-wall Moto cuff (inner 3.5 cm, outer 4.2 cm -> 7 mm wall) + tiny inner thumb-loop verts (0.4 cm).
+    inner = [(t, u + 0.008, v - 0.005) for t, u, v in ellipse_points(24, 0.035, 0.033, 0.89)]
+    outer = [(t, u + 0.008, v - 0.005) for t, u, v in ellipse_points(24, 0.042, 0.040, 0.89)]
+    thumb_loop = [(0.90, 0.008 + 0.004, -0.005), (0.90, 0.008 - 0.004, -0.005)]
+    fit = gloves.cuff_profile_fit(arm, inner + outer + thumb_loop, clearance=0.0025)
+    assert fit is not None
+    assert fit.center == pytest.approx((0.008, -0.005), abs=5e-4)
+    # Strictly inward-only: scale <= 1.0 and delta <= 0.0 at every angle!
+    for i in range(72):
+        theta = -math.pi + 2.0 * math.pi * i / 72.0
+        assert fit.scale_at(theta) <= 1.0 + 1e-9
+        assert fit.delta_at(theta) <= 1e-9
+    # Inner wall moves snug to ~2.95 cm while outer wall moves by the exact same delta -> 7 mm wall preserved!
+    d0 = fit.delta_at(0.0)
+    assert 0.035 + d0 == pytest.approx(0.027 + 0.0025, abs=1.5e-3)
+    assert (0.042 + d0) - (0.035 + d0) == pytest.approx(0.007, abs=1e-6)
+
+
+def test_filter_bare_wrist_points_rejects_thick_sleeves_and_keeps_watch_wrists():
+    # Thick jacket sleeve (median r = 5.2 cm >= 4.5 cm) -> rejected.
+    sleeve = ellipse_points(24, 0.052, 0.048, 0.90)
+    assert gloves.filter_bare_wrist_points(sleeve) is None
+    # Bare wrist (2.8 cm) with 3 watch vertices at 5.0 cm -> accepted and watch rejected!
+    wrist = ellipse_points(24, 0.028, 0.025, 0.90) + [(0.90, 0.050, 0.0), (0.90, 0.049, 0.005), (0.90, 0.049, -0.005)]
+    out = gloves.filter_bare_wrist_points(wrist)
+    assert out is not None
+    clean, _ctr = out
+    assert len(clean) == 24
+    assert float(np.max(np.hypot(clean[:, 1], clean[:, 2]))) < 0.035

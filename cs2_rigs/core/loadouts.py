@@ -1185,6 +1185,26 @@ def _parse_numeric(
             return _finalize_code(
                 item, paint_id, seed, wear, classic, command, paints=paints, stickers=stickers, charm=charm
             )
+    if len(trailing) == 13 and command in ("gen", "g", "gl", "gengl"):
+        # !gen / cs2inspects !g with Sticker Slab: 5 sticker pairs + 37 + pattern + wrapped_sticker.
+        classic = None
+        try:
+            charm_id = _integer(trailing[10], "Charm id", minimum=0)
+            charm_pattern = _integer(trailing[11], "Charm pattern", minimum=0)
+            wrapped = _integer(trailing[12], "Wrapped sticker id", minimum=0)
+            if charm_id == STICKER_SLAB_ID:
+                classic = _sticker_pair_slots(trailing[:10], stickers)
+        except LoadoutError:
+            classic = None
+        if classic is not None:
+            charm = GenCharm(
+                id=charm_id,
+                pattern=charm_pattern,
+                wrapped_sticker=_wrapped_sticker(charm_id, charm_pattern, wrapped),
+            )
+            return _finalize_code(
+                item, paint_id, seed, wear, classic, command, paints=paints, stickers=stickers, charm=charm
+            )
     if trailing and len(trailing) % 6 == 0 and len(trailing) <= MAX_STICKERS * 6:
         slots = _placed_sticker_slots(trailing, stickers)
         return _finalize_code(
@@ -1255,17 +1275,29 @@ def _parse_gens(
     charm_pattern = _integer(trailing[36], "Charm pattern", minimum=0)
     stat_flag = _integer(trailing[30], "StatTrak flag", minimum=0, maximum=1)
     stat_kills = _integer(trailing[31], "StatTrak kills", minimum=0, maximum=1048575)
+    wrapped_slab = 0
+    nametag_start = 37
+    if (
+        charm_id == STICKER_SLAB_ID
+        and charm_pattern == 0
+        and len(trailing) >= 38
+        and _INT.match(trailing[37])
+    ):
+        candidate = int(trailing[37])
+        if candidate > 0 and (stickers is None or candidate in stickers):
+            wrapped_slab = candidate
+            nametag_start = 38
     charm = (
         GenCharm(
             id=charm_id,
             pattern=charm_pattern,
             offset=(charm_x, charm_y, charm_z),
-            wrapped_sticker=_wrapped_sticker(charm_id, charm_pattern),
+            wrapped_sticker=_wrapped_sticker(charm_id, charm_pattern, wrapped_slab),
         )
         if charm_id > 0
         else None
     )
-    nametag = " ".join(trailing[37:]).strip() or None
+    nametag = " ".join(trailing[nametag_start:]).strip() or None
     return _finalize_code(
         item,
         paint_id,

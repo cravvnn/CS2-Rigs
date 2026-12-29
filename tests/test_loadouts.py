@@ -488,6 +488,51 @@ def test_parse_cs2inspects_classic_g_infers_m4a4_and_slab_sticker():
     assert code.charm.wrapped_sticker == 3533
 
 
+def test_parse_gens_sticker_slab_trailing_wrapped_sticker_and_nametag():
+    # Trailing token 37 is wrapped_sticker when charm_id == 37 and pattern == 0.
+    text = (
+        "!gens 16 1353 36 0.07 "
+        "0 3533 0 0 0 0 "
+        "1 0 0 0 0 0 "
+        "2 0 0 0 0 0 "
+        "3 0 0 0 0 0 "
+        "4 0 0 0 0 0 "
+        "0 0 37 15.859 0.676 14.849 0 3533 MY SLAB"
+    )
+    code = lo.parse_gen_code(text, TABLE, paints=CS2INSPECTS_PAINTS, stickers=CS2INSPECTS_STICKERS)
+    assert code.charm is not None
+    assert code.charm.id == 37
+    assert code.charm.pattern == 0
+    assert code.charm.wrapped_sticker == 3533
+    assert code.nametag == "MY SLAB"
+
+    # Unknown integer token stays as nametag when stickers catalogue is given.
+    unknown_num = text.replace(" 3533 MY SLAB", " 999999")
+    code2 = lo.parse_gen_code(unknown_num, TABLE, paints=CS2INSPECTS_PAINTS, stickers=CS2INSPECTS_STICKERS)
+    assert code2.charm is not None and code2.charm.wrapped_sticker == 0
+    assert code2.nametag == "999999"
+
+    # Works without a nametag and without stickers catalogue too.
+    no_tag = text.replace(" MY SLAB", "")
+    code3 = lo.parse_gen_code(no_tag, TABLE)
+    assert code3.charm is not None and code3.charm.wrapped_sticker == 3533
+    assert code3.nametag is None
+
+
+def test_parse_numeric_13_trailing_tokens_for_sticker_slab():
+    text = "!gen 16 1353 36 0.07 3533 0 0 0 0 0 0 0 0 0 37 0 3533"
+    code = lo.parse_gen_code(text, TABLE, paints=CS2INSPECTS_PAINTS, stickers=CS2INSPECTS_STICKERS)
+    assert code.key == "m4a4"
+    assert code.charm is not None
+    assert code.charm.id == 37
+    assert code.charm.pattern == 0
+    assert code.charm.wrapped_sticker == 3533
+
+    # Non-slab charm with 13 trailing tokens is rejected.
+    with pytest.raises(lo.LoadoutError):
+        lo.parse_gen_code("!gen 16 1353 36 0.07 3533 0 0 0 0 0 0 0 0 0 5 0 3533", TABLE)
+
+
 def test_cs2inspects_response_lookup_helpers():
     from core import cs2inspects as cs2i
 
