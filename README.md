@@ -19,7 +19,7 @@
 
 Import any CT or T agent with a 71-control full-body rig (or first-person viewmodel arms with a 52-control pose rig and calibrated POV camera), apply any finish with render-time pearlescence, gloves with cloth sheen and anisotropy, glitter/holo/foil/lenticular stickers, charms, StatTrak, Name Tags, agent patches or utility props — or paste a `!gen` code to build a loadout in one click — chain the game's own animation clips, and drop the scene into a real CS2 map with live view-distance cropping, spawns, camera paths, real skies and lighting. Everything is converted from the game files on your disk, offline.
 
-**Current release: 0.7.4-alpha · Windows x64 · Blender 5.3.**
+**Current release: 0.8.0-alpha · Windows x64 · Blender 5.3.**
 
 > **Alpha.** Expect rough edges and report what breaks. CS2 Rigs only reads the
 > game files on disk. It never opens, injects into or talks to the running game.
@@ -99,7 +99,7 @@ The game is found through Steam. If it is somewhere unusual, set **Game Folder**
 ## Features
 
 - **Agents & first-person arms.** All 80 third-person agents (with **Auto-Add Pose Controls** enabled by default) plus first-person viewmodel arms with agent sleeves, custom gloves, a calibrated Source 2 POV camera, and a 52-control first-person IK/FK + finger pose rig.
-- **Weapons, part controls & props.** Every weapon and knife (held, standalone, or stacked on **Back / Hip / Belt** holsters) with non-destructive **Part Controls** for magazines, bolts, slides, triggers, silencers and knife blades; all 143 charms (including Sticker Slab charms displaying real wrapped stickers inside), live StatTrak LEDs, engraved Name Tags, Dual Berettas left-hand tracking, **Agent Patches**, and standalone **Props** (C4 with live `7355608` LED readout, grenades, defuse kit, handheld defuser with live cables & **Defuse Pose**, Zeus x27 and chicken).
+- **Weapons, part controls & props.** Every weapon and knife (held, standalone, or stacked on **Back / Hip / Belt** holsters) with non-destructive **Part Controls** for magazines, bolts, slides, triggers, silencers and knife blades; all 143 charms (with live **Pattern `0–100000`** recoloring and Sticker Slab charms displaying real wrapped stickers inside), native dot-matrix StatTrak LEDs, engraved Name Tags, Dual Berettas left-hand tracking, **Agent Patches**, and standalone **Props** (C4 with live `7355608` LED readout, grenades, defuse kit, handheld defuser with live cables & **Defuse Pose**, Zeus x27 and chicken).
 - **Render-time shader fidelity.** Real pearlescence for Printstream and anodized Doppler/Gamma Doppler finishes, glitter micro-flake / holo / foil / lenticular sticker shaders across 11,918 kits, cloth sheen and anisotropic gloss for gloves, `!gen` / `!gengl` code paste & copy, and complete **Loadout Presets** capturing the full agent + weapon + attachments + patches setup.
 - **Animation clips & NLA chaining.** Every third-person and viewmodel game clip with a visual Clip Browser, **Append to NLA** clip chaining with smooth crossfades, and an **In-Place** horizontal root-motion lock.
 - **Full-body & first-person pose controls.** 71 controls on third-person agents (root, pelvis, spine, neck, head, IK/FK arms and legs, 38 finger curls, clamped eye tracking with **Eye Target Locked to World** and **Eye Blink**, weapon/hand follow switches) and 52 controls on first-person arms, both with **Rig Mode / Clip Mode** pose capture.
@@ -137,8 +137,8 @@ In **Agent**, press **Import First-Person** to bring in the game's viewmodel arm
 
 Open **Attachments** on any held, first-person or standalone weapon:
 
-- **Charms:** hang any of the 143 CS2 charms on the weapon's real keychain point with live **Offset X/Y/Z** and **Scale** — and when using a **Sticker Slab**, pick any CS2 sticker with the **Slab Sticker** selector (or import it automatically from `!gen`/`!gens`/`steam://`) to render it inside the case.
-- **StatTrak:** mount the game's real StatTrak module with a live `0–999,999` glowing LED readout.
+- **Charms:** hang any of the 143 CS2 charms on the weapon's real keychain point with live **Pattern (`0–100000`)** recoloring, **Offset X/Y/Z** and **Scale** — and when using a **Sticker Slab**, pick any CS2 sticker with the **Slab Sticker** selector (or import it automatically from `!gen`/`!gens`/`steam://`) to render it inside the case.
+- **StatTrak:** mount the game's real StatTrak module with its native glowing `0–999,999` dot-matrix LED display.
 - **Name Tag:** mount the game's plaque with live engraved custom text (up to 20 characters).
 - **Stackable Holstered Weapons (in Weapon):** hang or move customized weapons onto a third-person agent's real **Back**, **Hip** or **Belt** holster points, stack multiple weapons per slot, click any holstered weapon to move it or edit its finish/`!gen`/stickers/charms, and save the full stack inside **Loadouts** presets.
 - **Dual Berettas:** the left pistol automatically tracks the agent's left hand across clips.
@@ -195,7 +195,7 @@ Choose a map and press **Add Map** (3–5 minutes and ~1 GB the first time, seco
 
 - Blender 5.3 or newer, Windows x64.
 - Counter-Strike 2 installed through Steam.
-- Source2Viewer-CLI 21.1 is pinned and verified by SHA-256 on download (or set a custom path in Preferences / `CS2RIG_S2V_CLI`).
+- Source2Viewer-CLI 21.2 is pinned and verified by SHA-256 on download (or set a custom path in Preferences / `CS2RIG_S2V_CLI`).
 
 **Sharing .blend files.** Applied finishes are packed into the `.blend`, and a map copied in (**Link to Map File** unticked) is stored in it. Sending such a file passes on Valve's assets with it; share renders, or files with linked maps and no finish.
 
@@ -212,7 +212,7 @@ Include the CS2 Rigs version, what you chose and pressed, and `cs2-rigs.log` (**
 
 ## Development
 
-`cs2_rigs/core` has no Blender imports and is covered by 714 unit tests in `tests/`:
+`cs2_rigs/core` has no Blender imports and is covered by 741 unit tests in `tests/` (plus 4 formal TLA+ state models in `specs/`):
 
     .venv\Scripts\python -m pytest -q tests
 
