@@ -25,7 +25,6 @@ let workerBusy = false;
 let modalActive = false;
 let cancelRequested = false;
 let activeSlotCount: 0 | 1 | 2 = 0;
-let appliedToStaleTarget = false;
 let fileReloaded = false;
 
 const isInFlight = () =>
@@ -199,9 +198,12 @@ export const resetIdle = () => {
   targetState = "present";
 };
 
-// Safety invariants
+// Safety invariants & action properties
 
-export const noApplyToStaleTarget = (): boolean => !appliedToStaleTarget;
+export const noApplyToStaleTarget = TLA.always(
+  (before: { phase: JobPhase; targetState: TargetState }) =>
+    !(before.phase !== "done" && phase === "done") || before.targetState !== "deleted",
+);
 
 export const noLeakedStagingDirWhenTerminal = (): boolean =>
   !(

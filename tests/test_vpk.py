@@ -221,3 +221,43 @@ def test_export_textures_batch_uses_single_cli_call_and_reuses_cache(tmp_path, m
     result2 = conv.export_textures_batch(pkg, paths, out_dir_fn, suffix_fn, threads=4)
     assert len(cli_calls) == 1
     assert result2 == result
+
+
+def test_vpk_rejects_truncated_preload_bytes(tmp_path):
+    # Entry claims preload_bytes=5000 but only 5 bytes remain in the directory tree.
+    tree = (
+        b"txt\x00 \x00foo\x00"
+        + struct.pack("<IHHIIH", 0, 5000, vpk.VPK_INLINE_ARCHIVE, 0, 0, vpk.VPK_ENTRY_TERMINATOR)
+        + b"12345"
+    )
+    pkg = tmp_path / "bad_preload_dir.vpk"
+    pkg.write_bytes(struct.pack("<III", vpk.VPK_MAGIC, 1, len(tree)) + tree)
+
+    vpk.clear_cache()
+    with pytest.raises(vpk.VpkError):
+        vpk.list_entries(pkg)
+    with pytest.raises(vpk.VpkError):
+        vpk.read_bytes(pkg, "foo.txt")
+
+
+def test_vpk_cache_is_thread_safe(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    pkg = _build_vpk(
+        tmp_path,
+        version=2,
+        files={
+            f"dir/file_{i}.txt": (b"pre-", f"body-{i}".encode("ascii"), True)
+            for i in range(16)
+        },
+    )
+    vpk.clear_cache()
+
+    def worker(idx: int):
+        entries = vpk.list_entries(pkg)
+        assert len(entries) == 16
+        rel = f"dir/file_{idx % 16}.txt"
+        assert vpk.read_bytes(pkg, rel) == f"pre-body-{idx % 16}".encode("ascii")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(worker, range(64)))

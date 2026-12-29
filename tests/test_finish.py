@@ -228,6 +228,29 @@ def test_kv3_rejects_broken_text():
             finish.parse_kv3(text)
 
 
+def test_kv3_handles_empty_resource_leading_dot_floats_hashes_and_triple_quotes():
+    data = finish.parse_kv3(
+        """
+        {
+            empty = ""
+            empty_res = resource:""
+            lead_float = .5
+            list_floats = [ .25, -.75 ]
+            hash_word = foo#bar
+            multi = \"\"\"hello "world" ok\"\"\"
+            blob = #[ 0A FF ]
+        }
+        """
+    )
+    assert data["empty"] == ""
+    assert data["empty_res"] == ""
+    assert data["lead_float"] == 0.5
+    assert data["list_floats"] == [0.25, -0.75]
+    assert data["hash_word"] == "foo#bar"
+    assert data["multi"] == 'hello "world" ok'
+    assert data["blob"] is None
+
+
 def test_dump_of_many_files_is_split_by_path():
     dump = """
 [1/2] a/first.vmat_c

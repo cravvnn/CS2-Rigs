@@ -5,6 +5,9 @@
 type WeaponState = "none" | "standalone" | "held";
 type BodyKind = "current" | "legacy";
 type MatStack = "base" | "paint" | "stickers_on_base" | "stickers_on_paint";
+type BaseMat = "stock" | "painted";
+type StickerBase = "none" | "stock" | "painted";
+type ScopeGlassMat = "none" | "glass";
 type CharmState = "none" | "normal" | "slab_with_sticker";
 type DefuserState = "none" | "floor" | "in_hand" | "connected_c4";
 
@@ -13,13 +16,13 @@ let holsteredCount: 0 | 1 = 0;
 let holsteredSkin = false;
 let bodyKind: BodyKind = "current";
 let matStack: MatStack = "base";
-let basePtrCyclic = false;
-let stickerPtrCyclic = false;
-let scopeGlassIntact = true;
+let baseMat: BaseMat = "stock";
+let stickerBase: StickerBase = "none";
+let scopeGlassMat: ScopeGlassMat = "none";
 let stickerCount: 0 | 1 | 2 = 0;
 let charmState: CharmState = "none";
 let c4Present = false;
-let c4LedClean = true;
+let c4LedAllocated = false;
 let defuserState: DefuserState = "none";
 
 const unwrapStickers = () => {
@@ -28,14 +31,20 @@ const unwrapStickers = () => {
   } else if (matStack === "stickers_on_base") {
     matStack = "base";
   }
+  stickerBase = "none";
 };
 
 const wrapStickersIfAny = () => {
-  if (stickerCount === 0) return;
+  if (stickerCount === 0) {
+    stickerBase = "none";
+    return;
+  }
   if (matStack === "paint") {
     matStack = "stickers_on_paint";
+    stickerBase = "painted";
   } else if (matStack === "base") {
     matStack = "stickers_on_base";
+    stickerBase = "stock";
   }
 };
 
@@ -44,7 +53,9 @@ export const importStandaloneWeapon = () => {
   weaponState = "standalone";
   bodyKind = "current";
   matStack = "base";
-  scopeGlassIntact = true;
+  baseMat = "stock";
+  stickerBase = "none";
+  scopeGlassMat = "glass";
   stickerCount = 0;
   charmState = "none";
 };
@@ -54,7 +65,9 @@ export const attachHeldWeapon = () => {
   weaponState = "held";
   bodyKind = "current";
   matStack = "base";
-  scopeGlassIntact = true;
+  baseMat = "stock";
+  stickerBase = "none";
+  scopeGlassMat = "glass";
   stickerCount = 0;
   charmState = "none";
 };
@@ -64,6 +77,9 @@ export const removeWeapon = () => {
   weaponState = "none";
   bodyKind = "current";
   matStack = "base";
+  baseMat = "stock";
+  stickerBase = "none";
+  scopeGlassMat = "none";
   stickerCount = 0;
   charmState = "none";
   // Holstered weapons remain completely untouched.
@@ -91,6 +107,7 @@ export const applySkin = (legacy: boolean) => {
   // Unwrap stickers and any previous paint back to base before wrapping new paint.
   unwrapStickers();
   matStack = "base";
+  baseMat = "painted";
   bodyKind = legacy ? "legacy" : "current";
   matStack = "paint";
   wrapStickersIfAny();
@@ -101,9 +118,9 @@ export const removeSkin = () => {
   if (matStack !== "paint" && matStack !== "stickers_on_paint") return;
   unwrapStickers();
   matStack = "base";
+  baseMat = "stock";
   bodyKind = "current";
   // Scope glass stays intact and applied stickers are re-wrapped onto base.
-  scopeGlassIntact = true;
   wrapStickersIfAny();
 };
 
@@ -134,7 +151,7 @@ export const removeCharm = () => {
 export const importC4 = () => {
   if (c4Present) return;
   c4Present = true;
-  c4LedClean = true;
+  c4LedAllocated = true;
   if (defuserState === "in_hand") {
     defuserState = "connected_c4";
   }
@@ -146,7 +163,7 @@ export const removeC4 = () => {
     defuserState = "in_hand";
   }
   c4Present = false;
-  c4LedClean = true;
+  c4LedAllocated = false;
 };
 
 export const importDefuser = () => {
@@ -182,19 +199,31 @@ export const removeDefuser = () => {
 
 // Safety invariants
 
-export const noCyclicMaterialPointers = (): boolean =>
-  !basePtrCyclic && !stickerPtrCyclic;
+export const noCyclicMaterialPointers = (): boolean => {
+  const paintActive = matStack === "paint" || matStack === "stickers_on_paint";
+  if ((baseMat === "painted") !== paintActive) return false;
+  if (matStack === "stickers_on_base") return stickerBase === "stock";
+  if (matStack === "stickers_on_paint") return stickerBase === "painted";
+  return stickerBase === "none";
+};
 
 export const materialStackMatchesStickers = (): boolean => {
   if (weaponState === "none") {
-    return matStack === "base" && stickerCount === 0 && charmState === "none";
+    return (
+      matStack === "base" &&
+      baseMat === "stock" &&
+      stickerBase === "none" &&
+      stickerCount === 0 &&
+      charmState === "none"
+    );
   }
   const hasStickerLayer =
     matStack === "stickers_on_base" || matStack === "stickers_on_paint";
   return (stickerCount > 0) === hasStickerLayer;
 };
 
-export const scopeGlassAlwaysPreserved = (): boolean => scopeGlassIntact;
+export const scopeGlassAlwaysPreserved = (): boolean =>
+  weaponState === "none" ? scopeGlassMat === "none" : scopeGlassMat === "glass";
 
 export const noDanglingDefuserC4 = (): boolean =>
   defuserState !== "connected_c4" || c4Present;
@@ -202,4 +231,4 @@ export const noDanglingDefuserC4 = (): boolean =>
 export const holsteredIndependent = (): boolean =>
   holsteredCount === 1 || !holsteredSkin;
 
-export const c4LedAlwaysClean = (): boolean => c4LedClean;
+export const c4LedAlwaysClean = (): boolean => c4LedAllocated === c4Present;

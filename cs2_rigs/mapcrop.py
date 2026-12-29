@@ -453,7 +453,7 @@ def _live_timer_tick() -> float | None:
         if updated:
             _tag_ui_redraw()
     except ReferenceError:
-        stop_live_crop(None, restore=False)
+        stop_live_crop(context, restore=False)
         return None
     except Exception:
         return LIVE_INTERVAL
@@ -602,12 +602,7 @@ def update_live_crop(
         return False
 
     if session.mesh_objs:
-        centre_arr = np.asarray(centre_tuple, dtype=np.float32)
-        clamped = np.clip(centre_arr, session.mesh_aabbs[:, :3], session.mesh_aabbs[:, 3:])
-        diff = centre_arr - clamped
-        dist_sq = np.einsum("ij,ij->i", diff, diff)
-        r = max(0.0, float(new_radius))
-        hit_indices = np.flatnonzero(dist_sq <= np.float32(r * r))
+        hit_indices = np.flatnonzero(crop_core.aabb_sphere_mask(session.mesh_aabbs, centre_tuple, new_radius))
         wanted_meshes: set[bpy.types.Object] = {session.mesh_objs[i] for i in hit_indices}
         kept_triangles = int(session.mesh_faces[hit_indices].sum())
     else:
@@ -692,8 +687,11 @@ def stop_live_crop(context: bpy.types.Context | None = None, *, restore: bool = 
         bpy.app.timers.unregister(_live_timer_tick)
     if session is None:
         return False
-    if restore and context is not None and context.scene is not None and context.scene.name == session.scene_name:
-        reset_crop(context, session.map_name)
+    if context is not None and context.scene is not None and context.scene.name == session.scene_name:
+        if restore:
+            reset_crop(context, session.map_name)
+        else:
+            reconcile_live_state(context.scene)
     return True
 
 

@@ -22,6 +22,7 @@ let heldWeapon: HeldWeapon = "none";
 let weaponHasClip = false;
 let weaponPartRig: WeaponPartMode = "none";
 let weaponConstraintsMuted = false;
+let reopenToggle = false;
 
 const syncWeaponPartMode = () => {
   if (heldWeapon === "none" || weaponPartRig === "none") {
@@ -172,6 +173,7 @@ export const setWeaponPartClipMode = (clip: boolean) => {
 
 export const saveReopen = () => {
   // Reopening a saved .blend syncs in-place and preserves exact rig/clip modes.
+  reopenToggle = !reopenToggle;
   inPlaceConstraintActive = inPlace;
   if (hasRig) {
     eyeChildOfInfluence = eyeWorldLock ? 0 : 1;
@@ -210,14 +212,23 @@ export const weaponPartRigConsistent = (): boolean => {
 
 export const nlaChainBounded = (): boolean => nlaChainLen >= 0 && nlaChainLen <= 2;
 
+export const removeRigClearsMode = TLA.always(
+  (before: { hasRig: boolean }) => !(before.hasRig && !hasRig) || mode === "none",
+);
+
 export const saveReopenPreservesMode = TLA.always(
   (before: {
+    reopenToggle: boolean;
     hasRig: boolean;
     mode: RigMode;
     eyeWorldLock: boolean;
     inPlace: boolean;
     weaponPartRig: WeaponPartMode;
   }) =>
-    // Whenever rig presence and weapon presence did not change, mode stays consistent with constraints.
-    !(before.hasRig && !hasRig) || mode === "none",
+    before.reopenToggle === reopenToggle ||
+    (hasRig === before.hasRig &&
+      mode === before.mode &&
+      eyeWorldLock === before.eyeWorldLock &&
+      inPlace === before.inPlace &&
+      weaponPartRig === before.weaponPartRig),
 );

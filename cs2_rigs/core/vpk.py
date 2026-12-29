@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import struct
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +44,7 @@ class _EntryLocation:
     preload_bytes: int
 
 
+_CACHE_LOCK = threading.Lock()
 # Keyed by (normcase(abspath), mtime_ns, file_size) -> list[PackageEntry]
 _LISTING_CACHE: OrderedDict[tuple[str, int, int], list[PackageEntry]] = OrderedDict()
 # Keyed by (normcase(abspath), mtime_ns, file_size) -> (data_offset, dict[rel_path_lower, _EntryLocation])
@@ -51,8 +53,9 @@ _LOCATION_CACHE: OrderedDict[tuple[str, int, int], tuple[int, dict[str, _EntryLo
 
 def clear_cache() -> None:
     """Drop cached VPK listings and entry locations."""
-    _LISTING_CACHE.clear()
-    _LOCATION_CACHE.clear()
+    with _CACHE_LOCK:
+        _LISTING_CACHE.clear()
+        _LOCATION_CACHE.clear()
 
 
 def _cache_key(path: Path) -> tuple[str, int, int]:
@@ -152,6 +155,8 @@ def _parse_listing(tree: bytes) -> list[PackageEntry]:
                 preload_bytes, entry_length, terminator = unpack_list(tree, pos + 4)
                 if terminator != term_val:
                     raise VpkError("Invalid VPK entry terminator.")
+                if pos + 18 + preload_bytes > tree_len:
+                    raise VpkError("Truncated VPK preload data.")
                 pos += 18 + preload_bytes
                 if not name.isascii():
                     name = tree[name_start:end].decode("utf-8", "replace")
@@ -199,15 +204,22 @@ def list_entries(vpk_path: str | os.PathLike, path_filter: str = "", extensions:
     except OSError as exc:
         raise VpkError(f"Could not access {path}: {exc}") from exc
 
-    cached = _LISTING_CACHE.get(key)
+    with _CACHE_LOCK:
+        cached = _LISTING_CACHE.get(key)
+        if cached is not None:
+            _LISTING_CACHE.move_to_end(key)
     if cached is None:
         _, tree = _read_header_and_tree(path)
-        cached = _parse_listing(tree)
-        _LISTING_CACHE[key] = cached
-        if len(_LISTING_CACHE) > _CACHE_LIMIT:
-            _LISTING_CACHE.popitem(last=False)
-    else:
-        _LISTING_CACHE.move_to_end(key)
+        parsed = _parse_listing(tree)
+        with _CACHE_LOCK:
+            cached = _LISTING_CACHE.get(key)
+            if cached is None:
+                _LISTING_CACHE[key] = parsed
+                cached = parsed
+                if len(_LISTING_CACHE) > _CACHE_LIMIT:
+                    _LISTING_CACHE.popitem(last=False)
+            else:
+                _LISTING_CACHE.move_to_end(key)
 
     return _filter_entries(cached, path_filter, extensions)
 
@@ -273,6 +285,8 @@ def _find_location(tree: bytes, header_size: int, rel_path: str) -> _EntryLocati
                     _crc, preload_bytes, archive_index, entry_offset, entry_length, terminator = unpack_entry(tree, pos)
                     if terminator != VPK_ENTRY_TERMINATOR:
                         raise VpkError("Invalid VPK entry terminator.")
+                    if pos + 18 + preload_bytes > tree_len:
+                        raise VpkError("Truncated VPK preload data.")
                     return _EntryLocation(
                         archive_index=archive_index,
                         entry_offset=entry_offset,
@@ -281,6 +295,8 @@ def _find_location(tree: bytes, header_size: int, rel_path: str) -> _EntryLocati
                         preload_bytes=preload_bytes,
                     )
                 preload_bytes = unpack_preload(tree, pos + 4)[0]
+                if pos + 18 + preload_bytes > tree_len:
+                    raise VpkError("Truncated VPK preload data.")
                 pos += 18 + preload_bytes
 
     return None
@@ -304,30 +320,40 @@ def read_bytes(vpk_path: str | os.PathLike, rel_path: str) -> bytes:
     except OSError as exc:
         raise VpkError(f"Could not access {path}: {exc}") from exc
 
-    cached = _LOCATION_CACHE.get(key)
-    if cached is not None:
-        _LOCATION_CACHE.move_to_end(key)
-        data_offset, locations = cached
-    else:
-        data_offset, locations = -1, {}
+    with _CACHE_LOCK:
+        cached = _LOCATION_CACHE.get(key)
+        if cached is not None:
+            _LOCATION_CACHE.move_to_end(key)
+            data_offset, locations = cached
+            loc = locations.get(norm_key)
+        else:
+            data_offset = -1
+            loc = None
 
-    loc = locations.get(norm_key)
     if loc is None:
         data_offset, tree = _read_header_and_tree(path)
         header_size = data_offset - len(tree)
         loc = _find_location(tree, header_size, norm_key)
         if loc is None:
             raise FileNotFoundError(f"'{rel_path}' not found in {path.name}")
-        locations[norm_key] = loc
-        _LOCATION_CACHE[key] = (data_offset, locations)
-        if len(_LOCATION_CACHE) > _CACHE_LIMIT:
-            _LOCATION_CACHE.popitem(last=False)
+        with _CACHE_LOCK:
+            existing = _LOCATION_CACHE.get(key)
+            if existing is None:
+                _LOCATION_CACHE[key] = (data_offset, {norm_key: loc})
+                if len(_LOCATION_CACHE) > _CACHE_LIMIT:
+                    _LOCATION_CACHE.popitem(last=False)
+            else:
+                existing[1].setdefault(norm_key, loc)
+                _LOCATION_CACHE.move_to_end(key)
 
     parts: list[bytes] = []
     if loc.preload_bytes > 0:
         with open(path, "rb") as handle:
             handle.seek(loc.preload_offset)
-            parts.append(handle.read(loc.preload_bytes))
+            preload = handle.read(loc.preload_bytes)
+        if len(preload) < loc.preload_bytes:
+            raise VpkError(f"Truncated preload data for '{rel_path}' in {path.name}.")
+        parts.append(preload)
 
     if loc.entry_length > 0:
         if loc.archive_index == VPK_INLINE_ARCHIVE:

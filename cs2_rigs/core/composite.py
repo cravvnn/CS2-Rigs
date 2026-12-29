@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -158,15 +159,21 @@ def _wrap(coord, size, mode):
 
 
 _POOL = None
+_POOL_LOCK = threading.Lock()
 _SPLIT = 1 << 16  # lookups below this many are done in one go
 _PARTS = 16
 
 
 def _pool() -> ThreadPoolExecutor:
     global _POOL
-    if _POOL is None:
-        _POOL = ThreadPoolExecutor(max_workers=min(6, os.cpu_count() or 1), thread_name_prefix="cs2rig-sample")
-    return _POOL
+    pool = _POOL
+    if pool is None:
+        with _POOL_LOCK:
+            pool = _POOL
+            if pool is None:
+                pool = ThreadPoolExecutor(max_workers=min(6, os.cpu_count() or 1), thread_name_prefix="cs2rig-sample")
+                _POOL = pool
+    return pool
 
 
 def _wrap_index(coord, size, mode):
@@ -224,6 +231,24 @@ def _sample_st(image, u, v, mode_u=CLAMP, mode_v=CLAMP):
 def _prepare_flat(image):
     height, width = image.shape[:2]
     return np.ascontiguousarray(image).reshape(height * width, -1), width, height, image.ndim
+
+
+def _pre_downsample(image, size: int):
+    """Pre-downsample an image once when it shrinks by a power-of-two factor without exact divisibility."""
+    if image is None:
+        return None
+    h, w = image.shape[:2]
+    factor = 1
+    while h >= 2 * size and w >= 2 * size and h % 2 == 0 and w % 2 == 0:
+        h //= 2
+        w //= 2
+        factor *= 2
+    if factor > 1 and not (h == size and w == size):
+        src = image
+        for _ in range(factor.bit_length() - 1):
+            src = (src[0::2, 0::2] + src[1::2, 0::2] + src[0::2, 1::2] + src[1::2, 1::2]) * np.float32(0.25)
+        return src
+    return image
 
 
 def _fit_strip(image, size, y0, y1, u_strip, v_strip):
@@ -642,6 +667,12 @@ def compose(style, params, textures, size, wear=0.0, separate_inputs=False):
     out_metal_full = np.empty((size, size), dtype=np.float32)
     out_paint_full = np.empty((size, size), dtype=np.float32)
 
+    weapon_tex = {
+        name: _pre_downsample(textures[name], size)
+        for name in ("g_tAmbientOcclusion", "g_tMasks", "g_tColor", "g_tMetalness", "g_tSurface", "g_tPosition")
+        if name in textures
+    }
+
     def run_strip(y0: int, y1: int) -> None:
         sh = y1 - y0
         shape = (sh, size)
@@ -649,7 +680,7 @@ def compose(style, params, textures, size, wear=0.0, separate_inputs=False):
         v = np.broadcast_to(centres[y0:y1, None], shape)
 
         def weapon(name, channels, fallback):
-            image = textures.get(name)
+            image = weapon_tex.get(name)
             if image is None:
                 return np.broadcast_to(np.asarray(fallback, dtype=np.float32), shape + (channels,))
             return _fit_strip(image, size, y0, y1, u, v)[..., :channels]

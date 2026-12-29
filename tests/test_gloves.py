@@ -515,3 +515,56 @@ def test_tiled_glove_compose_matches_single_strip_bit_exact():
     gloves._newer_tiled(g2_vals, g2_tex, size, 0.35, tiled2, strip_rows=4)
     for k in ref2:
         assert np.array_equal(ref2[k], tiled2[k]), f"gen2 mismatch in {k}"
+
+
+def test_gen1_sparse_strips_without_layer0_do_not_crash():
+    rng = np.random.default_rng(99)
+    size = 128
+
+    def rand_tex(ch):
+        return (rng.integers(0, 256, size=(size, size, ch), dtype=np.uint8).astype(np.float32)) / np.float32(255.0)
+
+    mask = np.zeros((size, size, 4), dtype=np.float32)
+    mask[0:32, :, 0] = 1.0  # strip 0: 100% layer 2 (layer 0 inactive)
+    mask[32:64, :, 1] = 1.0  # strip 1: 100% layer 3 (layer 0 inactive)
+    mask[64:96, :, 2] = 1.0  # strip 2: 100% layer 4 (layer 0 inactive)
+    mask[96:128, :, :3] = 0.0  # strip 3: 100% layer 1
+    mask[..., 3] = 0.25
+
+    tex = {
+        "g_tLayerMask": mask,
+        "g_tSurface": rand_tex(4),
+        "g_tNoise": rand_tex(4),
+        "g_tNormal": rand_tex(3),
+    }
+    for i in range(1, 5):
+        tex[f"g_tDetail{i}"] = rand_tex(4)
+        tex[f"g_tGrunge{i}"] = rand_tex(4)
+        tex[f"g_tDetailNormal{i}"] = rand_tex(3)
+        tex[f"g_tDamageNormal{i}"] = rand_tex(3)
+
+    vals = {"F_CLOTH_SHADING": 1}
+
+    def alloc():
+        return {
+            "colour": np.empty((size, size, 3), dtype=np.float32),
+            "roughness": np.empty((size, size), dtype=np.float32),
+            "metalness": np.empty((size, size), dtype=np.float32),
+            "normal": np.empty((size, size, 3), dtype=np.float32),
+            "occlusion": np.empty((size, size), dtype=np.float32),
+            "cloth": np.empty((size, size), dtype=np.float32),
+            "sheen": np.empty((size, size, 3), dtype=np.float32),
+        }
+
+    ref, tiled = alloc(), alloc()
+    gloves._older_tiled(vals, tex, size, 0.35, ref, strip_rows=size)
+    gloves._older_tiled(vals, tex, size, 0.35, tiled, strip_rows=32)
+    for k in ref:
+        assert np.array_equal(ref[k], tiled[k]), f"sparse gen1 mismatch in {k}"
+
+    # All-layer-2 whole frame (no layer 0 anywhere)
+    mask_only2 = np.zeros((32, 32, 4), dtype=np.float32)
+    mask_only2[..., 0] = 1.0
+    tex_only2 = {**tex, "g_tLayerMask": mask_only2}
+    out_only2 = gloves.compose(vals, tex_only2, 32, wear=0.35)
+    assert out_only2["colour"].shape == (32, 32, 3)

@@ -84,83 +84,53 @@ class AppliedLoadout:
     warnings: list[str] = field(default_factory=list)
 
 
-_weapon_cache: tuple[tuple[int, int], dict[str, catalog_mod.Weapon]] | None = None
-_kit_cache: tuple[tuple[int, int], dict[str, skins_mod.PaintKit]] | None = None
-_sticker_cache: tuple[tuple[int, int], dict[str, stickers.StickerKit], dict[str, stickers.StickerKit]] | None = None
-_charm_cache: tuple[tuple[int, int], dict[str, attachments.Charm], dict[int, attachments.Charm]] | None = None
-_patch_cache: tuple[tuple[int, int], dict[str, patches.PatchKit]] | None = None
-
-
 def _weapon_by_key(session: Session, key: str) -> catalog_mod.Weapon | None:
-    global _weapon_cache
-    cat = session.catalog()
-    weapons_raw = cat.get("weapons", ())
-    sig = (id(cat), len(weapons_raw))
-    if _weapon_cache is None or _weapon_cache[0] != sig:
-        _weapon_cache = (sig, {weapon.key: weapon for weapon in catalog_mod.catalog_weapons(cat)})
-    return _weapon_cache[1].get(key)
+    lookup = getattr(session, "weapon_by_key", None)
+    if callable(lookup):
+        return lookup(key)
+    return next((weapon for weapon in catalog_mod.catalog_weapons(session.catalog()) if weapon.key == key), None)
 
 
 def _kit_by_name(session: Session, name: str) -> skins_mod.PaintKit | None:
-    global _kit_cache
-    skins = session.skins()
-    sig = (id(skins), len(skins))
-    if _kit_cache is None or _kit_cache[0] != sig:
-        _kit_cache = (sig, {kit.name: kit for kit in skins})
-    return _kit_cache[1].get(name)
-
-
-def _sticker_maps(session: Session) -> tuple[dict[str, stickers.StickerKit], dict[str, stickers.StickerKit]]:
-    global _sticker_cache
-    items = session.stickers()
-    sig = (id(items), len(items))
-    if _sticker_cache is None or _sticker_cache[0] != sig:
-        by_name: dict[str, stickers.StickerKit] = {}
-        by_material: dict[str, stickers.StickerKit] = {}
-        for kit in items:
-            by_name.setdefault(kit.name, kit)
-            by_material.setdefault(kit.material, kit)
-        _sticker_cache = (sig, by_name, by_material)
-    return _sticker_cache[1], _sticker_cache[2]
+    lookup = getattr(session, "kit_by_name", None)
+    if callable(lookup):
+        return lookup(name)
+    return next((kit for kit in session.skins() if kit.name == name), None)
 
 
 def _sticker_by_name(session: Session, name: str) -> stickers.StickerKit | None:
-    return _sticker_maps(session)[0].get(name)
+    lookup = getattr(session, "sticker_by_name", None)
+    if callable(lookup):
+        return lookup(name)
+    return next((kit for kit in session.stickers() if kit.name == name), None)
 
 
 def _sticker_by_material(session: Session, material: str) -> stickers.StickerKit | None:
-    return _sticker_maps(session)[1].get(material)
-
-
-def _charm_maps(session: Session) -> tuple[dict[str, attachments.Charm], dict[int, attachments.Charm]]:
-    global _charm_cache
-    items = session.charms()
-    sig = (id(items), len(items))
-    if _charm_cache is None or _charm_cache[0] != sig:
-        by_name: dict[str, attachments.Charm] = {}
-        by_id: dict[int, attachments.Charm] = {}
-        for charm in items:
-            by_name.setdefault(charm.name, charm)
-            by_id.setdefault(int(charm.id), charm)
-        _charm_cache = (sig, by_name, by_id)
-    return _charm_cache[1], _charm_cache[2]
+    lookup = getattr(session, "sticker_by_material", None)
+    if callable(lookup):
+        return lookup(material)
+    return next((kit for kit in session.stickers() if kit.material == material), None)
 
 
 def _charm_by_name(session: Session, name: str) -> attachments.Charm | None:
-    return _charm_maps(session)[0].get(name)
+    lookup = getattr(session, "charm_by_name", None)
+    if callable(lookup):
+        return lookup(name)
+    return next((charm for charm in session.charms() if charm.name == name), None)
 
 
 def _charm_by_id(session: Session, charm_id: int) -> attachments.Charm | None:
-    return _charm_maps(session)[1].get(int(charm_id))
+    lookup = getattr(session, "charm_by_id", None)
+    if callable(lookup):
+        return lookup(int(charm_id))
+    return next((charm for charm in session.charms() if int(charm.id) == int(charm_id)), None)
 
 
 def _patch_by_name(session: Session, name: str) -> patches.PatchKit | None:
-    global _patch_cache
-    items = session.patches()
-    sig = (id(items), len(items))
-    if _patch_cache is None or _patch_cache[0] != sig:
-        _patch_cache = (sig, {patch.name: patch for patch in items})
-    return _patch_cache[1].get(name)
+    lookup = getattr(session, "patch_by_name", None)
+    if callable(lookup):
+        return lookup(name)
+    return next((patch for patch in session.patches() if patch.name == name), None)
 
 
 def _resolve(

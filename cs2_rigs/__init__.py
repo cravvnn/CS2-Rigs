@@ -2876,6 +2876,7 @@ def _forget_finish_job(*_args) -> None:
 def _forget_map_job(*_args) -> None:
     """A file being opened ends a map build: its result belongs to the file being closed."""
     global _map_job
+    maps.invalidate_ui_caches()
     job, _map_job = _map_job, None
     if job is not None:
         job.cancel()

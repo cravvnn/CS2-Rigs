@@ -179,6 +179,7 @@ class Session:
                 self.cache.defindexes_file,
                 items_game=self._get_items_game,
             )
+            self._done_with_listing()
         return self._defindexes
 
     def weapons_list(self) -> list[catalog_mod.Weapon]:

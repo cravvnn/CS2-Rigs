@@ -349,7 +349,7 @@ def _decode_hemioct_aniso(rgba):
 
 def _mix4(a, b, c, d, mr, mg, mb):
     """Sequential four-layer blend matching `mix(mix(mix(a, b, r), c, g), d, b)`."""
-    ndim = np.asarray(a).ndim
+    ndim = max(np.asarray(x).ndim for x in (a, b, c, d))
     if ndim == 1 or ndim > mr.ndim:
         mr, mg, mb = mr[..., None], mg[..., None], mb[..., None]
     return mix(mix(mix(a, b, mr), c, mg), d, mb)
@@ -613,8 +613,9 @@ def _older_tiled(p, textures, size, wear, out, strip_rows: int | None = None):
     centres = (np.arange(size, dtype=np.float32) + np.float32(0.5)) / np.float32(size)
     raw_mask = _with_alpha(textures["g_tLayerMask"])
     mask_a = np.ascontiguousarray(raw_mask[..., 3])
-    surface_tex = _with_alpha(textures["g_tSurface"]) if "g_tSurface" in textures else None
-    base_n_tex = textures.get("g_tNormal")
+    mask_rgb_tex = composite._pre_downsample(raw_mask, size)
+    surface_tex = composite._pre_downsample(_with_alpha(textures["g_tSurface"]), size) if "g_tSurface" in textures else None
+    base_n_tex = composite._pre_downsample(textures.get("g_tNormal"), size)
 
     wear_prog = np.float32(wear ** max(_number(p, "g_fWearExponent", 1.0), 0.05))
     flip = -1.0 if p.get("g_bFlipFixup") else 1.0
@@ -702,7 +703,7 @@ def _older_tiled(p, textures, size, wear, out, strip_rows: int | None = None):
         u_ext = np.broadcast_to(centres[None, :], shape_ext)
         v_ext = np.broadcast_to(centres[row_indices, None], shape_ext)
 
-        mask = _fit_rows(raw_mask, size, row_indices, u_ext, v_ext)
+        mask = _fit_rows(mask_rgb_tex, size, row_indices, u_ext, v_ext)
         mr, mg, mb = mask[..., 0], mask[..., 1], mask[..., 2]
 
         # Which layers have non-zero weight anywhere in this strip.
@@ -1054,9 +1055,9 @@ def _newer_tiled(p, textures, size, wear, out, strip_rows: int | None = None):
     if strip_rows is None:
         strip_rows = _STRIP_ROWS
     centres = (np.arange(size, dtype=np.float32) + np.float32(0.5)) / np.float32(size)
-    lid_tex = textures["g_tLayerId"]
-    obj_tex = _with_alpha(textures["g_tObjectProperties"]) if "g_tObjectProperties" in textures else None
-    base_n_tex = textures.get("g_tNormal")
+    lid_tex = composite._pre_downsample(textures["g_tLayerId"], size)
+    obj_tex = composite._pre_downsample(_with_alpha(textures["g_tObjectProperties"]), size) if "g_tObjectProperties" in textures else None
+    base_n_tex = composite._pre_downsample(textures.get("g_tNormal"), size)
 
     use_tint_id = bool(p.get("F_TINT_ID", 1)) and "g_tTintId" in textures
     tint_tex = np.ascontiguousarray(textures["g_tTintId"][..., 0]) if use_tint_id else None

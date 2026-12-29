@@ -54,26 +54,6 @@ def _unescape(body: str) -> str:
     return _ESCAPE_RE.sub(_unescape_match, body)
 
 
-def _unquote(token: str) -> str:
-    body = token[1:-1]
-    if "\\" not in body:
-        return body
-    return _unescape(body)
-
-
-def _merge(into: dict, key: str, value) -> None:
-    old = into.get(key)
-    if isinstance(old, dict) and isinstance(value, dict):
-        _merge_into(old, value)
-    else:
-        into[key] = value
-
-
-def _merge_into(into: dict, extra: dict) -> None:
-    for key, value in extra.items():
-        _merge(into, key, value)
-
-
 def parse_keyvalues(text: str) -> dict:
     """Parse Valve KeyValues text into nested dicts, merging repeated keys."""
     root: dict = {}
