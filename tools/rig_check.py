@@ -450,7 +450,9 @@ rig.set_clip_mode(armature, True)
 assert bpy.ops.cs2rig.remove_rig() == {"FINISHED"}
 assert not rig.has_rig(armature)
 assert len(armature.data.bones) == bones_before, "removing the controls left bones behind"
-assert not [constraint for pose_bone in armature.pose.bones for constraint in pose_bone.constraints]
+assert sorted(constraint.name for pose_bone in armature.pose.bones for constraint in pose_bone.constraints) == [
+    rig.TWIST_CONSTRAINT
+] * 12
 assert armature.animation_data is None or not armature.animation_data.drivers
 assert not [pose_bone for pose_bone in armature.pose.bones if pose_bone.custom_shape]
 assert duplicate_widgets <= {pose_bone.custom_shape for pose_bone in duplicate.pose.bones if pose_bone.custom_shape}, (

@@ -216,20 +216,175 @@ def _set_track_to(obj: bpy.types.Object, target: bpy.types.Object) -> None:
 
 
 def _ensure_world(preset: studio_core.LightingPreset) -> bpy.types.World:
+    """Build or update the studio world with a clean solid backdrop for camera/diffuse rays
+    and a procedural 360-degree softbox reflection dome for glossy/transmission rays.
+    """
     world = next((w for w in bpy.data.worlds if w.get(STUDIO_WORLD_PROP)), None)
     if world is None:
         world = bpy.data.worlds.new(STUDIO_WORLD_NAME)
         world[STUDIO_WORLD_PROP] = True
     world.color = preset.world.color
-    if world.node_tree is not None:
-        bg = next((n for n in world.node_tree.nodes if n.type == "BACKGROUND"), None)
-        if bg is None:
-            world.node_tree.nodes.clear()
-            bg = world.node_tree.nodes.new("ShaderNodeBackground")
-            out = world.node_tree.nodes.new("ShaderNodeOutputWorld")
-            world.node_tree.links.new(bg.outputs["Background"], out.inputs["Surface"])
-        bg.inputs["Color"].default_value = (*preset.world.color, 1.0)
-        bg.inputs["Strength"].default_value = preset.world.strength
+    if world.node_tree is None:
+        return world
+
+    tree = world.node_tree
+    tree.nodes.clear()
+    nodes = tree.nodes
+    links = tree.links
+    dome = preset.world.reflection
+
+    out = nodes.new("ShaderNodeOutputWorld")
+    out.location = (620, 0)
+
+    mix_shader = nodes.new("ShaderNodeMixShader")
+    mix_shader.name = "CS2 Studio Ray Mix"
+    mix_shader.location = (400, 0)
+
+    light_path = nodes.new("ShaderNodeLightPath")
+    light_path.name = "CS2 Studio Light Path"
+    light_path.location = (0, 280)
+
+    # Route glossy and transmission rays to the procedural studio softbox dome,
+    # while camera and diffuse rays keep the exact preset backdrop color & mood.
+    spec_ray = nodes.new("ShaderNodeMath")
+    spec_ray.operation = "MAXIMUM"
+    spec_ray.use_clamp = True
+    spec_ray.location = (200, 240)
+    links.new(light_path.outputs["Is Glossy Ray"], spec_ray.inputs[0])
+    links.new(light_path.outputs["Is Transmission Ray"], spec_ray.inputs[1])
+
+    cam_bg = nodes.new("ShaderNodeBackground")
+    cam_bg.name = "CS2 Studio Camera Background"
+    cam_bg.location = (180, 40)
+    cam_bg.inputs["Color"].default_value = (*preset.world.color, 1.0)
+    cam_bg.inputs["Strength"].default_value = preset.world.strength
+
+    # Procedural 360-degree studio softbox dome (zero external texture dependencies).
+    tex_coord = nodes.new("ShaderNodeTexCoord")
+    tex_coord.location = (-960, -220)
+
+    sep = nodes.new("ShaderNodeSeparateXYZ")
+    sep.location = (-760, -220)
+    links.new(tex_coord.outputs["Generated"], sep.inputs["Vector"])
+
+    # Vertical dome gradient: dark floor -> bright horizon band -> contrast gap -> overhead softbox.
+    z_map = nodes.new("ShaderNodeMapRange")
+    z_map.clamp = True
+    z_map.inputs["From Min"].default_value = -1.0
+    z_map.inputs["From Max"].default_value = 1.0
+    z_map.inputs["To Min"].default_value = 0.0
+    z_map.inputs["To Max"].default_value = 1.0
+    z_map.location = (-560, -80)
+    links.new(sep.outputs["Z"], z_map.inputs["Value"])
+
+    ramp = nodes.new("ShaderNodeValToRGB")
+    ramp.name = "CS2 Studio Dome Elevation"
+    ramp.location = (-340, -60)
+    cr = ramp.color_ramp
+    cr.interpolation = "B_SPLINE"
+    base_hi = tuple(min(1.0, c * 1.6) for c in dome.base_color)
+    cr.elements[0].position = 0.0
+    cr.elements[0].color = (*dome.base_color, 1.0)
+    cr.elements[1].position = 0.88
+    cr.elements[1].color = (*dome.overhead_color, 1.0)
+    e1 = cr.elements.new(0.36)
+    e1.color = (*base_hi, 1.0)
+    e2 = cr.elements.new(0.50)
+    e2.color = (*dome.horizon_color, 1.0)
+    e3 = cr.elements.new(0.67)
+    e3.color = (*base_hi, 1.0)
+    links.new(z_map.outputs["Result"], ramp.inputs["Fac"])
+
+    # Elevation window for side/front softbox panels (strongest around z in [-0.35, 0.65]).
+    z_shift = nodes.new("ShaderNodeMath")
+    z_shift.operation = "SUBTRACT"
+    z_shift.inputs[1].default_value = 0.12
+    z_shift.location = (-560, -320)
+    links.new(sep.outputs["Z"], z_shift.inputs[0])
+
+    z_abs = nodes.new("ShaderNodeMath")
+    z_abs.operation = "ABSOLUTE"
+    z_abs.location = (-400, -320)
+    links.new(z_shift.outputs["Value"], z_abs.inputs[0])
+
+    panel_elev = nodes.new("ShaderNodeMapRange")
+    panel_elev.clamp = True
+    panel_elev.interpolation_type = "SMOOTHSTEP"
+    panel_elev.inputs["From Min"].default_value = 0.32
+    panel_elev.inputs["From Max"].default_value = 0.82
+    panel_elev.inputs["To Min"].default_value = 1.0
+    panel_elev.inputs["To Max"].default_value = 0.0
+    panel_elev.location = (-240, -320)
+    links.new(z_abs.outputs["Value"], panel_elev.inputs["Value"])
+
+    # Warm key softbox panel (+X / -Y diagonal, 45 deg key side).
+    warm_dot = nodes.new("ShaderNodeMath")
+    warm_dot.operation = "SUBTRACT"
+    warm_dot.location = (-560, -520)
+    links.new(sep.outputs["X"], warm_dot.inputs[0])
+    links.new(sep.outputs["Y"], warm_dot.inputs[1])
+
+    warm_band = nodes.new("ShaderNodeMapRange")
+    warm_band.clamp = True
+    warm_band.interpolation_type = "SMOOTHSTEP"
+    warm_band.inputs["From Min"].default_value = 0.25
+    warm_band.inputs["From Max"].default_value = 1.15
+    warm_band.inputs["To Min"].default_value = 0.0
+    warm_band.inputs["To Max"].default_value = 1.0
+    warm_band.location = (-380, -520)
+    links.new(warm_dot.outputs["Value"], warm_band.inputs["Value"])
+
+    warm_mask = nodes.new("ShaderNodeMath")
+    warm_mask.operation = "MULTIPLY"
+    warm_mask.use_clamp = True
+    warm_mask.location = (-180, -520)
+    links.new(warm_band.outputs["Result"], warm_mask.inputs[0])
+    links.new(panel_elev.outputs["Result"], warm_mask.inputs[1])
+
+    # Cool fill/rim softbox panel (-X / +Y opposite diagonal).
+    cool_band = nodes.new("ShaderNodeMapRange")
+    cool_band.clamp = True
+    cool_band.interpolation_type = "SMOOTHSTEP"
+    cool_band.inputs["From Min"].default_value = -0.25
+    cool_band.inputs["From Max"].default_value = -1.15
+    cool_band.inputs["To Min"].default_value = 0.0
+    cool_band.inputs["To Max"].default_value = 1.0
+    cool_band.location = (-380, -720)
+    links.new(warm_dot.outputs["Value"], cool_band.inputs["Value"])
+
+    cool_mask = nodes.new("ShaderNodeMath")
+    cool_mask.operation = "MULTIPLY"
+    cool_mask.use_clamp = True
+    cool_mask.location = (-180, -720)
+    links.new(cool_band.outputs["Result"], cool_mask.inputs[0])
+    links.new(panel_elev.outputs["Result"], cool_mask.inputs[1])
+
+    mix_warm = nodes.new("ShaderNodeMix")
+    mix_warm.data_type = "RGBA"
+    mix_warm.blend_type = "MIX"
+    mix_warm.location = (-40, -140)
+    mix_warm.inputs["B"].default_value = (*dome.warm_panel_color, 1.0)
+    links.new(warm_mask.outputs["Value"], mix_warm.inputs["Factor"])
+    links.new(ramp.outputs["Color"], mix_warm.inputs["A"])
+
+    mix_cool = nodes.new("ShaderNodeMix")
+    mix_cool.data_type = "RGBA"
+    mix_cool.blend_type = "MIX"
+    mix_cool.location = (120, -240)
+    mix_cool.inputs["B"].default_value = (*dome.cool_panel_color, 1.0)
+    links.new(cool_mask.outputs["Value"], mix_cool.inputs["Factor"])
+    links.new(mix_warm.outputs["Result"], mix_cool.inputs["A"])
+
+    refl_bg = nodes.new("ShaderNodeBackground")
+    refl_bg.name = "CS2 Studio Reflection Dome"
+    refl_bg.location = (220, -180)
+    refl_bg.inputs["Strength"].default_value = dome.strength
+    links.new(mix_cool.outputs["Result"], refl_bg.inputs["Color"])
+
+    links.new(spec_ray.outputs["Value"], mix_shader.inputs["Fac"])
+    links.new(cam_bg.outputs["Background"], mix_shader.inputs[1])
+    links.new(refl_bg.outputs["Background"], mix_shader.inputs[2])
+    links.new(mix_shader.outputs["Shader"], out.inputs["Surface"])
     return world
 
 
@@ -370,6 +525,12 @@ def _apply_framing_and_lights(
     backdrop.hide_viewport = not backdrop_on
     backdrop.hide_render = not backdrop_on
     backdrop.hide_set(not backdrop_on)
+    # Keep the cyclorama invisible to glossy/transmission rays so metallic finishes
+    # and gold stickers reflect the 360-degree studio softbox dome instead of dark walls.
+    if hasattr(backdrop, "visible_glossy"):
+        backdrop.visible_glossy = False
+    if hasattr(backdrop, "visible_transmission"):
+        backdrop.visible_transmission = False
 
     # A CS2 HDRI, standalone or a loaded map's own sky, keeps lighting the subject:
     # the studio's lights and backdrop complement it instead of replacing it.

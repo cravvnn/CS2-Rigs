@@ -185,7 +185,7 @@ def import_viewmodel(
     for obj in base_meshes:
         for modifier in obj.modifiers:
             if modifier.type == "ARMATURE":
-                modifier.use_deform_preserve_volume = True
+                modifier.use_deform_preserve_volume = False
 
     collection = bpy.data.collections.new(f"FirstPerson ({agent.label})")
     context.scene.collection.children.link(collection)
@@ -259,7 +259,7 @@ def import_viewmodel(
         for mod in mesh_obj.modifiers:
             if mod.type == "ARMATURE":
                 mod.object = armature
-                mod.use_deform_preserve_volume = True
+                mod.use_deform_preserve_volume = False
     importer.harden_character_materials([*base_meshes, *keep_agent_objs])
 
     if agent_bare_arm_mat is not None:

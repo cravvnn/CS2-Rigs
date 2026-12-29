@@ -1688,14 +1688,27 @@ def cuff_profile_fit(
     if (arm_radius + clearance) / cuff_radius >= max_scale:
         return None  # sleeve wider than the cuff, or shared arm already filling it
 
-    order = min(arm_order, max(1, (len(arm) - 1) // 2))
-    arm_coeffs = _fourier_fit(arm_r, arm_theta, order)
-    predicted = _fourier_values(arm_coeffs, arm_theta)
-    extra = max(0.0, float(np.max(arm_r + clearance - predicted)))
+    grid = np.linspace(-math.pi, math.pi, CUFF_PROFILE_SAMPLES, endpoint=False)
+    arm_hull = _convex_hull(arm[:, 1:3])
+    arm_hull_radial = _hull_radial(arm_hull, grid)
+    if np.all(np.isfinite(arm_hull_radial)) and np.all(arm_hull_radial > 1e-6):
+        # Fit the smooth contour to the dense 360-sample convex hull of the wrist
+        # so sparse 8-vertex bare arms never underdetermine the Fourier fit or dip
+        # inward between vertices across straight arm-mesh edges.
+        order = min(arm_order, 2)
+        arm_coeffs = _fourier_fit(arm_hull_radial, grid, order)
+        hull_pred = _fourier_values(arm_coeffs, grid)
+        extra = max(0.0, float(np.max(arm_hull_radial + clearance - hull_pred)))
+        vert_pred = _fourier_values(arm_coeffs, arm_theta)
+        extra = max(extra, float(np.max(arm_r + clearance - vert_pred)))
+    else:
+        order = min(arm_order, max(1, (len(arm) - 1) // 2))
+        arm_coeffs = _fourier_fit(arm_r, arm_theta, order)
+        predicted = _fourier_values(arm_coeffs, arm_theta)
+        extra = max(0.0, float(np.max(arm_r + clearance - predicted)))
     arm_coeffs = arm_coeffs.copy()
     arm_coeffs[0] += extra
 
-    grid = np.linspace(-math.pi, math.pi, CUFF_PROFILE_SAMPLES, endpoint=False)
     hull = _convex_hull(cuff[:, 1:3])
     radial = _hull_radial(hull, grid)
     if np.all(np.isfinite(radial)) and np.all(radial > 1e-6):

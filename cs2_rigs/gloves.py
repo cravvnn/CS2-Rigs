@@ -134,7 +134,7 @@ def _bring_in(context: bpy.types.Context, glb: Path, armature: bpy.types.Object)
     for modifier in mesh.modifiers:
         if modifier.type == "ARMATURE":
             modifier.object = armature
-            modifier.use_deform_preserve_volume = True
+            modifier.use_deform_preserve_volume = False
     prefix = armature.name.removesuffix(".fp_skeleton").removesuffix(".skeleton")
     mesh.name = f"{prefix}.gloves"
     mesh[importer.ROLE_PROP] = importer.GLOVE_ROLE
@@ -341,7 +341,8 @@ def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dic
         t_arm_end = max(item[0] for item in arm_points)
         if t_arm_end >= 0.99:
             continue  # the arm reaches the wrist inside the glove: the cuff is already filled
-        wrist_points = [item for item in arm_points if item[0] >= t_arm_end - 0.07]
+        wrist_min_t = min(t_arm_end - 0.07, t_rim - 0.02)
+        wrist_points = [item for item in arm_points if item[0] >= wrist_min_t]
         prof_cutoff = max(t_rim + 0.03, t_arm_end + 0.015)
         prof_idx = g_indices[t_g[g_indices] <= prof_cutoff]
         profile_points = np.column_stack((t_g[prof_idx], a_g[prof_idx], b_g[prof_idx]))

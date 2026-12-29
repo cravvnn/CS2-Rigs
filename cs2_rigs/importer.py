@@ -302,9 +302,9 @@ def import_agent(context: bpy.types.Context, session: Session, agent: Agent) -> 
                 obj.hide_render = True
             for modifier in obj.modifiers:
                 if modifier.type == "ARMATURE":
-                    # Dual-quaternion skinning keeps shoulders, armpits and neck
-                    # from collapsing into creases on big arm rotations.
-                    modifier.use_deform_preserve_volume = True
+                    # Source 2 uses Linear Blend Skinning; Dual-Quaternion volume
+                    # preservation bulges inner arm skin through rolled sleeves and cuffs.
+                    modifier.use_deform_preserve_volume = False
 
     armature.name = f"{agent.label}.skeleton"
     armature[AGENT_KEY_PROP] = agent.key
@@ -318,6 +318,10 @@ def import_agent(context: bpy.types.Context, session: Session, agent: Agent) -> 
             bpy.data.actions.remove(base)
     for bone in armature.pose.bones:
         bone.matrix_basis.identity()
+
+    # Always-on forearm and upper-limb twist constraints keep wrists and cuffs
+    # smooth on raw game clips even before full Pose Controls are added.
+    rig.ensure_twists(armature)
 
     harden_character_materials(objects)
     eyes.rebuild_agent_eyes(session, armature)

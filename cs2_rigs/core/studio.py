@@ -134,11 +134,34 @@ class LightPlacement:
 
 
 @dataclass(frozen=True)
+class ReflectionDomeSpec:
+    """Procedural 360-degree studio softbox dome seen by glossy and transmission rays."""
+
+    strength: float  # overall reflection dome brightness
+    base_color: Vec3  # dark ambient base for specular contrast
+    horizon_color: Vec3  # eye-level studio band for vertical metals and stickers
+    overhead_color: Vec3  # overhead softbox strip
+    warm_panel_color: Vec3  # warm key-side softbox panel
+    cool_panel_color: Vec3  # cool fill/rim-side softbox panel
+
+
+DEFAULT_REFLECTION_DOME = ReflectionDomeSpec(
+    strength=1.25,
+    base_color=(0.08, 0.09, 0.11),
+    horizon_color=(0.48, 0.50, 0.56),
+    overhead_color=(1.20, 1.16, 1.10),
+    warm_panel_color=(1.60, 1.42, 1.16),
+    cool_panel_color=(0.95, 1.18, 1.46),
+)
+
+
+@dataclass(frozen=True)
 class WorldSpec:
-    """Subtle studio ambient fill."""
+    """Studio ambient backdrop color and non-camera procedural reflection dome."""
 
     color: Vec3  # linear RGB
     strength: float
+    reflection: ReflectionDomeSpec = DEFAULT_REFLECTION_DOME
 
 
 @dataclass(frozen=True)
@@ -220,8 +243,19 @@ PRESETS: dict[str, LightingPreset] = {
                 spread_deg=85.0,
             ),
         ),
-        world=WorldSpec(color=(0.075, 0.085, 0.10), strength=0.22),
-        backdrop=BackdropSpec(color=(0.058, 0.064, 0.074), roughness=0.88, specular=0.16),
+        world=WorldSpec(
+            color=(0.075, 0.085, 0.10),
+            strength=0.22,
+            reflection=ReflectionDomeSpec(
+                strength=1.35,
+                base_color=(0.12, 0.13, 0.16),
+                horizon_color=(0.56, 0.58, 0.64),
+                overhead_color=(1.28, 1.24, 1.18),
+                warm_panel_color=(1.62, 1.46, 1.22),
+                cool_panel_color=(1.04, 1.22, 1.46),
+            ),
+        ),
+        backdrop=BackdropSpec(color=(0.058, 0.064, 0.074), roughness=0.90, specular=0.06),
     ),
     "dark": LightingPreset(
         key="dark",
@@ -265,8 +299,19 @@ PRESETS: dict[str, LightingPreset] = {
                 spread_deg=64.0,
             ),
         ),
-        world=WorldSpec(color=(0.022, 0.026, 0.036), strength=0.05),
-        backdrop=BackdropSpec(color=(0.012, 0.014, 0.018), roughness=0.86, specular=0.18),
+        world=WorldSpec(
+            color=(0.022, 0.026, 0.036),
+            strength=0.05,
+            reflection=ReflectionDomeSpec(
+                strength=1.25,
+                base_color=(0.06, 0.07, 0.09),
+                horizon_color=(0.46, 0.48, 0.54),
+                overhead_color=(1.22, 1.16, 1.06),
+                warm_panel_color=(1.75, 1.50, 1.16),
+                cool_panel_color=(0.88, 1.12, 1.46),
+            ),
+        ),
+        backdrop=BackdropSpec(color=(0.010, 0.012, 0.016), roughness=0.92, specular=0.03),
     ),
     "rim": LightingPreset(
         key="rim",
@@ -310,8 +355,19 @@ PRESETS: dict[str, LightingPreset] = {
                 spread_deg=56.0,
             ),
         ),
-        world=WorldSpec(color=(0.020, 0.026, 0.038), strength=0.05),
-        backdrop=BackdropSpec(color=(0.014, 0.017, 0.024), roughness=0.90, specular=0.12),
+        world=WorldSpec(
+            color=(0.020, 0.026, 0.038),
+            strength=0.05,
+            reflection=ReflectionDomeSpec(
+                strength=1.30,
+                base_color=(0.05, 0.06, 0.09),
+                horizon_color=(0.40, 0.44, 0.52),
+                overhead_color=(1.12, 1.12, 1.18),
+                warm_panel_color=(1.90, 1.32, 0.78),
+                cool_panel_color=(0.74, 1.24, 1.85),
+            ),
+        ),
+        backdrop=BackdropSpec(color=(0.012, 0.015, 0.022), roughness=0.92, specular=0.03),
     ),
 }
 

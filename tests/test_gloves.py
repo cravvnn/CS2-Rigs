@@ -458,6 +458,23 @@ def test_cuff_profile_fit_respects_the_stretch_cap():
     assert fit.scale_at(1.0) <= 1.12 + 1e-9
 
 
+def test_cuff_profile_fit_does_not_dip_between_sparse_wrist_vertices():
+    # A sparse 8-vertex wrist with a UV-seam duplicate (9 points total, 8 unique angles)
+    # must stay outside every polygon edge between vertices, never dipping inward.
+    arm = ellipse_points(8, 0.036, 0.027, 0.95)
+    arm.append(arm[0])  # UV-seam duplicate
+    cuff = ellipse_points(24, 0.044, 0.034, 0.90)
+    fit = gloves.cuff_profile_fit(arm, cuff, clearance=0.003)
+    assert fit is not None
+    # Check midpoints between adjacent wrist vertices (straight polygon edges)
+    for i in range(8):
+        _, x0, y0 = arm[i]
+        _, x1, y1 = arm[(i + 1) % 8]
+        mx, my = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        theta = math.atan2(my, mx)
+        assert fit.target_radius(theta) >= math.hypot(mx, my) + 0.003 - 1e-4
+
+
 def test_tiled_glove_compose_matches_single_strip_bit_exact():
     rng = np.random.default_rng(77)
     size = 16

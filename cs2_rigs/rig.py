@@ -202,6 +202,8 @@ def remove(ob, quiet=False) -> None:
 
     for pose_bone in ob.pose.bones:
         for constraint in list(pose_bone.constraints):
+            if constraint.name == TWIST_CONSTRAINT:
+                continue
             if constraint.name.startswith((RIG_CON, CONSTRAINT_PREFIX)):
                 pose_bone.constraints.remove(constraint)
 
@@ -757,9 +759,11 @@ def _axis_along(bone, direction_vec):
 def _add_twists(armature) -> int:
     """Share wrist/forearm twist with the game's twist bones, always on.
 
+    Idempotent: replaces any existing twist constraint on each twist bone so
+    calling this on import and again during rig build never duplicates them.
     The game turns its twist bones itself and clips carry nothing for them, so
     these constraints are not part of the rig-mode only set: they work on a raw
-    game clip too, which is what the first-person arms rely on.
+    game clip too, which is what unrigged agents and first-person arms rely on.
     """
     bones, pose_bones = armature.data.bones, armature.pose.bones
     count = 0
@@ -772,10 +776,13 @@ def _add_twists(armature) -> int:
             along = twist.head_local - twist.parent.head_local  # twist bones sit part-way down the limb
             if along.length < 1e-5:
                 continue
+            pose_bone = pose_bones[twist_name]
+            for existing in [c for c in pose_bone.constraints if c.name == TWIST_CONSTRAINT]:
+                pose_bone.constraints.remove(existing)
             from_axis, from_sign = _axis_along(source, along)
             to_axis, to_sign = _axis_along(twist, along)
             turn = math.pi * share * from_sign * to_sign
-            constraint = pose_bones[twist_name].constraints.new("TRANSFORM")
+            constraint = pose_bone.constraints.new("TRANSFORM")
             constraint.name = TWIST_CONSTRAINT
             constraint.target = armature
             constraint.subtarget = source_name
@@ -790,6 +797,11 @@ def _add_twists(armature) -> int:
             setattr(constraint, f"to_max_{to_axis}_rot", turn)
             count += 1
     return count
+
+
+def ensure_twists(armature) -> int:
+    """Install (or refresh) the game's always-on forearm/upper-limb twist constraints."""
+    return _add_twists(armature)
 
 
 # --------------------------------------------------------------------------- #

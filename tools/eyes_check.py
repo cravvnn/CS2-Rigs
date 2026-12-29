@@ -97,7 +97,9 @@ def check_agent(key, driven):
     assert bpy.ops.cs2rig.remove_rig() == {"FINISHED"}
     assert not rig.has_rig(armature)
     assert len(armature.data.bones) == stock_bones
-    assert not [constraint for pose_bone in armature.pose.bones for constraint in pose_bone.constraints]
+    assert sorted(constraint.name for pose_bone in armature.pose.bones for constraint in pose_bone.constraints) == [
+        rig.TWIST_CONSTRAINT
+    ] * 12
     animation = body.data.shape_keys.animation_data
     assert not [fcurve for fcurve in (animation.drivers if animation else []) if rig._is_look_driver(fcurve)]
     assert all(not key.mute and key.value == 0.0 for key in keys.values()), [(k.name, k.mute, k.value) for k in keys.values()]

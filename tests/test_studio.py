@@ -58,6 +58,9 @@ def test_presets_are_complete():
         roles = {light.role for light in preset.lights}
         assert roles == {"key_light", "fill_light", "rim_light"}
         assert preset.world.strength >= 0.0
+        assert preset.world.reflection.strength > 0.0
+        assert max(preset.world.reflection.horizon_color) > 0.2
+        assert max(preset.world.reflection.warm_panel_color) > 1.0
         assert 0.0 <= preset.backdrop.roughness <= 1.0
     assert studio.get_preset("unknown_key").key == "studio"
 
