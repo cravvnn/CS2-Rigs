@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -16,6 +18,8 @@ import bpy
 from .core import attachments as attachments_mod
 from .core import catalog as catalog_mod
 from .core import clipdata
+from .core import combat_vfx as combat_vfx_mod
+from .core import converter as converter_mod
 from .core import download
 from .core import finish as finish_mod
 from .core import glb as glb_mod
@@ -24,6 +28,7 @@ from .core import hdri as hdri_core
 from .core import loadouts as loadouts_mod
 from .core import log as log_mod
 from .core import patches as patches_mod
+from .core import proc as proc_mod
 from .core import skins as skins_mod
 from .core import stickers as stickers_mod
 from .core import studio as studio_core
@@ -149,6 +154,7 @@ class Session:
     _patch_by_name: dict | None = None
     _cs2_hdris: list | None = None
     _custom_hdris_cache: tuple[str, int, list] | None = None
+    _vfx_profiles: dict[str, combat_vfx_mod.WeaponVfxProfile] | None = None
 
     def entries(self) -> list:
         """The package's file listing, read once and shared by the lists that need it."""
@@ -585,6 +591,67 @@ class Session:
     def studio_presets(self) -> _CachedStudioPresetStore:
         """Cached store for user-saved Studio & HDRI presets."""
         return studio_presets_store(self.cache.studio_presets_file)
+
+    def vfx_profiles(self) -> dict[str, combat_vfx_mod.WeaponVfxProfile]:
+        """Every CS2 firearm's combat VFX profile, parsed once from weapons.vdata_c and cached."""
+        if self._vfx_profiles is None:
+            self._vfx_profiles = combat_vfx_mod.load_or_build_catalogue(
+                self.converter,
+                self.install.main_package,
+                self.cache.combat_vfx_file,
+                items_game=self._get_items_game,
+            )
+        return self._vfx_profiles
+
+    def vfx_profile(self, weapon_key: str) -> combat_vfx_mod.WeaponVfxProfile:
+        """Combat VFX profile for `weapon_key`, falling back cleanly for unknown keys."""
+        key = weapon_key.strip().lower()
+        found = self.vfx_profiles().get(key)
+        if found is not None:
+            return found
+        return combat_vfx_mod.fallback_profile(key)
+
+    def vfx_texture(self, vtex_path: str, frame: int = 0) -> Path:
+        """Export a CS2 combat VFX `.vtex_c` once (single PNG or `.mks` sequence) and return the PNG path."""
+        norm = vtex_path.replace("\\", "/").removesuffix("_c") + "_c"
+        digest = hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
+        out_dir = self.cache.vfx_dir / "textures" / digest
+        existing = combat_vfx_mod.pick_exported_texture(out_dir, norm, frame=frame)
+        if existing is not None:
+            return existing
+        staging = out_dir.parent / proc_mod.staging_name(converter_mod.STAGING_PREFIX)
+        try:
+            out_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.rmtree(staging, ignore_errors=True)
+            staging.mkdir()
+            self.converter._run(
+                ["-i", str(self.install.main_package), "-o", str(staging), "-d", "-f", norm],
+                timeout=converter_mod.EXPORT_TIMEOUT,
+            )
+            staged = combat_vfx_mod.pick_exported_texture(staging, norm, frame=frame)
+            if staged is None:
+                raise SetupError(f"The converter finished but did not export VFX texture '{norm}'.")
+            try:
+                staging.replace(out_dir)
+            except OSError:
+                if combat_vfx_mod.pick_exported_texture(out_dir, norm, frame=frame) is None:
+                    shutil.copytree(staging, out_dir, dirs_exist_ok=True)
+        except OSError as exc:
+            raise SetupError(f"Could not store VFX texture '{norm}': {exc}") from exc
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        resolved = combat_vfx_mod.pick_exported_texture(out_dir, norm, frame=frame)
+        if resolved is None:
+            raise SetupError(f"VFX texture '{norm}' was not found after export.")
+        return resolved
+
+    def vfx_shell_glb(self, model_path: str) -> Path:
+        """Export a CS2 3D shell casing `.vmdl_c` once into the VFX shell cache and return its `.glb` path."""
+        norm = model_path.replace("\\", "/")
+        compiled = norm if norm.endswith("_c") else norm + "_c"
+        stem = Path(compiled.removesuffix("_c")).stem
+        out_dir = self.cache.vfx_dir / "shells" / stem
+        return self.converter.export(self.install.main_package, compiled, out_dir, clips=(), materials=True)
 
 
 def _stored_version(path: Path) -> int | None:

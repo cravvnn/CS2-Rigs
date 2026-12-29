@@ -74,6 +74,16 @@ class Cache:
         return self.version_dir / "finishes.json"
 
     @property
+    def combat_vfx_file(self) -> Path:
+        """Parsed weapon combat VFX profiles from scripts/weapons.vdata_c."""
+        return self.version_dir / "combat_vfx.json"
+
+    @property
+    def vfx_dir(self) -> Path:
+        """Cached combat VFX textures and 3D shell casing GLBs."""
+        return self.version_dir / "vfx"
+
+    @property
     def materials_dir(self) -> Path:
         """Parsed material values, one small JSON per material."""
         return self.version_dir / "materials"
