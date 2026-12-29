@@ -151,26 +151,28 @@ def catalogue(paths) -> list[Skybox]:
     return skies
 
 
-def catalogue_from_package(converter, package: Path) -> list[Skybox]:
+def catalogue_from_package(converter, package: Path, entries=None) -> list[Skybox]:
     """Discover the game's skies from the main package, without extracting any.
 
     The package listing covers `materials/skybox`; the handful of map-specific
     skies that live elsewhere are added by name, and a missing one only fails
     when somebody applies it.
     """
-    entries = converter.list_package(Path(package), SKYBOX_FOLDER, SKYBOX_EXTENSION)
-    paths = [entry.path for entry in entries]
+    listing = entries() if callable(entries) else entries
+    if listing is None:
+        listing = converter.list_package(Path(package), SKYBOX_FOLDER, SKYBOX_EXTENSION)
+    paths = [entry.path for entry in listing]
     paths += [material + "_c" for material in sorted(EXTRA_MATERIALS)]
     return catalogue(paths)
 
 
-def available(folder: Path, converter, package: Path) -> list[Skybox]:
+def available(folder: Path, converter, package: Path, entries=None) -> list[Skybox]:
     """The sky catalogue, read from `folder` when it was built before."""
     folder = Path(folder)
     stored = _read_catalogue(folder)
     if stored is not None:
         return stored
-    skies = catalogue_from_package(converter, package)
+    skies = catalogue_from_package(converter, package, entries=entries)
     _write_catalogue(folder, skies)
     return skies
 
@@ -240,35 +242,61 @@ def normalize_material(path: str) -> str:
 def exr_size(path: Path) -> tuple[int, int] | None:
     """The pixel size in an OpenEXR header, or None when the file is not an EXR."""
     try:
-        data = Path(path).read_bytes()
+        with open(path, "rb") as handle:
+            data = bytearray(handle.read(16384))
+            if len(data) < 8 or struct.unpack_from("<I", data, 0)[0] != EXR_MAGIC:
+                return None
+
+            def ensure(needed: int) -> bool:
+                if len(data) >= needed:
+                    return True
+                extra = handle.read(max(16384, needed - len(data)))
+                if not extra:
+                    return False
+                data.extend(extra)
+                return len(data) >= needed
+
+            def find_zero(start: int) -> int:
+                while True:
+                    pos = data.find(b"\0", start)
+                    if pos >= 0:
+                        return pos
+                    extra = handle.read(16384)
+                    if not extra:
+                        return -1
+                    start = len(data)
+                    data.extend(extra)
+
+            position = 8  # the magic and the version flags
+            while True:
+                end = find_zero(position)
+                if end < 0:
+                    return None
+                name = data[position:end].decode("latin-1")
+                position = end + 1
+                if not name:
+                    return None
+                end = find_zero(position)
+                if end < 0:
+                    return None
+                kind = data[position:end].decode("latin-1")
+                position = end + 1
+                if not ensure(position + 4):
+                    return None
+                size = struct.unpack_from("<i", data, position)[0]
+                position += 4
+                if size < 0:
+                    return None
+                if name == "dataWindow" and kind == "box2i" and size == 16:
+                    if not ensure(position + 16):
+                        return None
+                    x_min, y_min, x_max, y_max = struct.unpack_from("<4i", data, position)
+                    return x_max - x_min + 1, y_max - y_min + 1
+                position += size
+                if not ensure(position):
+                    return None
     except OSError:
         return None
-    if len(data) < 8 or struct.unpack_from("<I", data, 0)[0] != EXR_MAGIC:
-        return None
-    position = 8  # the magic and the version flags
-    while position < len(data):
-        end = data.find(b"\0", position)
-        if end < 0:
-            return None
-        name = data[position:end].decode("latin-1")
-        position = end + 1
-        if not name:
-            return None
-        end = data.find(b"\0", position)
-        if end < 0:
-            return None
-        kind = data[position:end].decode("latin-1")
-        position = end + 1
-        if position + 4 > len(data):
-            return None
-        size = struct.unpack_from("<i", data, position)[0]
-        position += 4
-        value = data[position : position + size]
-        position += max(0, size)
-        if name == "dataWindow" and kind == "box2i" and len(value) == 16:
-            x_min, y_min, x_max, y_max = struct.unpack("<4i", value)
-            return x_max - x_min + 1, y_max - y_min + 1
-    return None
 
 
 def label_for_map(name: str) -> str:

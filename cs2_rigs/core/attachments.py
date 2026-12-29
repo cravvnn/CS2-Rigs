@@ -262,7 +262,13 @@ def from_json(rows: list[dict]) -> list[Charm]:
     return [Charm(**row) for row in rows]
 
 
-def load_or_build_catalogue(converter: Converter, package: Path, cache_file: Path) -> list[Charm]:
+def load_or_build_catalogue(
+    converter: Converter,
+    package: Path,
+    cache_file: Path,
+    items_game=None,
+    english=None,
+) -> list[Charm]:
     """Read the charm catalogue from cache_file, or build it from items_game.txt and cache it."""
     try:
         data = json.loads(cache_file.read_text(encoding="utf-8"))
@@ -271,10 +277,15 @@ def load_or_build_catalogue(converter: Converter, package: Path, cache_file: Pat
     except (OSError, ValueError, KeyError, TypeError):
         pass
 
-    with tempfile.TemporaryDirectory() as work_dir:
-        items_game = skins_mod.parse_keyvalues(converter.read_text(package, skins_mod.ITEMS_GAME, Path(work_dir)))
-        english = skins_mod.parse_localisation(converter.read_text(package, skins_mod.ENGLISH, Path(work_dir)))
-    charms = keychain_definitions(items_game, english)
+    parsed_items = items_game() if callable(items_game) else items_game
+    parsed_english = english() if callable(english) else english
+    if parsed_items is None or parsed_english is None:
+        with tempfile.TemporaryDirectory() as work_dir:
+            if parsed_items is None:
+                parsed_items = skins_mod.parse_keyvalues(converter.read_text(package, skins_mod.ITEMS_GAME, Path(work_dir)))
+            if parsed_english is None:
+                parsed_english = skins_mod.parse_localisation(converter.read_text(package, skins_mod.ENGLISH, Path(work_dir)))
+    charms = keychain_definitions(parsed_items, parsed_english)
 
     cache_file.parent.mkdir(parents=True, exist_ok=True)
     tmp = proc.temp_name(cache_file)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -54,13 +55,41 @@ class Session:
     _attachments: dict = field(default_factory=dict)
     _defindexes: object | None = None
     _clip_info: dict = field(default_factory=dict)
+    _census: dict | None = None
+    _census_loaded: bool = False
     _listing: list | None = None
+    _items_game: dict | None = None
+    _english: dict[str, str] | None = None
+    _weapons_cache: list | None = None
+    _agents_cache: list | None = None
+    _weapon_by_key: dict | None = None
+    _agent_by_key: dict | None = None
+    _kit_by_name: dict | None = None
+    _kit_by_id: dict | None = None
+    _sticker_by_id: dict | None = None
+    _sticker_by_name: dict | None = None
+    _sticker_by_material: dict | None = None
+    _charm_by_id: dict | None = None
+    _charm_by_name: dict | None = None
+    _patch_by_name: dict | None = None
 
     def entries(self) -> list:
         """The package's file listing, read once and shared by the lists that need it."""
         if self._listing is None:
             self._listing = self.converter.list_package(self.install.main_package)
         return self._listing
+
+    def _get_items_game(self) -> dict:
+        if self._items_game is None:
+            with tempfile.TemporaryDirectory() as work_dir:
+                text = self.converter.read_text(self.install.main_package, skins_mod.ITEMS_GAME, Path(work_dir))
+            self._items_game = skins_mod.parse_keyvalues(text)
+        return self._items_game
+
+    def _get_english(self) -> dict[str, str]:
+        if self._english is None:
+            self._english = skins_mod.read_english(self.converter, self.install.main_package)
+        return self._english
 
     def _done_with_listing(self) -> None:
         if (
@@ -71,11 +100,17 @@ class Session:
             and self._patches is not None
         ):
             self._listing = None  # the lists are built; the listing is large
+            self._items_game = None
+            self._english = None
 
     def catalog(self) -> dict:
         if self._catalog is None:
             self._catalog = catalog_mod.load_or_build_catalog(
-                self.converter, self.install.main_package, self.cache.catalog_file, self.entries
+                self.converter,
+                self.install.main_package,
+                self.cache.catalog_file,
+                self.entries,
+                english=self._get_english,
             )
             self._done_with_listing()
         return self._catalog
@@ -84,7 +119,12 @@ class Session:
         """Every weapon, knife and glove finish in the game."""
         if self._skins is None:
             self._skins = skins_mod.load_or_build_catalogue(
-                self.converter, self.install.main_package, self.cache.skins_file, self.entries
+                self.converter,
+                self.install.main_package,
+                self.cache.skins_file,
+                self.entries,
+                items_game=self._get_items_game,
+                english=self._get_english,
             )
             self._done_with_listing()
         return self._skins
@@ -93,7 +133,12 @@ class Session:
         """Every weapon sticker in the game, excluding graffiti and agent patches."""
         if self._stickers is None:
             self._stickers = stickers_mod.load_or_build_catalogue(
-                self.converter, self.install.main_package, self.cache.stickers_file, self.entries
+                self.converter,
+                self.install.main_package,
+                self.cache.stickers_file,
+                self.entries,
+                items_game=self._get_items_game,
+                english=self._get_english,
             )
             self._done_with_listing()
         return self._stickers
@@ -102,7 +147,11 @@ class Session:
         """Every CS2 charm, including the highlight reels that reuse a base model."""
         if self._charms is None:
             self._charms = attachments_mod.load_or_build_catalogue(
-                self.converter, self.install.main_package, self.cache.charms_file
+                self.converter,
+                self.install.main_package,
+                self.cache.charms_file,
+                items_game=self._get_items_game,
+                english=self._get_english,
             )
             self._done_with_listing()
         return self._charms
@@ -111,7 +160,12 @@ class Session:
         """Every CS2 agent patch the game can put on an outfit."""
         if self._patches is None:
             self._patches = patches_mod.load_or_build_catalogue(
-                self.converter, self.install.main_package, self.cache.patches_file, self.entries
+                self.converter,
+                self.install.main_package,
+                self.cache.patches_file,
+                self.entries,
+                items_game=self._get_items_game,
+                english=self._get_english,
             )
             self._done_with_listing()
         return self._patches
@@ -120,9 +174,72 @@ class Session:
         """The item defindex table !gen codes use, read from items_game.txt and cached."""
         if self._defindexes is None:
             self._defindexes = loadouts_mod.load_or_build_defindexes(
-                self.converter, self.install.main_package, self.cache.defindexes_file
+                self.converter,
+                self.install.main_package,
+                self.cache.defindexes_file,
+                items_game=self._get_items_game,
             )
         return self._defindexes
+
+    def weapons_list(self) -> list[catalog_mod.Weapon]:
+        if self._weapons_cache is None:
+            self._weapons_cache = catalog_mod.catalog_weapons(self.catalog())
+        return self._weapons_cache
+
+    def agents_list(self) -> list[catalog_mod.Agent]:
+        if self._agents_cache is None:
+            self._agents_cache = catalog_mod.catalog_agents(self.catalog())
+        return self._agents_cache
+
+    def weapon_by_key(self, key: str) -> catalog_mod.Weapon | None:
+        if self._weapon_by_key is None:
+            self._weapon_by_key = {w.key: w for w in self.weapons_list()}
+        return self._weapon_by_key.get(key)
+
+    def agent_by_key(self, key: str) -> catalog_mod.Agent | None:
+        if self._agent_by_key is None:
+            self._agent_by_key = {a.key: a for a in self.agents_list()}
+        return self._agent_by_key.get(key)
+
+    def kit_by_name(self, name: str) -> skins_mod.PaintKit | None:
+        if self._kit_by_name is None:
+            self._kit_by_name = {kit.name: kit for kit in self.skins()}
+        return self._kit_by_name.get(name)
+
+    def kit_by_id(self, kit_id: int) -> skins_mod.PaintKit | None:
+        if self._kit_by_id is None:
+            self._kit_by_id = {kit.id: kit for kit in self.skins()}
+        return self._kit_by_id.get(int(kit_id))
+
+    def sticker_by_id(self, sticker_id: int) -> stickers_mod.StickerKit | None:
+        if self._sticker_by_id is None:
+            self._sticker_by_id = {kit.id: kit for kit in self.stickers()}
+        return self._sticker_by_id.get(int(sticker_id))
+
+    def sticker_by_name(self, name: str) -> stickers_mod.StickerKit | None:
+        if self._sticker_by_name is None:
+            self._sticker_by_name = {kit.name: kit for kit in self.stickers()}
+        return self._sticker_by_name.get(name)
+
+    def sticker_by_material(self, material: str) -> stickers_mod.StickerKit | None:
+        if self._sticker_by_material is None:
+            self._sticker_by_material = {kit.material: kit for kit in self.stickers()}
+        return self._sticker_by_material.get(material)
+
+    def charm_by_id(self, charm_id: int) -> attachments_mod.Charm | None:
+        if self._charm_by_id is None:
+            self._charm_by_id = {charm.id: charm for charm in self.charms()}
+        return self._charm_by_id.get(int(charm_id))
+
+    def charm_by_name(self, name: str) -> attachments_mod.Charm | None:
+        if self._charm_by_name is None:
+            self._charm_by_name = {charm.name: charm for charm in self.charms()}
+        return self._charm_by_name.get(name)
+
+    def patch_by_name(self, name: str) -> patches_mod.PatchKit | None:
+        if self._patch_by_name is None:
+            self._patch_by_name = {patch.name: patch for patch in self.patches()}
+        return self._patch_by_name.get(name)
 
     def model_attachments(self, model_path: str) -> dict[str, attachments_mod.AttachmentPoint]:
         """A weapon's or agent's own attachment points, read once per model and cached on disk."""
@@ -225,8 +342,23 @@ class Session:
         suffix = ".exr" if "_pfm_" in path.rsplit("/", 1)[-1] else ".png"
         return self.converter.export_texture(self.install.main_package, path, self.cache.texture_dir(path, raw=raw), suffix, raw=raw)
 
+    def textures_batch(self, paths: list[str] | tuple[str, ...], raw: bool = False) -> dict[str, Path]:
+        """Convert multiple textures in batched converter runs; returns {original_path: image_file}."""
+        unique = list(dict.fromkeys(str(p) for p in paths))
+        if not unique:
+            return {}
+        norm_map = {orig: orig.replace("\\", "/").removesuffix("_c") + "_c" for orig in unique}
+        exported = self.converter.export_textures_batch(
+            self.install.main_package,
+            list(dict.fromkeys(norm_map.values())),
+            lambda p: self.cache.texture_dir(p, raw=raw),
+            lambda p: ".exr" if "_pfm_" in p.rsplit("/", 1)[-1] else ".png",
+            raw=raw,
+        )
+        return {orig: exported[norm] for orig, norm in norm_map.items()}
+
     def agent(self, key: str) -> catalog_mod.Agent:
-        agent = next((a for a in catalog_mod.catalog_agents(self.catalog()) if a.key == key), None)
+        agent = self.agent_by_key(key)
         if agent is None:
             raise SetupError(f"Agent '{key}' is not in the installed game.")
         return agent
@@ -241,9 +373,11 @@ class Session:
         Read from the clip census when one has been built, otherwise from the clip itself.
         """
         if clip not in self._clip_info:
-            census = clipdata.load_census(self.cache.clip_census_file())
-            if census and clip in census["clips"]:
-                self._clip_info[clip] = census["clips"][clip]
+            if not self._census_loaded:
+                self._census = clipdata.load_census(self.cache.clip_census_file())
+                self._census_loaded = True
+            if self._census and clip in self._census["clips"]:
+                self._clip_info[clip] = self._census["clips"][clip]
             else:
                 lines = self.converter.stream(["-i", str(self.install.main_package), "-f", clip + ".vnmclip_c", "-b", "DATA"], timeout=300)
                 found = dict(clipdata.parse_clip_dump(lines))
@@ -257,6 +391,8 @@ class Session:
         census = clipdata.load_or_build_census(
             self.converter, self.install.main_package, self.catalog().get("clips", []), self.cache.clip_census_file(), progress
         )
+        self._census = census
+        self._census_loaded = True
         self._clip_info.update(census["clips"])
         return census
 

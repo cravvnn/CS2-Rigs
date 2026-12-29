@@ -267,3 +267,21 @@ def test_live_needs_update_hysteresis():
     assert mapcrop.live_needs_update(origin, (12.0, 20.0, 2.0), 25.0, 25.0)
     assert mapcrop.live_needs_update(origin, origin, 25.0, 30.0)
     assert not mapcrop.live_needs_update(origin, origin, 25.0, 25.1)
+
+
+def test_aabb_sphere_mask_matches_scalar_test():
+    import numpy as np
+
+    boxes = [
+        AABB((0.0, 0.0, 0.0), (2.0, 2.0, 2.0)),
+        AABB((10.0, 0.0, 0.0), (12.0, 2.0, 2.0)),
+        AABB((-5.0, -5.0, -5.0), (-3.0, -3.0, -3.0)),
+        AABB((4.0, 0.0, 0.0), (6.0, 2.0, 2.0)),
+    ]
+    arr = np.array([(*b.minimum, *b.maximum) for b in boxes], dtype=np.float32)
+    center = (1.0, 1.0, 1.0)
+    radius = 3.0
+    mask = mapcrop.aabb_sphere_mask(arr, center, radius)
+    expected = [mapcrop.aabb_intersects_sphere(b, center, radius) for b in boxes]
+    assert mask.tolist() == expected
+    assert mapcrop.aabb_sphere_mask(np.empty((0, 6), dtype=np.float32), center, radius).tolist() == []

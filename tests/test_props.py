@@ -172,6 +172,16 @@ def test_a_tiny_led_image_still_builds():
     assert len(pixels) == 8 * 8 * 4
 
 
+def test_c4_led_pixels_array_matches_list_buffer():
+    import numpy as np
+
+    arr = pr.c4_led_pixels_array("7355608", 100, 70)
+    lst = pr.c4_led_pixels("7355608", 100, 70)
+    assert arr.dtype == np.float32
+    assert arr.shape == (100 * 70 * 4,)
+    assert np.array_equal(arr, np.asarray(lst, dtype=np.float32))
+
+
 def test_prop_state_round_trips():
     prop = next(prop for prop in pr.resolve_props(entries()) if prop.key == "c4")
     state = pr.state_for(prop, "12-34")

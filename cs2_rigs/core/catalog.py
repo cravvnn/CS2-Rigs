@@ -180,14 +180,16 @@ def package_entries(converter: Converter, package: Path, entries=None) -> list[P
     return converter.list_package(package)
 
 
-def build_catalog(converter: Converter, package: Path, entries=None) -> dict:
+def build_catalog(converter: Converter, package: Path, entries=None, english=None) -> dict:
     from . import skins as skins_mod  # skins imports this module
 
     entries = package_entries(converter, package, entries)
-    english = skins_mod.read_english(converter, package)
-    agents = agents_from_entries(entries, english)
+    parsed_english = english() if callable(english) else english
+    if parsed_english is None:
+        parsed_english = skins_mod.read_english(converter, package)
+    agents = agents_from_entries(entries, parsed_english)
     clips = clips_from_entries(entries)
-    weapons = weapons_from_entries(entries, english)
+    weapons = weapons_from_entries(entries, parsed_english)
     return {
         "version": CATALOG_VERSION,
         "agents": [asdict(a) for a in agents],
@@ -196,14 +198,20 @@ def build_catalog(converter: Converter, package: Path, entries=None) -> dict:
     }
 
 
-def load_or_build_catalog(converter: Converter, package: Path, cache_file: Path, entries=None) -> dict:
+def load_or_build_catalog(
+    converter: Converter,
+    package: Path,
+    cache_file: Path,
+    entries=None,
+    english=None,
+) -> dict:
     try:
         data = json.loads(cache_file.read_text(encoding="utf-8"))
         if data.get("version") == CATALOG_VERSION:
             return data
     except (OSError, ValueError):
         pass
-    data = build_catalog(converter, package, entries)
+    data = build_catalog(converter, package, entries, english=english)
     cache_file.parent.mkdir(parents=True, exist_ok=True)
     tmp = proc.temp_name(cache_file)
     tmp.write_text(json.dumps(data), encoding="utf-8")

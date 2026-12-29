@@ -32,35 +32,33 @@ ITEM_NAMES = {
 }
 
 _TOKEN = re.compile(
-    r"""
-    (?P<comment>//[^\n]*)
-    | (?P<open>\{)
-    | (?P<close>\})
-    | (?P<string>"(?:[^"\\]|\\.)*")
-    | (?P<bare>[^\s{}"]+)
-    | (?P<quote>")
-    """,
-    re.VERBOSE,
+    r'"([^"\\]*(?:\\.[^"\\]*)*)"[ \t]+"([^"\\]*(?:\\.[^"\\]*)*)"'
+    r'|"([^"\\]*(?:\\.[^"\\]*)*)"'
+    r"|(\{)"
+    r"|(\})"
+    r"|//[^\n]*"
+    r'|([^\s{}"]+)'
+    r'|(")'
 )
 
 _ESCAPES = {"n": "\n", "t": "\t", "r": "\r"}
+_ESCAPE_RE = re.compile(r"\\(.)")
+
+
+def _unescape_match(match: re.Match) -> str:
+    ch = match.group(1)
+    return _ESCAPES.get(ch, ch)
+
+
+def _unescape(body: str) -> str:
+    return _ESCAPE_RE.sub(_unescape_match, body)
 
 
 def _unquote(token: str) -> str:
     body = token[1:-1]
     if "\\" not in body:
         return body
-    parts = []
-    i = 0
-    while i < len(body):
-        char = body[i]
-        if char == "\\" and i + 1 < len(body):
-            i += 1
-            parts.append(_ESCAPES.get(body[i], body[i]))
-        else:
-            parts.append(char)
-        i += 1
-    return "".join(parts)
+    return _unescape(body)
 
 
 def _merge(into: dict, key: str, value) -> None:
@@ -80,36 +78,59 @@ def parse_keyvalues(text: str) -> dict:
     """Parse Valve KeyValues text into nested dicts, merging repeated keys."""
     root: dict = {}
     stack = [root]
+    current = root
     key = None
+    unescape = _unescape
     for match in _TOKEN.finditer(text):
-        kind = match.lastgroup
-        token = match.group()
-        if kind == "comment":
+        idx = match.lastindex
+        if idx is None:
             continue
-        if kind == "quote":
-            raise ValueError(f"unterminated string at offset {match.start()}")
-        if kind == "open":
+        if idx == 2:
+            k, v = match.group(1), match.group(2)
+            if "\\" in k:
+                k = unescape(k)
+            if "\\" in v:
+                v = unescape(v)
+            if key is None:
+                current[k] = v
+            else:
+                current[key] = k
+                key = v
+        elif idx == 3:
+            val = match.group(3)
+            if "\\" in val:
+                val = unescape(val)
+            if key is None:
+                key = val
+            else:
+                current[key] = val
+                key = None
+        elif idx == 4:
             if key is None:
                 raise ValueError(f"block without a key at offset {match.start()}")
-            block = stack[-1].get(key)
-            if not isinstance(block, dict):
+            block = current.get(key)
+            if type(block) is not dict:
                 block = {}
-                _merge(stack[-1], key, block)
+                current[key] = block
             stack.append(block)
+            current = block
             key = None
-        elif kind == "close":
+        elif idx == 5:
             if key is not None:
                 raise ValueError(f"key {key!r} has no value at offset {match.start()}")
             if len(stack) == 1:
                 raise ValueError(f"unbalanced '}}' at offset {match.start()}")
             stack.pop()
-        else:
-            value = _unquote(token) if kind == "string" else token
+            current = stack[-1]
+        elif idx == 6:
+            val = match.group(6)
             if key is None:
-                key = value
+                key = val
             else:
-                _merge(stack[-1], key, value)
+                current[key] = val
                 key = None
+        else:
+            raise ValueError(f"unterminated string at offset {match.start()}")
     if key is not None:
         raise ValueError(f"key {key!r} has no value at end of text")
     if len(stack) != 1:
@@ -296,11 +317,18 @@ def from_json(data: list[dict]) -> list[PaintKit]:
     ]
 
 
-def load_or_build_catalogue(converter: Converter, package: Path, cache_file: Path, entries=None) -> list[PaintKit]:
+def load_or_build_catalogue(
+    converter: Converter,
+    package: Path,
+    cache_file: Path,
+    entries=None,
+    items_game=None,
+    english=None,
+) -> list[PaintKit]:
     """Every paint kit in the installed game, read once and then kept in `cache_file`.
 
-    `entries` may be the package's listing, or a function that reads it, so the
-    listing can be shared with the catalogue.
+    `entries`, `items_game`, and `english` may be pre-parsed objects or callables
+    that return them, so they can be shared across catalogues.
     """
     try:
         data = json.loads(cache_file.read_text(encoding="utf-8"))
@@ -308,11 +336,16 @@ def load_or_build_catalogue(converter: Converter, package: Path, cache_file: Pat
             return from_json(data["kits"])
     except (OSError, ValueError, KeyError, TypeError):
         pass
-    with tempfile.TemporaryDirectory() as work_dir:
-        items_game = parse_keyvalues(converter.read_text(package, ITEMS_GAME, Path(work_dir)))
-        english = parse_localisation(converter.read_text(package, ENGLISH, Path(work_dir)))
+    parsed_items = items_game() if callable(items_game) else items_game
+    parsed_english = english() if callable(english) else english
+    if parsed_items is None or parsed_english is None:
+        with tempfile.TemporaryDirectory() as work_dir:
+            if parsed_items is None:
+                parsed_items = parse_keyvalues(converter.read_text(package, ITEMS_GAME, Path(work_dir)))
+            if parsed_english is None:
+                parsed_english = parse_localisation(converter.read_text(package, ENGLISH, Path(work_dir)))
     icons = [entry.path for entry in package_entries(converter, package, entries)]
-    kits = paint_kits(items_game, english, icons)
+    kits = paint_kits(parsed_items, parsed_english, icons)
     cache_file.parent.mkdir(parents=True, exist_ok=True)
     tmp = proc.temp_name(cache_file)
     tmp.write_text(json.dumps({"version": CATALOGUE_VERSION, "kits": to_json(kits)}), encoding="utf-8")

@@ -13,6 +13,8 @@ import struct
 import threading
 from pathlib import Path
 
+import numpy as np
+
 from . import proc
 
 Matrix4 = list[list[float]]
@@ -200,16 +202,41 @@ def strip_to_skeleton(source: Path, target: Path) -> Path:
     return target
 
 
-def read_floats(document: dict, binary: bytes, accessor_index: int) -> list[tuple[float, ...]]:
-    """One float accessor as a list of tuples, one per element."""
+def _read_float_array(document: dict, binary: bytes, accessor_index: int) -> np.ndarray:
+    """One float accessor as a (count, width) float32 NumPy array."""
     accessor = document["accessors"][accessor_index]
     if accessor.get("componentType") != _FLOAT:
         raise ValueError("only float accessors are read")
     width = _COMPONENTS[accessor["type"]]
+    count = int(accessor["count"])
+    if count == 0:
+        return np.empty((0, width), dtype="<f4")
     view = document["bufferViews"][accessor["bufferView"]]
     start = view.get("byteOffset", 0) + accessor.get("byteOffset", 0)
     stride = view.get("byteStride") or 4 * width
-    return [struct.unpack_from(f"<{width}f", binary, start + i * stride) for i in range(accessor["count"])]
+    if stride == 4 * width:
+        return np.frombuffer(binary, dtype="<f4", count=count * width, offset=start).reshape(count, width)
+    raw = np.frombuffer(binary, dtype=np.uint8, count=(count - 1) * stride + 4 * width, offset=start)
+    return np.lib.stride_tricks.as_strided(raw, shape=(count, 4 * width), strides=(stride, 1)).copy().view("<f4").reshape(count, width)
+
+
+def _continuous_rotations_array(arr: np.ndarray) -> np.ndarray:
+    """Vectorized sign-continuity pass on a (N, width) quaternion array."""
+    if len(arr) <= 1:
+        return arr
+    dots = np.einsum("ij,ij->i", arr[:-1], arr[1:], dtype=np.float64)
+    flips = (np.cumsum(dots < 0.0) & 1).astype(bool)
+    if not np.any(flips):
+        return arr
+    out = arr.copy()
+    out[1:][flips] = -out[1:][flips]
+    return out
+
+
+def read_floats(document: dict, binary: bytes, accessor_index: int) -> list[tuple[float, ...]]:
+    """One float accessor as a list of tuples, one per element."""
+    arr = _read_float_array(document, binary, accessor_index)
+    return [tuple(row) for row in arr.tolist()]
 
 
 def continuous_rotations(keys: list[tuple[float, ...]]) -> list[tuple[float, ...]]:
@@ -218,12 +245,11 @@ def continuous_rotations(keys: list[tuple[float, ...]]) -> list[tuple[float, ...
     q and -q are the same rotation, but interpolating between keys of opposite sign
     spins the long way round.
     """
-    result = []
-    for key in keys:
-        if result and sum(a * b for a, b in zip(result[-1], key)) < 0:
-            key = tuple(-v for v in key)
-        result.append(key)
-    return result
+    if len(keys) <= 1:
+        return list(keys)
+    arr = np.asarray(keys, dtype=np.float64)
+    out = _continuous_rotations_array(arr)
+    return [tuple(row) for row in out.tolist()]
 
 
 def animation_names(document: dict) -> list[str]:
@@ -298,14 +324,23 @@ def graft_animation(rig: Path, clip: Path, out: Path, name: str, below: str = ""
         if (accessor_index, rotation) in copied:
             return copied[(accessor_index, rotation)]
         source = clip_document["accessors"][accessor_index]
-        values = read_floats(clip_document, clip_binary, accessor_index)
-        if rotation:
-            values = continuous_rotations(values)
+        if source.get("componentType") != _FLOAT:
+            raise ValueError("only float accessors are read")
         width = _COMPONENTS[source["type"]]
-        packed = struct.pack(f"<{len(values) * width}f", *(v for value in values for v in value))
+        count = int(source["count"])
+        view = clip_document["bufferViews"][source["bufferView"]]
+        start = view.get("byteOffset", 0) + source.get("byteOffset", 0)
+        stride = view.get("byteStride") or 4 * width
+        if not rotation and stride == 4 * width:
+            packed = clip_binary[start : start + count * 4 * width]
+        else:
+            arr = _read_float_array(clip_document, clip_binary, accessor_index)
+            if rotation:
+                arr = _continuous_rotations_array(arr)
+            packed = np.ascontiguousarray(arr, dtype="<f4").tobytes()
         views.append({"buffer": 0, "byteOffset": len(data), "byteLength": len(packed)})
         data.extend(packed)
-        accessor = {"bufferView": len(views) - 1, "componentType": _FLOAT, "count": len(values), "type": source["type"]}
+        accessor = {"bufferView": len(views) - 1, "componentType": _FLOAT, "count": count, "type": source["type"]}
         if "min" in source and "max" in source and not rotation:
             accessor["min"], accessor["max"] = source["min"], source["max"]
         accessors.append(accessor)

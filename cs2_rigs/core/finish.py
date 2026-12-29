@@ -91,84 +91,189 @@ class UniformRandomStream:
         return _f32(fl * _f32(high - low) + _f32(low))
 
 _TOKEN = re.compile(
-    r"""
-    \s*(?:
-      (?P<blob>\#\[[^\]]*\])
-    | (?P<triple>\"\"\"(?:[^\"]|\"(?!\"\"))*\"\"\")
-    | (?P<punct>[{}\[\],=])
-    | (?:(?P<prefix>[A-Za-z_]+):)?"(?P<string>(?:[^"\\]|\\.)*)"
-    | (?P<word>[^\s{}\[\],="]+)
-    )
-    """,
-    re.VERBOSE,
+    r'\s*(?:'
+    r'([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:[A-Za-z_]+:)?(?!"")"([^"\\]*(?:\\.[^"\\]*)*)"'
+    r'|([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\s{}\[\],="#]+)'
+    r'|([{}\[\],=])'
+    r'|#\[[^\]]*\]'
+    r'|"""([^"]*(?:"(?!"")[^"]*)*)"""'
+    r'|(?:[A-Za-z_]+:)?"([^"\\]*(?:\\.[^"\\]*)*)"'
+    r'|([^\s{}\[\],="]+)'
+    r')'
 )
+
+_NUM_START = frozenset("0123456789-+")
 
 
 def parse_kv3(text: str):
     """Parse the text form of KeyValues3 the converter prints into dicts, lists and scalars."""
-    tokens = []
+    # Modes:
+    # 0 = ROOT, 1 = DICT_KEY, 2 = DICT_EQ, 3 = DICT_VAL,
+    # 4 = DICT_SEP, 5 = LIST_ITEM, 6 = LIST_SEP, 7 = DONE
+    mode = 0
+    root = None
+    stack: list = []
+    current = None
+    pending_key = ""
     position = 0
+    scalar = _scalar
+    num_start = _NUM_START
+
     for match in _TOKEN.finditer(text):
-        if text[position:match.start()].strip():
+        if match.start() != position:
             raise ValueError(f"unreadable KeyValues3 text at offset {position}")
         position = match.end()
-        kind = match.lastgroup
-        if kind == "blob":
-            tokens.append(("value", None))
-        elif kind == "triple":
-            tokens.append(("value", match.group("triple")[3:-3]))
-        elif kind == "punct":
-            tokens.append((match.group("punct"), None))
-        elif kind == "string":
-            tokens.append(("value", match.group("string").replace('\\"', '"').replace("\\\\", "\\")))
+        idx = match.lastindex
+
+        if idx == 2:
+            if mode != 1 and mode != 4:
+                raise ValueError(f"unexpected assignment at offset {match.start()}")
+            s = match.group(2)
+            current[match.group(1)] = s.replace('\\"', '"').replace("\\\\", "\\") if "\\" in s else s
+            mode = 4
+            continue
+
+        if idx == 4:
+            if mode != 1 and mode != 4:
+                raise ValueError(f"unexpected assignment at offset {match.start()}")
+            w = match.group(4)
+            c0 = w[0]
+            if c0 in num_start:
+                val = scalar(w)
+            elif w == "true":
+                val = True
+            elif w == "false":
+                val = False
+            elif w == "null":
+                val = None
+            else:
+                val = w
+            current[match.group(3)] = val
+            mode = 4
+            continue
+
+        if idx == 5:
+            punct = match.group(5)
+            if punct == "=":
+                if mode != 2:
+                    raise ValueError(f"unexpected '=' at offset {match.start()}")
+                mode = 3
+                continue
+            if punct == ",":
+                if mode == 4:
+                    mode = 1
+                    continue
+                if mode == 6:
+                    mode = 5
+                    continue
+                raise ValueError(f"unexpected ',' at offset {match.start()}")
+            if punct == "}":
+                if mode != 1 and mode != 4:
+                    raise ValueError(f"unexpected '}}' at offset {match.start()}")
+                stack.pop()
+                if stack:
+                    current = stack[-1]
+                    mode = 4 if type(current) is dict else 6
+                else:
+                    current = None
+                    mode = 7
+                continue
+            if punct == "]":
+                if mode != 5 and mode != 6:
+                    raise ValueError(f"unexpected ']' at offset {match.start()}")
+                stack.pop()
+                if stack:
+                    current = stack[-1]
+                    mode = 4 if type(current) is dict else 6
+                else:
+                    current = None
+                    mode = 7
+                continue
+            if punct == "{":
+                container: dict | list = {}
+                next_mode = 1
+            else:
+                container = []
+                next_mode = 5
+            if mode == 3:
+                current[pending_key] = container
+            elif mode == 5 or mode == 6:
+                current.append(container)
+            elif mode == 0:
+                root = container
+            else:
+                raise ValueError(f"unexpected '{punct}' at offset {match.start()}")
+            stack.append(container)
+            current = container
+            mode = next_mode
+            continue
+
+        if mode == 1 or mode == 4:
+            if idx == 8:
+                pending_key = match.group(8)
+            elif idx == 7:
+                s = match.group(7)
+                pending_key = s.replace('\\"', '"').replace("\\\\", "\\") if "\\" in s else s
+            elif idx == 6:
+                pending_key = match.group(6)
+            else:
+                pending_key = "None"
+            mode = 2
+            continue
+
+        if idx == 7:
+            s = match.group(7)
+            val = s.replace('\\"', '"').replace("\\\\", "\\") if "\\" in s else s
+        elif idx == 8:
+            w = match.group(8)
+            c0 = w[0]
+            if c0 in num_start:
+                val = scalar(w)
+            elif w == "true":
+                val = True
+            elif w == "false":
+                val = False
+            elif w == "null":
+                val = None
+            else:
+                val = w
+        elif idx == 6:
+            val = match.group(6)
         else:
-            tokens.append(("value", _scalar(match.group("word"))))
-    if text[position:].strip():
+            val = None
+
+        if mode == 3:
+            current[pending_key] = val
+            mode = 4
+        elif mode == 5 or mode == 6:
+            current.append(val)
+            mode = 6
+        elif mode == 0:
+            root = val
+            mode = 7
+        else:
+            raise ValueError(f"expected '=' at offset {match.start()}")
+
+    if position < len(text) and text[position:].strip():
         raise ValueError(f"unreadable KeyValues3 text at offset {position}")
-
-    def value(i):
-        kind, payload = tokens[i]
-        if kind == "{":
-            out = {}
-            i += 1
-            while tokens[i][0] != "}":
-                key = tokens[i][1]
-                if tokens[i][0] != "value" or tokens[i + 1][0] != "=":
-                    raise ValueError(f"expected 'key =' near token {i}")
-                out[str(key)], i = value(i + 2)
-                if tokens[i][0] == ",":
-                    i += 1
-            return out, i + 1
-        if kind == "[":
-            out = []
-            i += 1
-            while tokens[i][0] != "]":
-                item, i = value(i)
-                out.append(item)
-                if tokens[i][0] == ",":
-                    i += 1
-            return out, i + 1
-        if kind == "value":
-            return payload, i + 1
-        raise ValueError(f"unexpected '{kind}' near token {i}")
-
-    try:
-        parsed, _ = value(0)
-    except IndexError as exc:
-        raise ValueError("KeyValues3 text ends early") from exc
-    return parsed
+    if mode != 7:
+        raise ValueError("KeyValues3 text ends early")
+    return root
 
 
 @functools.lru_cache(maxsize=8192)
 def _scalar(word: str):
-    if word in ("true", "false"):
-        return word == "true"
+    if word == "true":
+        return True
+    if word == "false":
+        return False
     if word == "null":
         return None
-    try:
-        return int(word)
-    except ValueError:
-        pass
+    if "." not in word and "e" not in word and "E" not in word:
+        try:
+            return int(word)
+        except ValueError:
+            return word
     try:
         return float(word)
     except ValueError:

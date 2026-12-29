@@ -38,6 +38,8 @@ import json
 import math
 from dataclasses import dataclass
 
+import numpy as np
+
 MIN_RADIUS = 5.0  # metres
 MAX_RADIUS = 150.0  # metres
 DEFAULT_RADIUS = 25.0  # metres
@@ -132,18 +134,38 @@ def crop_volume(center, radius: float) -> AABB:
 
 def box_distance(box: AABB, point) -> float:
     """The distance from a point to the nearest point of a box; 0 when inside."""
-    total = 0.0
-    for axis in range(3):
-        if point[axis] < box.minimum[axis]:
-            total += (box.minimum[axis] - point[axis]) ** 2
-        elif point[axis] > box.maximum[axis]:
-            total += (point[axis] - box.maximum[axis]) ** 2
-    return math.sqrt(total)
+    px, py, pz = point[0], point[1], point[2]
+    lo = box.minimum
+    hi = box.maximum
+    dx = lo[0] - px if px < lo[0] else (px - hi[0] if px > hi[0] else 0.0)
+    dy = lo[1] - py if py < lo[1] else (py - hi[1] if py > hi[1] else 0.0)
+    dz = lo[2] - pz if pz < lo[2] else (pz - hi[2] if pz > hi[2] else 0.0)
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
 
 
 def aabb_intersects_sphere(box: AABB, center, radius: float) -> bool:
     """Whether a box and a sphere share any space, touching included."""
-    return box_distance(box, tuple(float(value) for value in center[:3])) <= max(0.0, float(radius))
+    r = float(radius)
+    if r < 0.0:
+        r = 0.0
+    cx, cy, cz = center[0], center[1], center[2]
+    lo = box.minimum
+    hi = box.maximum
+    dx = lo[0] - cx if cx < lo[0] else (cx - hi[0] if cx > hi[0] else 0.0)
+    dy = lo[1] - cy if cy < lo[1] else (cy - hi[1] if cy > hi[1] else 0.0)
+    dz = lo[2] - cz if cz < lo[2] else (cz - hi[2] if cz > hi[2] else 0.0)
+    return dx * dx + dy * dy + dz * dz <= r * r
+
+
+def aabb_sphere_mask(mins_maxs_f32: np.ndarray, center, radius: float) -> np.ndarray:
+    """Vectorized sphere-intersection test for an (N, 6) float32 array of [min_xyz, max_xyz]."""
+    arr = np.asarray(mins_maxs_f32, dtype=np.float32)
+    if arr.size == 0:
+        return np.zeros((0,), dtype=bool)
+    r = max(0.0, float(radius))
+    c = np.array((float(center[0]), float(center[1]), float(center[2])), dtype=np.float32)
+    delta = np.maximum(np.float32(0.0), np.maximum(arr[:, :3] - c, c - arr[:, 3:6]))
+    return np.sum(delta * delta, axis=1) <= np.float32(r * r)
 
 
 def aabb_intersects_box(a: AABB, b: AABB) -> bool:

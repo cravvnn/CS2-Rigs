@@ -258,6 +258,8 @@ def load_or_build_catalogue(
     package: Path,
     cache_file: Path,
     entries=None,
+    items_game=None,
+    english=None,
 ) -> list[StickerKit]:
     """Read weapon stickers from cache_file, or build from items_game.txt and cache."""
     try:
@@ -267,11 +269,16 @@ def load_or_build_catalogue(
     except (OSError, ValueError, KeyError, TypeError):
         pass
 
-    with tempfile.TemporaryDirectory() as work_dir:
-        items_game = skins_mod.parse_keyvalues(converter.read_text(package, skins_mod.ITEMS_GAME, Path(work_dir)))
-        english = skins_mod.parse_localisation(converter.read_text(package, skins_mod.ENGLISH, Path(work_dir)))
+    parsed_items = items_game() if callable(items_game) else items_game
+    parsed_english = english() if callable(english) else english
+    if parsed_items is None or parsed_english is None:
+        with tempfile.TemporaryDirectory() as work_dir:
+            if parsed_items is None:
+                parsed_items = skins_mod.parse_keyvalues(converter.read_text(package, skins_mod.ITEMS_GAME, Path(work_dir)))
+            if parsed_english is None:
+                parsed_english = skins_mod.parse_localisation(converter.read_text(package, skins_mod.ENGLISH, Path(work_dir)))
     paths = [entry.path for entry in package_entries(converter, package, entries)]
-    kits = sticker_kits(items_game, english, paths)
+    kits = sticker_kits(parsed_items, parsed_english, paths)
 
     cache_file.parent.mkdir(parents=True, exist_ok=True)
     tmp = proc.temp_name(cache_file)

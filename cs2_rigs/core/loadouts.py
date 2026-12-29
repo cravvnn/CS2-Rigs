@@ -179,7 +179,12 @@ def defindexes_from_json(rows: list[dict]) -> DefindexTable:
     )
 
 
-def load_or_build_defindexes(converter: Converter, package: Path, cache_file: Path) -> DefindexTable:
+def load_or_build_defindexes(
+    converter: Converter,
+    package: Path,
+    cache_file: Path,
+    items_game=None,
+) -> DefindexTable:
     """Read the defindex table from cache_file, or parse items_game.txt and cache it."""
     try:
         data = json.loads(cache_file.read_text(encoding="utf-8"))
@@ -188,10 +193,12 @@ def load_or_build_defindexes(converter: Converter, package: Path, cache_file: Pa
     except (OSError, ValueError, KeyError, TypeError):
         pass
 
-    with tempfile.TemporaryDirectory() as work_dir:
-        text = converter.read_text(package, skins_mod.ITEMS_GAME, Path(work_dir))
-        items_game = skins_mod.parse_keyvalues(text)
-    table = parse_defindexes(items_game)
+    parsed_items = items_game() if callable(items_game) else items_game
+    if parsed_items is None:
+        with tempfile.TemporaryDirectory() as work_dir:
+            text = converter.read_text(package, skins_mod.ITEMS_GAME, Path(work_dir))
+            parsed_items = skins_mod.parse_keyvalues(text)
+    table = parse_defindexes(parsed_items)
 
     cache_file.parent.mkdir(parents=True, exist_ok=True)
     tmp = proc.temp_name(cache_file)

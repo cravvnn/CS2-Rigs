@@ -15,10 +15,10 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
-from . import proc
+from . import proc, vpk
+from .vpk import PackageEntry
 
 CLI_NAME = "Source2Viewer-CLI.exe" if sys.platform == "win32" else "Source2Viewer-CLI"
 ENV_CLI = "CS2RIG_S2V_CLI"
@@ -38,12 +38,6 @@ def failure_message(what: str, output: str, lines: int = 8) -> str:
     if not tail:
         return f"{what}, without saying why."
     return f"{what}: {tail[-1]}" + ("\n" + "\n".join(tail[:-1]) if len(tail) > 1 else "")
-
-
-@dataclass(frozen=True)
-class PackageEntry:
-    path: str
-    size: int
 
 
 def find_cli(override: str | os.PathLike | None = None) -> Path | None:
@@ -184,6 +178,12 @@ class Converter:
         return stdout or ""
 
     def list_package(self, package: Path, path_filter: str = "", extensions: str = "") -> list[PackageEntry]:
+        pkg = Path(package)
+        if vpk.is_vpk(pkg):
+            try:
+                return vpk.list_entries(pkg, path_filter=path_filter, extensions=extensions)
+            except (vpk.VpkError, OSError):
+                pass
         args = ["-i", str(package), "--vpk_list"]
         if path_filter:
             args += ["-f", path_filter]
@@ -193,6 +193,12 @@ class Converter:
 
     def read_text(self, package: Path, path: str, work_dir: Path) -> str:
         """The contents of one plain text file inside a package."""
+        pkg = Path(package)
+        if vpk.is_vpk(pkg):
+            try:
+                return vpk.read_text(pkg, path)
+            except (vpk.VpkError, OSError):
+                pass
         self._run(["-i", str(package), "-o", str(work_dir), "-f", path], timeout=300)
         try:
             return (work_dir / path).read_text(encoding="utf-8-sig", errors="replace")
@@ -251,7 +257,22 @@ class Converter:
 
     def export_clip_folder(self, package: Path, folder: str, out_dir: Path, compose_additive: bool = False) -> None:
         """Export every clip under a folder in one run, much faster than one run per clip."""
-        args = ["-i", str(package), "-o", str(out_dir), "-d", "-f", folder.rstrip("/") + "/", "-e", "vnmclip_c", "--gltf_export_format", "glb"]
+        n_threads = min(8, os.cpu_count() or 4)
+        args = [
+            "-i",
+            str(package),
+            "-o",
+            str(out_dir),
+            "-d",
+            "-f",
+            folder.rstrip("/") + "/",
+            "-e",
+            "vnmclip_c",
+            "--threads",
+            str(n_threads),
+            "--gltf_export_format",
+            "glb",
+        ]
         if compose_additive:
             args.append("--gltf_compose_additive")
         self._run(args, timeout=EXPORT_TIMEOUT)
@@ -334,6 +355,99 @@ class Converter:
         """
         options = ["--texture_decode_flags", "none"] if raw else []
         return self._convert(package, path, out_dir, suffix, options)
+
+    def export_textures_batch(
+        self,
+        package: Path,
+        paths: list[str] | tuple[str, ...],
+        out_dir_fn,
+        suffix_fn,
+        raw: bool = False,
+        threads: int | None = None,
+    ) -> dict[str, Path]:
+        """Convert multiple textures in batched multi-threaded converter runs.
+
+        Already-cached textures are returned immediately without starting the
+        converter. Uncached textures are grouped into chunks safe for Windows
+        command-line limits, decoded into a staging folder, and moved atomically
+        into each texture's own cache directory.
+        """
+        unique = list(dict.fromkeys(paths))
+        results: dict[str, Path] = {}
+        missing: list[tuple[str, Path, str, Path]] = []
+        for path in unique:
+            out_dir = Path(out_dir_fn(path))
+            suffix = suffix_fn(path)
+            target = exported_path(out_dir, path, suffix)
+            if target.is_file():
+                results[path] = target
+                continue
+            if sys.platform == "win32" and len(str(target)) > WINDOWS_MAX_PATH:
+                raise ConverterError(_too_long(target))
+            missing.append((path, out_dir, suffix, target))
+
+        if not missing:
+            return results
+        if len(missing) == 1:
+            path, out_dir, suffix, _target = missing[0]
+            results[path] = self.export_texture(package, path, out_dir, suffix, raw=raw)
+            return results
+
+        n_threads = threads if threads is not None else min(8, os.cpu_count() or 4)
+        chunks: list[list[tuple[str, Path, str, Path]]] = []
+        current: list[tuple[str, Path, str, Path]] = []
+        current_len = 0
+        for item in missing:
+            item_len = len(item[0]) + (1 if current else 0)
+            if current and current_len + item_len > 4000:
+                chunks.append(current)
+                current = [item]
+                current_len = len(item[0])
+            else:
+                current.append(item)
+                current_len += item_len
+        if current:
+            chunks.append(current)
+
+        for chunk in chunks:
+            parent = chunk[0][1].parent
+            staging = parent / proc.staging_name(STAGING_PREFIX)
+            try:
+                parent.mkdir(parents=True, exist_ok=True)
+                _remove_abandoned(parent)
+                shutil.rmtree(staging, ignore_errors=True)
+                staging.mkdir()
+                args = [
+                    "-i",
+                    str(package),
+                    "-o",
+                    str(staging),
+                    "-d",
+                    "-f",
+                    ",".join(item[0] for item in chunk),
+                    "--threads",
+                    str(n_threads),
+                ]
+                if raw:
+                    args += ["--texture_decode_flags", "none"]
+                self._run(args, timeout=EXPORT_TIMEOUT)
+                for path, _out_dir, suffix, target in chunk:
+                    staged = exported_path(staging, path, suffix)
+                    if not staged.is_file():
+                        raise ConverterError(_missing_output(target, path, package))
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        proc.replace_file(staged, target)
+                    except OSError:
+                        if not target.is_file():
+                            raise
+                    results[path] = target
+            except OSError as exc:
+                raise ConverterError(f"Could not store the converted files in {parent}: {exc}") from exc
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
+
+        return results
 
     def export_texture_slices(
         self,

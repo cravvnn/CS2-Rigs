@@ -13,6 +13,8 @@ import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+import numpy as np
+
 from . import proc
 from .converter import Converter, PackageEntry
 
@@ -245,19 +247,12 @@ def c4_led_rows(text: str | int) -> list[str]:
     return rows
 
 
-def c4_led_pixels(text: str | int, width: int = C4_LED_WIDTH, height: int = C4_LED_HEIGHT) -> list[float]:
-    """The LED image as Blender wants it: RGBA floats, bottom row first.
-
-    Each lit dot of the 5x7 glyphs becomes a square block of red, with a dim
-    neighbour around it so the digits pick up a little bloom in a render.
-    """
-    width = max(8, int(width))
-    height = max(8, int(height))
-    pixels = list(C4_LED_OFF) * (width * height)
+def _c4_led_state(text: str | int, width: int, height: int) -> np.ndarray | None:
+    """Per-pixel LED state grid (0 = off, 1 = glow, 2 = lit), bottom row first."""
     rows = c4_led_rows(text)
     columns = len(rows[0]) if rows else 0
     if not columns:
-        return pixels
+        return None
 
     # Fill as much of the panel as the glyphs allow, keeping the digits' shape.
     dot = max(1, int(height * 0.86) // 7)
@@ -268,30 +263,90 @@ def c4_led_pixels(text: str | int, width: int = C4_LED_WIDTH, height: int = C4_L
     left = (width - glyph_width) // 2
     bottom = (height - glyph_height) // 2
 
-    def put(x: int, y: int) -> None:
-        if 0 <= x < width and 0 <= y < height:
-            index = (y * width + x) * 4
-            pixels[index:index + 4] = list(C4_LED_COLOR)
+    # Build the 7 x columns bitmap flipped vertically (row 0 is top -> highest y).
+    glyph = np.array([[bit == "1" for bit in line] for line in reversed(rows)], dtype=bool)
+    upsampled = np.repeat(np.repeat(glyph, dot, axis=0), dot, axis=1)
 
-    for row_index, line in enumerate(rows):
-        for column_index, bit in enumerate(line):
-            if bit != "1":
-                continue
-            base_x = left + column_index * dot
-            base_y = bottom + (6 - row_index) * dot
-            for y in range(base_y, base_y + dot):
-                for x in range(base_x, base_x + dot):
-                    put(x, y)
-            # A dim ring gives the LED a little spill, as a real display has.
-            for y in range(base_y - 1, base_y + dot + 1):
-                for x in range(base_x - 1, base_x + dot + 1):
-                    if not (0 <= x < width and 0 <= y < height):
-                        continue
-                    if base_x <= x < base_x + dot and base_y <= y < base_y + dot:
-                        continue
-                    index = (y * width + x) * 4
-                    if pixels[index] < C4_LED_GLOW[0]:
-                        pixels[index:index + 4] = list(C4_LED_GLOW)
+    lit = np.zeros((height, width), dtype=bool)
+    src_y0 = max(0, -bottom)
+    src_x0 = max(0, -left)
+    dst_y0 = max(0, bottom)
+    dst_x0 = max(0, left)
+    copy_h = min(glyph_height - src_y0, height - dst_y0)
+    copy_w = min(glyph_width - src_x0, width - dst_x0)
+    if copy_h > 0 and copy_w > 0:
+        lit[dst_y0 : dst_y0 + copy_h, dst_x0 : dst_x0 + copy_w] = upsampled[
+            src_y0 : src_y0 + copy_h, src_x0 : src_x0 + copy_w
+        ]
+
+    # A dim 1-pixel ring around every lit dot gives the LED a little spill.
+    padded = np.zeros((height + 2, width + 2), dtype=bool)
+    padded[1:-1, 1:-1] = lit
+    dilated = (
+        padded[:-2, :-2]
+        | padded[:-2, 1:-1]
+        | padded[:-2, 2:]
+        | padded[1:-1, :-2]
+        | padded[1:-1, 2:]
+        | padded[2:, :-2]
+        | padded[2:, 1:-1]
+        | padded[2:, 2:]
+    )
+    # 0 = off, 1 = glow, 2 = lit
+    state = dilated.astype(np.uint8)
+    state[lit] = 2
+    return state
+
+
+def c4_led_pixels_array(text: str | int, width: int = C4_LED_WIDTH, height: int = C4_LED_HEIGHT) -> np.ndarray:
+    """Flat float32 RGBA pixel buffer for Blender's `Image.pixels.foreach_set`, bottom row first."""
+    width = max(8, int(width))
+    height = max(8, int(height))
+    state = _c4_led_state(text, width, height)
+    if state is None:
+        return np.tile(np.asarray(C4_LED_OFF, dtype=np.float32), width * height)
+    palette = np.asarray((C4_LED_OFF, C4_LED_GLOW, C4_LED_COLOR), dtype=np.float32)
+    return palette[state].ravel()
+
+
+def c4_led_pixels(text: str | int, width: int = C4_LED_WIDTH, height: int = C4_LED_HEIGHT) -> list[float]:
+    """The LED image as Blender wants it: RGBA floats, bottom row first.
+
+    Each lit dot of the 5x7 glyphs becomes a square block of red, with a dim
+    neighbour around it so the digits pick up a little bloom in a render.
+    """
+    width = max(8, int(width))
+    height = max(8, int(height))
+    state = _c4_led_state(text, width, height)
+    if state is None:
+        return list(C4_LED_OFF) * (width * height)
+
+    off_c = list(C4_LED_OFF)
+    glow_c = list(C4_LED_GLOW)
+    lit_c = list(C4_LED_COLOR)
+    off_row = off_c * width
+    colors = (off_c, glow_c, lit_c)
+
+    row_cache: dict[bytes, list[float]] = {}
+    pixels: list[float] = []
+    extend = pixels.extend
+    for y in range(height):
+        row = state[y]
+        key = row.tobytes()
+        cached = row_cache.get(key)
+        if cached is None:
+            if not row.any():
+                cached = off_row
+            else:
+                changes = np.flatnonzero(row[1:] != row[:-1]) + 1
+                bounds = [0, *changes.tolist(), width]
+                vals = row[bounds[:-1]].tolist()
+                cached = []
+                cext = cached.extend
+                for start, end, val in zip(bounds, bounds[1:], vals):
+                    cext(colors[val] * (end - start))
+            row_cache[key] = cached
+        extend(cached)
     return pixels
 
 
