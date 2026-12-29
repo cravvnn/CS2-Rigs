@@ -26,6 +26,9 @@ REAL_MODELS = [
     "weapons/models/taser/weapon_pist_taser_mag.vmdl_c",
     "models/chicken/chicken.vmdl_c",
     "models/chicken/chicken_polish.vmdl_c",
+    "models/chicken/chicken_silkie.vmdl_c",
+    "models/chicken/chick.vmdl_c",
+    "models/chicken/chicken_roasted.vmdl_c",
     "models/chicken/egg_pristine.vmdl_c",
     "models/props/cs_italy/dead_chicken.vmdl_c",
     "weapons/models/c4/materials/weapon_c4.vmat_c",
@@ -58,6 +61,11 @@ def test_every_utility_the_panel_offers_is_specified():
         "defuser_multimeter",
         "taser",
         "chicken",
+        "chicken_polish",
+        "chicken_silkie",
+        "chick",
+        "chicken_roasted",
+        "chicken_egg",
     )
 
 
@@ -74,6 +82,11 @@ def test_the_real_package_paths_are_found():
         "defuser_multimeter": "weapons/models/c4/defuse_multimeter.vmdl_c",
         "taser": "weapons/models/taser/weapon_pist_taser.vmdl_c",
         "chicken": "models/chicken/chicken.vmdl_c",
+        "chicken_polish": "models/chicken/chicken_polish.vmdl_c",
+        "chicken_silkie": "models/chicken/chicken_silkie.vmdl_c",
+        "chick": "models/chicken/chick.vmdl_c",
+        "chicken_roasted": "models/chicken/chicken_roasted.vmdl_c",
+        "chicken_egg": "models/chicken/egg_pristine.vmdl_c",
     }
 
 

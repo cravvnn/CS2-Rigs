@@ -16,6 +16,7 @@ from . import fp_rig
 from . import rig
 from .core import catalog as catalog_mod
 from .core import clipdata
+from .core import eyewear as eyewear_core
 from .core import eyes as eyes_core
 from .core import glb as glb_mod
 from .core import targets
@@ -70,6 +71,16 @@ SCOPE_LENS_BASE_REFLECTION = 0.08
 SCOPE_LENS_NODE_NAMES = ("Scope Lens Tint", "Scope Lens Reflection", "Scope Lens Fresnel", "Scope Lens Glass")
 SKIN_ROUGHNESS_FLOOR = 0.88  # matte skin: no mirror-like rim light through the face
 ROUGHNESS_CLAMP_NODE = "CS2Rig Skin Roughness"
+ROUGHNESS_ADJUST_NODE = "CS2Rig Roughness Adjust"
+CLOTH_SPECULAR_NODE = "CS2Rig Cloth Specular"
+CLOTH_SHEEN_SCALE = 0.25  # matches gloves.py::SHEEN_BLENDER_SCALE
+EYEWEAR_GLASS_PROP = eyewear_core.EYEWEAR_GLASS_PROP
+EYEWEAR_GLASS_NODE_NAMES = (
+    "Eyewear Glass Tint",
+    "Eyewear Glass Reflection",
+    "Eyewear Glass Fresnel",
+    "Eyewear Glass Mix",
+)
 VMAT_PROP = "vmat"
 
 
@@ -108,13 +119,124 @@ def _is_skin_material(material: bpy.types.Material, values: dict) -> bool:
     return bool(values.get("g_tEyeAlbedo1"))
 
 
+def _load_non_color_texture(session: Session, texture_path: str) -> bpy.types.Image | None:
+    try:
+        path = session.texture(texture_path)
+    except Exception:
+        return None
+    image = bpy.data.images.load(str(path), check_existing=True)
+    image.colorspace_settings.name = "Non-Color"
+    image.alpha_mode = "CHANNEL_PACKED"
+    if image.packed_file is None:
+        try:
+            image.pack()
+        except RuntimeError:
+            pass
+    return image
+
+
+def _make_eyewear_glass(material: bpy.types.Material, params: eyewear_core.VisorParams) -> None:
+    """Build a Cycles + Blender 5.3 EEVEE translucent tinted glass node graph."""
+    tree = material.node_tree if material.use_nodes else None
+    if (
+        material.get(EYEWEAR_GLASS_PROP)
+        and tree is not None
+        and all(tree.nodes.get(name) is not None for name in EYEWEAR_GLASS_NODE_NAMES)
+    ):
+        return
+    material.use_nodes = True
+    tree = material.node_tree
+    tree.nodes.clear()
+    output = tree.nodes.new("ShaderNodeOutputMaterial")
+    output.name = "Eyewear Glass Output"
+    output.location = (320.0, 0.0)
+    tint = tree.nodes.new("ShaderNodeBsdfTransparent")
+    tint.name = "Eyewear Glass Tint"
+    tint.location = (-60.0, 80.0)
+    tint.inputs["Color"].default_value = params.tint_color
+    reflection = tree.nodes.new("ShaderNodeBsdfGlossy")
+    reflection.name = "Eyewear Glass Reflection"
+    reflection.location = (-60.0, -80.0)
+    reflection.inputs["Color"].default_value = params.reflection_color
+    reflection.inputs["Roughness"].default_value = float(params.roughness)
+    fresnel = tree.nodes.new("ShaderNodeFresnel")
+    fresnel.name = "Eyewear Glass Fresnel"
+    fresnel.location = (-460.0, 240.0)
+    fresnel.inputs["IOR"].default_value = float(params.ior)
+    reflect = tree.nodes.new("ShaderNodeMath")
+    reflect.name = "Eyewear Glass Reflection Mix"
+    reflect.operation = "MULTIPLY_ADD"
+    reflect.inputs[1].default_value = float(params.fresnel_weight)
+    reflect.inputs[2].default_value = float(params.base_reflection)
+    reflect.use_clamp = True
+    reflect.location = (-240.0, 240.0)
+    mix = tree.nodes.new("ShaderNodeMixShader")
+    mix.name = "Eyewear Glass Mix"
+    mix.location = (140.0, 0.0)
+    tree.links.new(fresnel.outputs["Factor"], reflect.inputs[0])
+    tree.links.new(reflect.outputs["Value"], mix.inputs[0])
+    tree.links.new(tint.outputs["BSDF"], mix.inputs[1])
+    tree.links.new(reflection.outputs["BSDF"], mix.inputs[2])
+    tree.links.new(mix.outputs["Shader"], output.inputs["Surface"])
+    material.surface_render_method = "BLENDED"
+    if hasattr(material, "blend_method"):
+        material.blend_method = "BLEND"
+    material.use_backface_culling = False
+    if hasattr(material, "use_transparent_shadow"):
+        material.use_transparent_shadow = True
+    if hasattr(material, "show_transparent_back"):
+        material.show_transparent_back = True
+    if hasattr(material, "use_transparency_overlap"):
+        material.use_transparency_overlap = False
+    material[EYEWEAR_GLASS_PROP] = True
+
+
+def _apply_roughness_adjust(
+    material: bpy.types.Material,
+    shader,
+    adjust: eyewear_core.RoughnessAdjust,
+) -> None:
+    """Apply Source 2 `g_vRoughnessAdjustBrightnessContrast = [brightness, contrast]`."""
+    socket = shader.inputs.get("Roughness")
+    if socket is None:
+        return
+    tree = material.node_tree
+    if tree.nodes.get(ROUGHNESS_ADJUST_NODE) is not None or material.get("cs2rig_roughness_adjusted"):
+        return
+    bias = 0.5 * (1.0 - adjust.contrast) + adjust.brightness
+    if not socket.is_linked:
+        val = float(socket.default_value) * adjust.contrast + bias
+        socket.default_value = max(0.04, min(1.0, val))
+        material["cs2rig_roughness_adjusted"] = True
+        return
+    source = socket.links[0].from_socket
+    tree.links.remove(socket.links[0])
+    mad = tree.nodes.new("ShaderNodeMath")
+    mad.name = mad.label = ROUGHNESS_ADJUST_NODE
+    mad.operation = "MULTIPLY_ADD"
+    mad.inputs[1].default_value = float(adjust.contrast)
+    mad.inputs[2].default_value = float(bias)
+    mad.location = (shader.location.x - 480.0, shader.location.y - 140.0)
+    clamp = tree.nodes.new("ShaderNodeClamp")
+    clamp.name = clamp.label = "CS2Rig Roughness Clamp"
+    clamp.inputs["Min"].default_value = 0.04
+    clamp.inputs["Max"].default_value = 1.0
+    clamp.location = (shader.location.x - 320.0, shader.location.y - 140.0)
+    tree.links.new(source, mad.inputs[0])
+    tree.links.new(mad.outputs[0], clamp.inputs["Value"])
+    tree.links.new(clamp.outputs["Result"], socket)
+
+
 def _clamp_roughness(material: bpy.types.Material, shader, floor: float) -> None:
-    """Keep skin roughness at or above `floor` so rim lights stay soft, not mirror-like."""
+    """Keep dielectric skin roughness at or above `floor` while keeping metallic hardware sharp."""
     socket = shader.inputs.get("Roughness")
     if socket is None or not socket.is_linked:
         return
     tree = material.node_tree
     if tree.nodes.get(ROUGHNESS_CLAMP_NODE) is not None:
+        return
+    metallic = shader.inputs.get("Metallic")
+    if metallic is not None and not metallic.is_linked and float(metallic.default_value) >= 0.5:
         return
     source = socket.links[0].from_socket
     tree.links.remove(socket.links[0])
@@ -122,23 +244,140 @@ def _clamp_roughness(material: bpy.types.Material, shader, floor: float) -> None
     clamp.name = clamp.label = ROUGHNESS_CLAMP_NODE
     clamp.operation = "MAXIMUM"
     clamp.use_clamp = True
-    clamp.location = (shader.location.x - 260.0, shader.location.y - 140.0)
-    clamp.inputs[1].default_value = float(floor)
+    clamp.location = (shader.location.x - 200.0, shader.location.y - 140.0)
+    if metallic is not None and metallic.is_linked:
+        metal_src = metallic.links[0].from_socket
+        floor_mod = tree.nodes.new("ShaderNodeMath")
+        floor_mod.name = floor_mod.label = "CS2Rig Skin Floor Guard"
+        floor_mod.operation = "MULTIPLY_ADD"
+        floor_mod.use_clamp = True
+        floor_mod.inputs[1].default_value = -float(floor)
+        floor_mod.inputs[2].default_value = float(floor)
+        floor_mod.location = (shader.location.x - 380.0, shader.location.y - 260.0)
+        tree.links.new(metal_src, floor_mod.inputs[0])
+        tree.links.new(floor_mod.outputs[0], clamp.inputs[1])
+    else:
+        m_val = float(metallic.default_value) if metallic is not None else 0.0
+        clamp.inputs[1].default_value = max(0.0, (1.0 - m_val) * float(floor))
     tree.links.new(source, clamp.inputs[0])
     tree.links.new(clamp.outputs[0], socket)
 
 
-def harden_character_materials(objects) -> int:
-    """Make imported character materials opaque, solid-shadowed and matte-skinned.
+def _apply_cloth_shading(
+    material: bpy.types.Material,
+    shader,
+    cloth: eyewear_core.ClothParams,
+    session: Session | None,
+) -> None:
+    """Suppress dielectric cloth specular and wire calibrated Charlie sheen on `F_CLOTH_SHADING` materials."""
+    tree = material.node_tree
+    if tree.nodes.get(CLOTH_SPECULAR_NODE) is not None or material.get("cs2rig_cloth_shaded"):
+        return
+    spec_socket = shader.inputs.get("Specular IOR Level")
+    if spec_socket is None:
+        return
 
-    The glTF importer marks even opaque CS2 character materials as dithered with
-    transparent shadows and overlap, and leaves skin with a glossy roughness
-    from the generated ORM map. In EEVEE a backlight behind the agent then
-    shines through the single-sided face shell (nostrils, nose and lips glow),
-    and the glossy normal-mapped scars catch the rim light like torn foil.
-    Opaque materials are switched to solid shadows and the `csgo_character` skin
-    materials get a matte roughness floor; Cycles shading stays physically
-    opaque either way. Returns the number of materials updated.
+    cloth_image = (
+        _load_non_color_texture(session, cloth.metalness_texture)
+        if session is not None and cloth.metalness_texture
+        else None
+    )
+    if cloth_image is None:
+        # Offline / fallback path: suppress cloth specular via (1 - Metallic) * 0.10.
+        metallic = shader.inputs.get("Metallic")
+        if metallic is not None and metallic.is_linked:
+            spec_node = tree.nodes.new("ShaderNodeMath")
+            spec_node.name = spec_node.label = CLOTH_SPECULAR_NODE
+            spec_node.operation = "MULTIPLY_ADD"
+            spec_node.use_clamp = True
+            spec_node.inputs[1].default_value = -0.10
+            spec_node.inputs[2].default_value = 0.10
+            spec_node.location = (shader.location.x - 240.0, shader.location.y - 320.0)
+            tree.links.new(metallic.links[0].from_socket, spec_node.inputs[0])
+            tree.links.new(spec_node.outputs[0], spec_socket)
+        else:
+            m_val = float(metallic.default_value) if metallic is not None else 0.0
+            spec_socket.default_value = max(0.0, min(0.5, (1.0 - m_val) * 0.10))
+            material["cs2rig_cloth_shaded"] = True
+        return
+
+    # Real Source 2 `g_tMetalness` channel layout (empirically verified):
+    # G = Metalness, B = ClothMask, A = RimMask.
+    tex = tree.nodes.new("ShaderNodeTexImage")
+    tex.name = tex.label = "CS2Rig Cloth Map"
+    tex.image = cloth_image
+    tex.location = (shader.location.x - 760.0, shader.location.y - 420.0)
+
+    sep = tree.nodes.new("ShaderNodeSeparateColor")
+    sep.name = sep.label = "CS2Rig Cloth Channels"
+    sep.location = (shader.location.x - 480.0, shader.location.y - 420.0)
+    tree.links.new(tex.outputs["Color"], sep.inputs["Color"])
+    cloth_mask = sep.outputs["Blue"]
+
+    # Specular IOR Level = (1.0 - cloth) * 0.5
+    spec_node = tree.nodes.new("ShaderNodeMath")
+    spec_node.name = spec_node.label = CLOTH_SPECULAR_NODE
+    spec_node.operation = "MULTIPLY_ADD"
+    spec_node.use_clamp = True
+    spec_node.inputs[1].default_value = -0.5
+    spec_node.inputs[2].default_value = 0.5
+    spec_node.location = (shader.location.x - 240.0, shader.location.y - 360.0)
+    tree.links.new(cloth_mask, spec_node.inputs[0])
+    tree.links.new(spec_node.outputs[0], spec_socket)
+
+    # Sheen Weight = cloth * min(1.0, sheen_scale / 2.0) * 0.25
+    sheen_weight_socket = shader.inputs.get("Sheen Weight")
+    if sheen_weight_socket is not None:
+        sheen_factor = min(1.0, cloth.sheen_scale / 2.0) * CLOTH_SHEEN_SCALE
+        sheen_node = tree.nodes.new("ShaderNodeMath")
+        sheen_node.name = sheen_node.label = "CS2Rig Cloth Sheen"
+        sheen_node.operation = "MULTIPLY"
+        sheen_node.use_clamp = True
+        sheen_node.inputs[1].default_value = float(sheen_factor)
+        sheen_node.location = (shader.location.x - 240.0, shader.location.y - 520.0)
+        tree.links.new(cloth_mask, sheen_node.inputs[0])
+        tree.links.new(sheen_node.outputs[0], sheen_weight_socket)
+
+    # Sheen Roughness = clamp(roughness^2, 0.35, 1.0)
+    sheen_rough_socket = shader.inputs.get("Sheen Roughness")
+    rough_socket = shader.inputs.get("Roughness")
+    if sheen_rough_socket is not None and rough_socket is not None:
+        if rough_socket.is_linked:
+            rough_src = rough_socket.links[0].from_socket
+            sq = tree.nodes.new("ShaderNodeMath")
+            sq.name = sq.label = "CS2Rig Sheen Roughness Sq"
+            sq.operation = "MULTIPLY"
+            sq.location = (shader.location.x - 420.0, shader.location.y - 660.0)
+            tree.links.new(rough_src, sq.inputs[0])
+            tree.links.new(rough_src, sq.inputs[1])
+            sclamp = tree.nodes.new("ShaderNodeClamp")
+            sclamp.name = sclamp.label = "CS2Rig Sheen Roughness"
+            sclamp.inputs["Min"].default_value = 0.35
+            sclamp.inputs["Max"].default_value = 1.0
+            sclamp.location = (shader.location.x - 240.0, shader.location.y - 660.0)
+            tree.links.new(sq.outputs[0], sclamp.inputs["Value"])
+            tree.links.new(sclamp.outputs["Result"], sheen_rough_socket)
+        else:
+            r = float(rough_socket.default_value)
+            sheen_rough_socket.default_value = max(0.35, min(1.0, r * r))
+
+    sheen_tint_socket = shader.inputs.get("Sheen Tint")
+    if sheen_tint_socket is not None and not sheen_tint_socket.is_linked:
+        try:
+            sheen_tint_socket.default_value = cloth.sheen_tint
+        except (TypeError, ValueError):
+            pass
+
+
+def harden_character_materials(objects, session: Session | None = None) -> int:
+    """Make imported character materials opaque, solid-shadowed, cloth-shaded and matte-skinned.
+
+    Explicit `F_TRANSLUCENT = 1` visors are upgraded to translucent tinted glass
+    instead of being forced opaque. Non-identity `g_vRoughnessAdjustBrightnessContrast`
+    values are applied to Roughness, `F_CLOTH_SHADING` materials receive cloth
+    specular suppression and calibrated sheen, and `F_SUBSURFACE_SCATTERING` skin
+    materials keep a dielectric roughness floor without flattening metallic
+    hardware sharing the head UV sheet. Returns the number of materials updated.
     """
     seen: set[int] = set()
     updated = 0
@@ -150,6 +389,12 @@ def harden_character_materials(objects) -> int:
             if material is None or id(material) in seen:
                 continue
             seen.add(id(material))
+            values = _vmat_values(material)
+            visor = eyewear_core.extract_visor_params(values, material.name)
+            if visor is not None:
+                _make_eyewear_glass(material, visor)
+                updated += 1
+                continue
             shader = _principled(material)
             if shader is None or material.node_tree is None:
                 continue
@@ -168,10 +413,83 @@ def harden_character_materials(objects) -> int:
                 socket = shader.inputs.get(name)
                 if socket is not None and not socket.is_linked:
                     socket.default_value = 0.0
-            values = _vmat_values(material)
+            adjust = eyewear_core.extract_roughness_adjust(values)
+            if adjust is not None:
+                _apply_roughness_adjust(material, shader, adjust)
             if opaque and _is_skin_material(material, values):
                 _clamp_roughness(material, shader, SKIN_ROUGHNESS_FLOOR)
+            cloth = eyewear_core.extract_cloth_params(values)
+            if opaque and cloth is not None:
+                _apply_cloth_shading(material, shader, cloth, session)
     return updated
+
+
+def _eyewear_glass_material(style: str) -> bpy.types.Material:
+    name = (
+        "CS2Rig Eyewear Glass (Spectacles)"
+        if style == eyewear_core.EYEWEAR_STYLE_SPECTACLES
+        else "CS2Rig Eyewear Glass"
+    )
+    material = bpy.data.materials.get(name)
+    if material is None:
+        material = bpy.data.materials.new(name)
+    _make_eyewear_glass(material, eyewear_core.eyewear_glass_params(style))
+    return material
+
+
+def apply_agent_eyewear(armature: bpy.types.Object) -> int:
+    """Assign symmetric filled sunglasses/spectacles lens discs on an agent to translucent glass."""
+    if armature is None or armature.type != "ARMATURE":
+        return 0
+    eye_l = armature.data.bones.get("eyeball_l")
+    eye_r = armature.data.bones.get("eyeball_r")
+    if eye_l is None or eye_r is None:
+        return 0
+    eye_l_pos = tuple(float(c) for c in eye_l.head_local)
+    eye_r_pos = tuple(float(c) for c in eye_r.head_local)
+    agent_key = str(armature.get(AGENT_KEY_PROP, ""))
+    arm_inv = armature.matrix_world.inverted()
+    assigned = 0
+
+    for obj in armature.children_recursive:
+        if obj.type != "MESH" or obj.hide_get() or obj.hide_render:
+            continue
+        if "thirdperson_body" not in obj.name.lower():
+            continue
+        mesh = obj.data
+        if mesh is None or not mesh.polygons:
+            continue
+        to_arm = arm_inv @ obj.matrix_world
+        rot_arm = to_arm.to_3x3()
+        verts = [tuple(float(c) for c in (to_arm @ v.co)) for v in mesh.vertices]
+        polys = [tuple(p.vertices) for p in mesh.polygons]
+        normals = [tuple(float(c) for c in (rot_arm @ p.normal).normalized()) for p in mesh.polygons]
+        mat_names = [slot.material.name for slot in obj.material_slots if slot.material is not None]
+
+        result = eyewear_core.classify_lens_islands(
+            verts,
+            polys,
+            normals,
+            eye_l_pos,
+            eye_r_pos,
+            agent_key=agent_key,
+            material_names=mat_names,
+        )
+        if result is None or not result.polygon_indices:
+            continue
+
+        glass = _eyewear_glass_material(result.style)
+        slot_index = next(
+            (i for i, slot in enumerate(obj.material_slots) if slot.material is glass),
+            None,
+        )
+        if slot_index is None:
+            mesh.materials.append(glass)
+            slot_index = len(mesh.materials) - 1
+        for pi in result.polygon_indices:
+            mesh.polygons[pi].material_index = slot_index
+        assigned += len(result.polygon_indices)
+    return assigned
 
 
 def require_visible(armature: bpy.types.Object) -> None:
@@ -323,8 +641,9 @@ def import_agent(context: bpy.types.Context, session: Session, agent: Agent) -> 
     # smooth on raw game clips even before full Pose Controls are added.
     rig.ensure_twists(armature)
 
-    harden_character_materials(objects)
+    harden_character_materials(objects, session=session)
     eyes.rebuild_agent_eyes(session, armature)
+    apply_agent_eyewear(armature)
 
     _make_active(context, armature)
 

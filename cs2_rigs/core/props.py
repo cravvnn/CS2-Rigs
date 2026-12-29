@@ -18,7 +18,7 @@ import numpy as np
 from . import proc
 from .converter import Converter, PackageEntry
 
-CATALOGUE_VERSION = 2
+CATALOGUE_VERSION = 3
 
 PROP_ROLE = "prop"  # the value of core.targets.ROLE_PROP on every imported prop object
 PROP_KEY_PROP = "cs2rig_prop_key"
@@ -135,6 +135,11 @@ PROP_SPECS = (
     ),
     PropSpec("taser", "Zeus x27", KIND_EQUIPMENT, ("weapon_pist_taser",), ("weapons/models/taser",)),
     PropSpec("chicken", "Chicken", KIND_CHICKEN, ("chicken",), ("models/chicken",)),
+    PropSpec("chicken_polish", "Chicken (Polish)", KIND_CHICKEN, ("chicken_polish",), ("models/chicken",)),
+    PropSpec("chicken_silkie", "Chicken (Silkie)", KIND_CHICKEN, ("chicken_silkie",), ("models/chicken",)),
+    PropSpec("chick", "Chick", KIND_CHICKEN, ("chick",), ("models/chicken",)),
+    PropSpec("chicken_roasted", "Roasted Chicken", KIND_CHICKEN, ("chicken_roasted",), ("models/chicken",)),
+    PropSpec("chicken_egg", "Chicken Egg", KIND_CHICKEN, ("egg_pristine",), ("models/chicken",)),
 )
 
 PROP_KEYS = tuple(spec.key for spec in PROP_SPECS)

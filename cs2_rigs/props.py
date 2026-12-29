@@ -967,11 +967,12 @@ def _apply_detail_layer(session: Session, material: bpy.types.Material | None) -
         return False
     tree = material.node_tree
     shader = next((node for node in tree.nodes if node.type == "BSDF_PRINCIPLED"), None)
-    if shader is None or not shader.inputs["Base Color"].is_linked:
+    if shader is None:
         return False
     if any(node.get("cs2rig_detail_layer") for node in tree.nodes):
         return False
-    base_socket = shader.inputs["Base Color"].links[0].from_socket
+    base_input = shader.inputs["Base Color"]
+    base_socket = base_input.links[0].from_socket if base_input.is_linked else None
     x, y = shader.location.x, shader.location.y
     uv = tree.nodes.new("ShaderNodeTexCoord")
     uv.location = (x - 920, y + 340)
@@ -994,9 +995,12 @@ def _apply_detail_layer(session: Session, material: bpy.types.Material | None) -
     mix.inputs[0].default_value = layer.blend
     tree.links.new(uv.outputs["UV"], mapping.inputs[0])
     tree.links.new(mapping.outputs["Vector"], detail.inputs["Vector"])
-    tree.links.new(base_socket, mix.inputs[6])
+    if base_socket is not None:
+        tree.links.new(base_socket, mix.inputs[6])
+    else:
+        mix.inputs[6].default_value = tuple(base_input.default_value)
     tree.links.new(detail.outputs["Color"], mix.inputs[7])
-    tree.links.new(mix.outputs[2], shader.inputs["Base Color"])
+    tree.links.new(mix.outputs[2], base_input)
     for node in (uv, mapping, detail, mix):
         node["cs2rig_detail_layer"] = True
     return True
