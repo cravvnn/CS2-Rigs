@@ -206,7 +206,7 @@ def test_parse_with_known_paints_and_stickers():
         "!foo 7 639 42 0.15",
         "!gen 7 639 42",
         "!gen 7 639 42 0.15 1 2 3",
-        "!gen 7 639 42 0.15 37 0 37 0 37 0 37 0 37 0 37 0",
+        "!gen 7 639 42 0.15 37 0 37 0 37 0 37 0 37 0 37 0 37 0",
         "!gen 9999 639 42 0.15",
         "!gengl 7 639 42 0.15",
         "!gengl 5030 10037 42 0.15 37 0",
@@ -1085,3 +1085,119 @@ def test_preset_charm_and_stacked_holstered_weapons_round_trip(tmp_path: Path):
     assert len(legacy.holstered) == 1
     assert legacy.holstered[0].key == "awp" and legacy.holstered[0].finish == ""
     assert legacy.holstered[0].location == (0.0, 0.0, 0.0)
+
+
+def _varint_bytes(value: int) -> bytes:
+    out = bytearray()
+    v = int(value)
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _pb_varint(field: int, value: int) -> bytes:
+    return _varint_bytes((field << 3) | 0) + _varint_bytes(value)
+
+
+def _pb_bytes(field: int, payload: bytes) -> bytes:
+    return _varint_bytes((field << 3) | 2) + _varint_bytes(len(payload)) + payload
+
+
+def test_sticker_slab_parsed_across_all_code_formats():
+    # 1. !gen with 12 trailing numbers (5 sticker pairs + charm_id=37 + wrapped_sticker=3533)
+    gen12 = lo.parse_gen_code(
+        "!gen 7 639 42 0.15 0 0 0 0 0 0 0 0 0 0 37 3533",
+        TABLE,
+        paints=CS2INSPECTS_PAINTS,
+        stickers=CS2INSPECTS_STICKERS,
+    )
+    assert gen12.key == "ak47"
+    assert gen12.charm is not None
+    assert gen12.charm.id == 37
+    assert gen12.charm.wrapped_sticker == 3533
+
+    # 2. !g with 12 trailing numbers
+    g12 = lo.parse_gen_code(
+        "!g 7 639 42 0.15 0 0 0 0 0 0 0 0 0 0 37 3533",
+        TABLE,
+        paints=CS2INSPECTS_PAINTS,
+        stickers=CS2INSPECTS_STICKERS,
+    )
+    assert g12.charm is not None and g12.charm.id == 37 and g12.charm.wrapped_sticker == 3533
+
+    # 3. !gens with wrapped_sticker in pattern (slot 36) AND as trailing 38th token when pattern==0
+    gens_extra = (
+        "!gens 16 1353 36 0.07 "
+        + " ".join(["0"] * 32)
+        + " 37 0 0 0 0 3533 SLABTAG"
+    )
+    parsed_extra = lo.parse_gen_code(gens_extra, TABLE, paints=CS2INSPECTS_PAINTS, stickers=CS2INSPECTS_STICKERS)
+    assert parsed_extra.charm is not None
+    assert parsed_extra.charm.id == 37
+    assert parsed_extra.charm.wrapped_sticker == 3533
+    assert parsed_extra.nametag == "SLABTAG"
+
+    # 4. steam:// protobuf with field 12 (wrapped_sticker) AND stock weapon with only a Sticker Slab
+    kc_field12 = _pb_varint(2, 37) + _pb_varint(12, 3533)
+    preview = _pb_varint(3, 7) + _pb_bytes(20, kc_field12)
+    hex_code = (b"\x00" + preview + b"\x00\x00\x00\x00").hex().upper()
+    pb_code = lo.parse_gen_code(
+        f"steam://rungame/730/76561202255233023/+csgo_econ_action_preview%20{hex_code}",
+        TABLE,
+    )
+    assert pb_code.key == "ak47"
+    assert pb_code.charm is not None
+    assert pb_code.charm.id == 37
+    assert pb_code.charm.wrapped_sticker == 3533
+
+    # 5. steam:// protobuf fallback when wrapped sticker is stored in field 10 (pattern) or field 11 (highlight_reel)
+    for field_num in (10, 11):
+        kc = _pb_varint(2, 37) + _pb_varint(field_num, 3533)
+        prev = _pb_varint(3, 7) + _pb_varint(4, 639) + _pb_bytes(20, kc)
+        hx = (b"\x00" + prev + b"\x00\x00\x00\x00").hex().upper()
+        res = lo.parse_gen_code("!i " + hx, TABLE)
+        assert res.charm is not None and res.charm.id == 37 and res.charm.wrapped_sticker == 3533
+
+    # 6. G2 code with Sticker Slab (id=37) and pattern=3533 (17-bit field)
+    bits: list[int] = []
+    def push(val: int, n: int) -> None:
+        for i in range(n - 1, -1, -1):
+            bits.append((val >> i) & 1)
+    push(3, 4)        # version 3
+    push(7, 16)       # AK-47
+    push(639, 16)     # Bloodsport
+    push(42, 10)      # seed
+    push(9830, 16)    # wear ~0.15
+    push(0, 1)        # stat_trak
+    push(0, 20)       # kills
+    push(0, 1)        # souvenir
+    push(0, 8)        # name_length
+    for _ in range(5):
+        push(0, 15)   # 5 empty stickers
+    push(37, 15)      # keychain_id = Sticker Slab
+    push(3533, 17)    # pattern = wrapped sticker 3533
+    push(0, 16)       # x
+    push(0, 16)       # y
+    push(0, 16)       # z
+    push(0, 8)        # wear
+    push(1000, 16)    # scale 1.0
+    push(0, 16)       # rotation
+    while len(bits) % 8:
+        bits.append(0)
+    payload = bytes(
+        sum(bits[i + j] << (7 - j) for j in range(8))
+        for i in range(0, len(bits), 8)
+    )
+    crc = lo._crc16_ccitt(payload).to_bytes(2, "big")
+    import base64
+    g2_slab = "G2:" + base64.urlsafe_b64encode(payload + crc).decode("ascii").rstrip("=")
+    g2_parsed = lo.parse_gen_code(g2_slab, TABLE)
+    assert g2_parsed.charm is not None
+    assert g2_parsed.charm.id == 37
+    assert g2_parsed.charm.wrapped_sticker == 3533

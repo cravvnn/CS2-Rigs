@@ -276,7 +276,12 @@ def _apply_weapon_code(
     code: loadouts_mod.GenCode,
     paints: dict[int, skins_mod.PaintKit],
     sticker_kits: dict[int, stickers.StickerKit],
+    *,
+    mode: str = "auto",
+    holster_slot: str = "primary",
 ) -> AppliedLoadout:
+    if mode not in ("auto", "standalone", "holster"):
+        raise SetupError(f"Unknown !gen import mode '{mode}'.")
     weapon = _weapon_by_key(session, code.key)
     if weapon is None:
         raise SetupError(f"Defindex {code.defindex} is {code.item.item_name}, which CS2 Rigs cannot import as a weapon.")
@@ -292,7 +297,24 @@ def _apply_weapon_code(
     if finish is not None and finish.weapons and item_class not in finish.weapons:
         raise SetupError(f"{finish.label} is not made for the {weapon.name or weapon.label}.")
 
-    target = _weapon_target(context, session, weapon)
+    agent_to_keep = None
+    if mode == "standalone":
+        target = importer.import_weapon(context, session, weapon)
+    elif mode == "holster":
+        agent = importer.find_agent_armature(context)
+        if agent is None:
+            raise SetupError("Import a third-person agent first to holster a !gen weapon.")
+        target = attachments.holster_weapon_root(
+            session,
+            context,
+            agent,
+            weapon,
+            holster_slot,
+            replace=False,
+        )
+        agent_to_keep = agent
+    else:
+        target = _weapon_target(context, session, weapon)
     if finish is not None:
         paint.apply_skin(context, session, target, finish, code.wear, code.seed)
     else:
@@ -300,6 +322,9 @@ def _apply_weapon_code(
     count = _apply_stickers(session, target, code.stickers, sticker_kits)
     warnings: list[str] = []
     attached = _apply_code_attachments(session, context, target, code, warnings)
+    if agent_to_keep is not None:
+        importer._make_active(context, agent_to_keep)
+        context.view_layer.update()
 
     name = weapon.name or weapon.label
     summary = name
@@ -354,12 +379,29 @@ def _apply_glove_code(
     )
 
 
-def apply_code(context: bpy.types.Context, session: Session, text: str) -> AppliedLoadout:
+def apply_code(
+    context: bpy.types.Context,
+    session: Session,
+    text: str,
+    *,
+    mode: str = "auto",
+    holster_slot: str = "primary",
+) -> AppliedLoadout:
     """Apply a !gen, !g, !s, !gengl or !gl code to the scene, importing the weapon when needed."""
     code, paints, sticker_kits = _resolve(session, text)
     if code.is_glove:
+        if mode != "auto":
+            raise SetupError("Glove !gen codes apply to an agent or first-person rig; use Apply !gen instead.")
         return _apply_glove_code(context, session, code, paints)
-    return _apply_weapon_code(context, session, code, paints, sticker_kits)
+    return _apply_weapon_code(
+        context,
+        session,
+        code,
+        paints,
+        sticker_kits,
+        mode=mode,
+        holster_slot=holster_slot,
+    )
 
 
 def copy_code(context: bpy.types.Context, session: Session, target: bpy.types.Object | None = None) -> str:

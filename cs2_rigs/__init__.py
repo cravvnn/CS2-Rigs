@@ -514,6 +514,7 @@ def _sync_attachment_controls(context) -> None:
             wm.cs2rig_charm_offset_x, wm.cs2rig_charm_offset_y, wm.cs2rig_charm_offset_z = charm.offset
             wm.cs2rig_charm_scale = charm.scale
             wm.cs2rig_charm_pattern = charm.pattern
+            wm.cs2rig_charm_physics = charm.physics
             if attachments_core.is_sticker_slab(charm):
                 wm.cs2rig_slab_sticker = _sticker_search_name_by_id(charm.wrapped_sticker)
             else:
@@ -572,6 +573,16 @@ def _on_charm_pattern_changed(self, context) -> None:
         attachment_mod.set_charm_pattern(session.get(), target, self.cs2rig_charm_pattern)
     except RuntimeError as exc:
         self.cs2rig_error = str(exc)
+
+
+def _on_charm_physics_changed(self, context) -> None:
+    """Toggle gravity and pendulum physics on the attached charm live."""
+    if _syncing_attachment or context is None:
+        return
+    target = importer.find_weapon_target(context)
+    if target is None or attachment_mod.charm_state(target) is None:
+        return
+    attachment_mod.set_charm_physics(target, bool(self.cs2rig_charm_physics))
 
 
 def _on_stattrak_kills_changed(self, context) -> None:
@@ -2078,6 +2089,18 @@ class CS2RIG_OT_apply_gen_code(bpy.types.Operator):
     )
     bl_options = {"REGISTER", "UNDO"}
 
+    mode: EnumProperty(
+        name="Mode",
+        description="Where to place the !gen weapon: Auto (active target), Standalone, or Holster on Agent",
+        items=(
+            ("auto", "Auto", "Apply to the active weapon, agent hands, or import standalone"),
+            ("standalone", "Standalone", "Always import the !gen weapon standalone without changing the agent"),
+            ("holster", "Holster", "Add the !gen weapon directly onto the agent's chosen holster slot"),
+        ),
+        default="auto",
+        options={"SKIP_SAVE"},
+    )
+
     @classmethod
     def poll(cls, context):
         if not _kits:
@@ -2087,7 +2110,14 @@ class CS2RIG_OT_apply_gen_code(bpy.types.Operator):
 
     @_reports_errors
     def execute(self, context):
-        result = loadouts.apply_code(context, session.get(), context.window_manager.cs2rig_gen_code)
+        wm = context.window_manager
+        result = loadouts.apply_code(
+            context,
+            session.get(),
+            wm.cs2rig_gen_code,
+            mode=self.mode,
+            holster_slot=wm.cs2rig_holster_slot,
+        )
         _sync_to_scene(context)
         _sync_sticker_controls(context)
         for warning in result.warnings:
@@ -2275,9 +2305,50 @@ class CS2RIG_OT_attach_charm(bpy.types.Operator):
             offset=(wm.cs2rig_charm_offset_x, wm.cs2rig_charm_offset_y, wm.cs2rig_charm_offset_z),
             scale=wm.cs2rig_charm_scale,
             pattern=wm.cs2rig_charm_pattern,
+            physics=bool(wm.cs2rig_charm_physics),
         )
         _sync_attachment_controls(context)
         self.report({"INFO"}, f"Attached {charm.label}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_bake_charm_physics(bpy.types.Operator):
+    bl_idname = "cs2rig.bake_charm_physics"
+    bl_label = "Bake Physics"
+    bl_description = "Simulate and bake smooth pendulum swing keyframes onto the attached charm across the scene frame range"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        return target is not None and attachment_mod.charm_state(target) is not None
+
+    @_reports_errors
+    def execute(self, context):
+        target = importer.find_weapon_target(context)
+        frames = attachment_mod.bake_charm_physics(context, target)
+        _sync_attachment_controls(context)
+        self.report({"INFO"}, f"Baked charm physics across {frames} frame(s).")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_clear_charm_physics(bpy.types.Operator):
+    bl_idname = "cs2rig.clear_charm_physics"
+    bl_label = "Reset Hang"
+    bl_description = "Clear baked charm keyframes and reset the charm to a clean gravity hang"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        return target is not None and attachment_mod.charm_state(target) is not None
+
+    @_reports_errors
+    def execute(self, context):
+        target = importer.find_weapon_target(context)
+        attachment_mod.clear_charm_physics(target)
+        _sync_attachment_controls(context)
+        self.report({"INFO"}, "Reset charm hang.")
         return {"FINISHED"}
 
 
@@ -4315,8 +4386,12 @@ def _draw_weapon(
     wm = context.window_manager
     body.prop(wm, "cs2rig_gen_code")
     row = body.row(align=True)
-    row.operator("cs2rig.apply_gen_code", icon="IMPORT")
+    row.operator("cs2rig.apply_gen_code", icon="IMPORT").mode = "auto"
     row.operator("cs2rig.copy_gen_code", icon="COPYDOWN")
+    row = body.row(align=True)
+    row.operator("cs2rig.apply_gen_code", text="Import Standalone", icon="ADD").mode = "standalone"
+    if armature is not None and not importer.is_viewmodel_arms(armature):
+        row.operator("cs2rig.apply_gen_code", text="Holster !gen", icon="ARMATURE_DATA").mode = "holster"
     body.separator()
     body.prop(wm, "cs2rig_weapon")
     acting_on_holstered = target is not None and importer.is_holstered_weapon(target)
@@ -4493,6 +4568,10 @@ def _draw_attachments(
             body.prop(wm, "cs2rig_charm_offset_y")
             body.prop(wm, "cs2rig_charm_offset_z")
             body.prop(wm, "cs2rig_charm_scale")
+            body.prop(wm, "cs2rig_charm_physics")
+            row = body.row(align=True)
+            row.operator("cs2rig.bake_charm_physics", icon="PHYSICS")
+            row.operator("cs2rig.clear_charm_physics", icon="LOOP_BACK")
 
         body.label(text="StatTrak", icon="MOD_HUE_SATURATION")
         row = body.row(align=True)
@@ -5064,6 +5143,8 @@ _classes = (
     CS2RIG_OT_delete_preset,
     CS2RIG_OT_attach_charm,
     CS2RIG_OT_remove_charm,
+    CS2RIG_OT_bake_charm_physics,
+    CS2RIG_OT_clear_charm_physics,
     CS2RIG_OT_set_slab_sticker,
     CS2RIG_OT_clear_slab_sticker,
     CS2RIG_OT_attach_stattrak,
@@ -5128,6 +5209,7 @@ def register():
         atexit.register(_cancel_jobs)
         _exit_hooked = True
     clip_browser.register()
+    attachment_mod.register_handlers()
     if _forget_glove_job not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_forget_glove_job)
     if _forget_finish_job not in bpy.app.handlers.load_pre:
@@ -5284,6 +5366,12 @@ def register():
         max=attachments_core.CHARM_PATTERN_MAX,
         default=0,
         update=_on_charm_pattern_changed,
+    )
+    wm.cs2rig_charm_physics = BoolProperty(
+        name="Physics",
+        description="Hang the charm with world gravity and swing dynamically during timeline playback",
+        default=True,
+        update=_on_charm_physics_changed,
     )
     wm.cs2rig_slab_sticker = StringProperty(
         name="Slab Sticker",
@@ -5722,6 +5810,7 @@ def register():
 def unregister():
     global _exit_hooked, _map_job, _preview_job, _glove_job, _finish_job
     clip_browser.unregister()
+    attachment_mod.unregister_handlers()
     if _forget_glove_job in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_forget_glove_job)
     if _forget_finish_job in bpy.app.handlers.load_pre:
@@ -5791,6 +5880,7 @@ def unregister():
         "cs2rig_nametag_text",
         "cs2rig_stattrak_kills",
         "cs2rig_slab_sticker",
+        "cs2rig_charm_physics",
         "cs2rig_charm_pattern",
         "cs2rig_charm_scale",
         "cs2rig_charm_offset_z",

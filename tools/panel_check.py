@@ -403,6 +403,8 @@ LABELS = {
     cs2_rigs.CS2RIG_OT_delete_preset: "Delete Preset",
     cs2_rigs.CS2RIG_OT_attach_charm: "Attach Charm",
     cs2_rigs.CS2RIG_OT_remove_charm: "Remove Charm",
+    cs2_rigs.CS2RIG_OT_bake_charm_physics: "Bake Physics",
+    cs2_rigs.CS2RIG_OT_clear_charm_physics: "Reset Hang",
     cs2_rigs.CS2RIG_OT_set_slab_sticker: "Set Slab Sticker",
     cs2_rigs.CS2RIG_OT_clear_slab_sticker: "Clear Slab Sticker",
     cs2_rigs.CS2RIG_OT_attach_stattrak: "Attach StatTrak",
@@ -474,6 +476,7 @@ PROPERTY_NAMES = {
     "cs2rig_charm_offset_z": "Offset Z",
     "cs2rig_charm_scale": "Scale",
     "cs2rig_charm_pattern": "Pattern",
+    "cs2rig_charm_physics": "Physics",
     "cs2rig_slab_sticker": "Slab Sticker",
     "cs2rig_stattrak_kills": "Kills",
     "cs2rig_nametag_text": "Name",
@@ -600,8 +603,8 @@ assert bpy.ops.cs2rig.attach_charm() == {"FINISHED"}
 assert bpy.ops.cs2rig.attach_stattrak() == {"FINISHED"}
 assert bpy.ops.cs2rig.attach_nametag() == {"FINISHED"}
 solo_attachments = draw("standalone weapon, charm, StatTrak and name tag", context)
-assert {"cs2rig_charm_pattern", "cs2rig_charm_offset_x", "cs2rig_charm_offset_y", "cs2rig_charm_offset_z", "cs2rig_charm_scale"} <= set(solo_attachments["names"])
-assert {"cs2rig.remove_charm", "cs2rig.remove_stattrak", "cs2rig.remove_nametag"} <= set(solo_attachments["operators"])
+assert {"cs2rig_charm_pattern", "cs2rig_charm_physics", "cs2rig_charm_offset_x", "cs2rig_charm_offset_y", "cs2rig_charm_offset_z", "cs2rig_charm_scale"} <= set(solo_attachments["names"])
+assert {"cs2rig.remove_charm", "cs2rig.bake_charm_physics", "cs2rig.clear_charm_physics", "cs2rig.remove_stattrak", "cs2rig.remove_nametag"} <= set(solo_attachments["operators"])
 stat = cs2_rigs.attachment_mod.stat_trak_state(cs2_rigs.importer.find_weapon_target(context))
 assert stat is not None and stat.kills == 1337
 assert cs2_rigs.attachment_mod.charm_state(cs2_rigs.importer.find_weapon_target(context)).label == "That's Bananas"

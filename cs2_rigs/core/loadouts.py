@@ -493,16 +493,22 @@ def _decode_g2_fields(payload: bytes) -> dict | None:
     keychain_id = reader.read(15)
     keychain = None
     if keychain_id:
+        pattern = reader.read(17)
         keychain = {
             "id": keychain_id,
-            "pattern": reader.read(17),
+            "pattern": pattern,
             "x": _signed16(reader.read(16)) / 1000.0,
             "y": _signed16(reader.read(16)) / 1000.0,
             "z": _signed16(reader.read(16)) / 1000.0,
             "wear": reader.read(8) / 255.0,
             "scale": reader.read(16) / 1000.0,
             "rotation": _signed16(reader.read(16)) / 100.0,
+            "wrapped_sticker": 0,
         }
+        if keychain_id == STICKER_SLAB_ID and pattern == 0 and (len(payload) * 8 - reader.pos) >= 15:
+            extra = reader.read(15)
+            if extra > 0:
+                keychain["wrapped_sticker"] = extra
     fields["stickers"] = stickers
     fields["keychain"] = keychain
     return fields
@@ -601,7 +607,7 @@ def _parse_g2_code(
             pattern=pattern,
             offset=(float(keychain["x"]), float(keychain["y"]), float(keychain["z"])),
             scale=float(keychain.get("scale") or 1.0),
-            wrapped_sticker=_wrapped_sticker(charm_id, pattern),
+            wrapped_sticker=_wrapped_sticker(charm_id, pattern, int(keychain.get("wrapped_sticker", 0) or 0)),
         )
     return _finalize_code(
         item,
@@ -648,6 +654,7 @@ def _decode_sticker_block(buf: bytes) -> dict:
         "y": 0.0,
         "z": 0.0,
         "pattern": 0,
+        "highlight_reel": 0,
         "wrapped_sticker": 0,
     }
     pos = 0
@@ -662,6 +669,8 @@ def _decode_sticker_block(buf: bytes) -> dict:
                 row["id"] = value
             elif field == 10:
                 row["pattern"] = value
+            elif field == 11:
+                row["highlight_reel"] = value
             elif field == 12:
                 row["wrapped_sticker"] = value
         elif wire == 5:
@@ -797,7 +806,14 @@ def _parse_inspect_hex(
             parsed = _decode_preview_block(payload)
         except (ValueError, IndexError, struct.error):
             continue
-        if parsed["defindex"] > 0 and (parsed["paintindex"] or parsed["seed"] or parsed["wear"] or parsed["stickers"]):
+        if parsed["defindex"] > 0 and (
+            parsed["paintindex"]
+            or parsed["seed"]
+            or parsed["wear"]
+            or parsed["stickers"]
+            or parsed["keychains"]
+            or parsed["name_tag"]
+        ):
             fields = parsed
             break
     if fields is None:
@@ -863,7 +879,12 @@ def _parse_inspect_hex(
             pattern=pattern,
             offset=(x, y, z),
             scale=scale,
-            wrapped_sticker=_wrapped_sticker(charm_id, pattern, int(row.get("wrapped_sticker", 0) or 0)),
+            wrapped_sticker=_wrapped_sticker(
+                charm_id,
+                pattern,
+                int(row.get("wrapped_sticker", 0) or 0),
+                int(row.get("highlight_reel", 0) or 0),
+            ),
         )
         break
     kills = int(fields.get("kill_eater_value", 0) or 0)
@@ -964,12 +985,15 @@ def _claim_slot(slots: list[GenSticker], preferred: int, sticker: GenSticker) ->
     return target
 
 
-def _wrapped_sticker(charm_id: int, pattern: int, wrapped: int = 0) -> int:
-    """The sticker a Sticker Slab shows; inspect data carries it in its own field 12."""
+def _wrapped_sticker(charm_id: int, pattern: int, wrapped: int = 0, highlight_reel: int = 0) -> int:
+    """The sticker a Sticker Slab shows; inspect data carries it in field 12 (or pattern/highlight_reel)."""
     if wrapped > 0:
         return int(wrapped)
-    if charm_id == STICKER_SLAB_ID and pattern > 0:
-        return int(pattern)
+    if charm_id == STICKER_SLAB_ID:
+        if pattern > 0:
+            return int(pattern)
+        if highlight_reel > 0:
+            return int(highlight_reel)
     return 0
 
 
@@ -1135,8 +1159,8 @@ def _parse_numeric(
     if len(trailing) in (8, 10):
         slots = _sticker_pair_slots(trailing, stickers)
         return _finalize_code(item, paint_id, seed, wear, slots, command, paints=paints, stickers=stickers)
-    if len(trailing) == 12 and command in ("g", "gl", "gengl"):
-        # cs2inspects !g: five sticker pairs followed by keychain id and pattern.
+    if len(trailing) == 12 and command in ("gen", "g", "gl", "gengl"):
+        # !gen / cs2inspects !g: five sticker pairs followed by keychain id and pattern.
         classic = None
         try:
             charm_id = _integer(trailing[10], "Charm id", minimum=0)
@@ -1227,17 +1251,29 @@ def _parse_gens(
     charm_pattern = _integer(trailing[36], "Charm pattern", minimum=0)
     stat_flag = _integer(trailing[30], "StatTrak flag", minimum=0, maximum=1)
     stat_kills = _integer(trailing[31], "StatTrak kills", minimum=0, maximum=1048575)
+    rest_tokens = trailing[37:]
+    wrapped_extra = 0
+    if (
+        charm_id == STICKER_SLAB_ID
+        and charm_pattern == 0
+        and rest_tokens
+        and _INT.match(rest_tokens[0])
+    ):
+        candidate = int(rest_tokens[0])
+        if candidate > 0 and (stickers is None or candidate in stickers):
+            wrapped_extra = candidate
+            rest_tokens = rest_tokens[1:]
     charm = (
         GenCharm(
             id=charm_id,
             pattern=charm_pattern,
             offset=(charm_x, charm_y, charm_z),
-            wrapped_sticker=_wrapped_sticker(charm_id, charm_pattern),
+            wrapped_sticker=_wrapped_sticker(charm_id, charm_pattern, wrapped_extra),
         )
         if charm_id > 0
         else None
     )
-    nametag = " ".join(trailing[37:]).strip() or None
+    nametag = " ".join(rest_tokens).strip() or None
     return _finalize_code(
         item,
         paint_id,

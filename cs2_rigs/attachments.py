@@ -19,6 +19,7 @@ from mathutils import Euler, Matrix, Quaternion, Vector
 from . import importer
 from .core import attachments as attachments_mod
 from .core import catalog as catalog_mod
+from .core import charm_physics
 from .core import composite as composite_mod
 from .core import glb as glb_mod
 from .core import targets
@@ -52,7 +53,11 @@ CHARM_BASE_MATERIAL_PROP = "cs2rig_charm_base_material"
 CHARM_PATTERN_MATERIAL_PROP = "cs2rig_charm_pattern_material"
 CHARM_PATTERN_IMAGE_PROP = "cs2rig_charm_pattern_image"
 CHARM_VMAT_PROP = "cs2rig_charm_vmat"
+CHARM_PHYSICS_ACTION_PROP = "cs2rig_charm_physics_action"
 LED_WIDTH = 384
+
+_charm_states: dict[str, charm_physics.PendulumState] = {}
+_baking_charm_physics = False
 LED_HEIGHT = 64
 LED_CELL = 64
 NAME_TAG_MAX_LEN = 20
@@ -903,6 +908,291 @@ def _sticker_kit_by_id(session: Session, sticker_id: int):
     return next((kit for kit in session.stickers() if kit.id == int(sticker_id)), None)
 
 
+def _charm_armature(owner: str) -> bpy.types.Object | None:
+    return next((obj for obj in _owned(CHARM_ROLE, owner) if obj.type == "ARMATURE"), None)
+
+
+def _mat3_tuple(matrix: Matrix) -> charm_physics.Mat3:
+    return (
+        (float(matrix[0][0]), float(matrix[0][1]), float(matrix[0][2])),
+        (float(matrix[1][0]), float(matrix[1][1]), float(matrix[1][2])),
+        (float(matrix[2][0]), float(matrix[2][1]), float(matrix[2][2])),
+    )
+
+
+def _charm_bones(armature: bpy.types.Object):
+    if armature is None or armature.type != "ARMATURE" or armature.pose is None:
+        return None
+    pb2 = armature.pose.bones.get("joint2")
+    pb3 = armature.pose.bones.get("joint3")
+    if pb2 is None or pb3 is None:
+        return None
+    b2 = _mat3_tuple(pb2.bone.matrix_local.to_3x3())
+    b3 = _mat3_tuple(pb3.bone.matrix_local.to_3x3())
+    return pb2, pb3, b2, b3
+
+
+def _charm_pivot_and_mount(armature: bpy.types.Object, pb2) -> tuple[charm_physics.Vec3, charm_physics.Mat3]:
+    world = armature.matrix_world
+    pivot = world @ pb2.bone.head_local
+    return (float(pivot.x), float(pivot.y), float(pivot.z)), _mat3_tuple(world.to_3x3())
+
+
+def _apply_charm_quats(pb2, pb3, q2: charm_physics.Quat, q3: charm_physics.Quat) -> None:
+    pb2.rotation_mode = "QUATERNION"
+    pb2.rotation_quaternion = Quaternion(q2)
+    pb3.rotation_mode = "QUATERNION"
+    pb3.rotation_quaternion = Quaternion(q3)
+
+
+def _reset_charm_bones(armature: bpy.types.Object | None) -> None:
+    bones = _charm_bones(armature) if armature is not None else None
+    if bones is None:
+        return
+    pb2, pb3, _b2, _b3 = bones
+    _apply_charm_quats(pb2, pb3, charm_physics.IDENTITY_QUAT, charm_physics.IDENTITY_QUAT)
+
+
+def _has_baked_charm_action(armature: bpy.types.Object | None, owner: str) -> bool:
+    if armature is None or armature.animation_data is None or armature.animation_data.action is None:
+        return False
+    return armature.animation_data.action.get(CHARM_PHYSICS_ACTION_PROP) == owner
+
+
+def _remove_charm_action(armature: bpy.types.Object | None, owner: str) -> None:
+    if armature is not None and armature.animation_data is not None:
+        act = armature.animation_data.action
+        if act is not None and act.get(CHARM_PHYSICS_ACTION_PROP) == owner:
+            armature.animation_data.action = None
+    for act in [a for a in bpy.data.actions if a.get(CHARM_PHYSICS_ACTION_PROP) == owner]:
+        if act.users == 0:
+            bpy.data.actions.remove(act)
+
+
+def _charm_physics_params(state: attachments_mod.AttachedCharm) -> charm_physics.CharmPhysicsParams:
+    return charm_physics.CharmPhysicsParams(damping=float(state.damping))
+
+
+def update_charm_gravity(target: bpy.types.Object | None, *, frame: int | None = None) -> bool:
+    """Orient an attached physics-enabled charm's joint2/joint3 to hang cleanly with world gravity."""
+    root = importer.weapon_root(target) if target is not None else None
+    state = charm_state(root) if root is not None else None
+    if root is None or state is None or not state.physics:
+        return False
+    owner = _owner(root)
+    armature = _charm_armature(owner)
+    bones = _charm_bones(armature) if armature is not None else None
+    if armature is None or bones is None:
+        return False
+    pb2, pb3, b2, b3 = bones
+    pivot, mount_rot = _charm_pivot_and_mount(armature, pb2)
+    params = _charm_physics_params(state)
+    q2, q3 = charm_physics.static_gravity_hang(mount_rot, params=params, bone2_rot=b2, bone3_rot=b3)
+    _apply_charm_quats(pb2, pb3, q2, q3)
+    _charm_states[owner] = charm_physics.initial_state(pivot, mount_rot, params=params, frame=frame)
+    return True
+
+
+def set_charm_physics(target: bpy.types.Object | None, enabled: bool) -> bool:
+    """Enable or disable gravity/pendulum physics on the attached charm."""
+    root = importer.weapon_root(target) if target is not None else None
+    state = charm_state(root) if root is not None else None
+    if root is None or state is None:
+        return False
+    owner = _owner(root)
+    updated = attachments_mod.AttachedCharm(
+        name=state.name,
+        label=state.label,
+        model=state.model,
+        slot=state.slot,
+        offset=state.offset,
+        scale=state.scale,
+        pattern=state.pattern,
+        wrapped_sticker=state.wrapped_sticker,
+        physics=bool(enabled),
+        damping=state.damping,
+    )
+    _store(root, attachments_mod.CHARM_PROP, attachments_mod.serialize_charm(updated))
+    armature = _charm_armature(owner)
+    if enabled:
+        update_charm_gravity(root)
+    else:
+        _charm_states.pop(owner, None)
+        _remove_charm_action(armature, owner)
+        _reset_charm_bones(armature)
+    return True
+
+
+def bake_charm_physics(context: bpy.types.Context, target: bpy.types.Object | None) -> int:
+    """Bake 2-link pendulum swing keyframes onto joint2/joint3 across [frame_start, frame_end]."""
+    global _baking_charm_physics
+    root = importer.weapon_root(target) if target is not None else None
+    state = charm_state(root) if root is not None else None
+    if root is None or state is None:
+        raise RuntimeError("Attach a charm first.")
+    owner = _owner(root)
+    armature = _charm_armature(owner)
+    bones = _charm_bones(armature) if armature is not None else None
+    if armature is None or bones is None:
+        raise RuntimeError("This charm has no pendulum bones to bake.")
+    pb2, pb3, b2, b3 = bones
+    if not state.physics:
+        set_charm_physics(root, True)
+        state = charm_state(root) or state
+
+    scene = context.scene
+    start_frame = int(scene.frame_start)
+    end_frame = int(scene.frame_end)
+    if end_frame < start_frame:
+        end_frame = start_frame
+    fps = float(scene.render.fps) / max(1e-6, float(scene.render.fps_base))
+    orig_frame = int(scene.frame_current)
+
+    _remove_charm_action(armature, owner)
+    _reset_charm_bones(armature)
+
+    samples: list[tuple[charm_physics.Vec3, charm_physics.Mat3]] = []
+    _baking_charm_physics = True
+    try:
+        for frame in range(start_frame, end_frame + 1):
+            scene.frame_set(frame)
+            depsgraph = context.evaluated_depsgraph_get()
+            eval_arm = armature.evaluated_get(depsgraph)
+            pivot = eval_arm.matrix_world @ pb2.bone.head_local
+            samples.append(
+                (
+                    (float(pivot.x), float(pivot.y), float(pivot.z)),
+                    _mat3_tuple(eval_arm.matrix_world.to_3x3()),
+                )
+            )
+    finally:
+        _baking_charm_physics = False
+
+    params = _charm_physics_params(state)
+    baked = charm_physics.bake_pendulum(samples, fps, params=params, bone2_rot=b2, bone3_rot=b3)
+
+    action = bpy.data.actions.new(_unique_object_name(f"CS2 Charm Physics {state.name or owner[:6]}"))
+    action[CHARM_PHYSICS_ACTION_PROP] = owner
+    anim = armature.animation_data_create()
+    anim.action = action
+    if hasattr(action, "slots") and hasattr(anim, "action_slot"):
+        slot = next((s for s in action.slots if s.target_id_type == "OBJECT"), None)
+        if slot is None:
+            slot = action.slots.new(id_type="OBJECT", name=armature.name)
+        anim.action_slot = slot
+
+    _baking_charm_physics = True
+    try:
+        for offset_idx, (q2, q3) in enumerate(baked):
+            frame = start_frame + offset_idx
+            _apply_charm_quats(pb2, pb3, q2, q3)
+            pb2.keyframe_insert(data_path="rotation_quaternion", frame=frame)
+            pb3.keyframe_insert(data_path="rotation_quaternion", frame=frame)
+        scene.frame_set(orig_frame)
+    finally:
+        _baking_charm_physics = False
+    _charm_states.pop(owner, None)
+    return len(baked)
+
+
+def clear_charm_physics(target: bpy.types.Object | None) -> bool:
+    """Remove any baked charm physics action and reset the charm to a clean hang (or rest pose if off)."""
+    root = importer.weapon_root(target) if target is not None else None
+    state = charm_state(root) if root is not None else None
+    if root is None or state is None:
+        return False
+    owner = _owner(root)
+    armature = _charm_armature(owner)
+    _charm_states.pop(owner, None)
+    _remove_charm_action(armature, owner)
+    _reset_charm_bones(armature)
+    if state.physics:
+        update_charm_gravity(root)
+    return True
+
+
+@bpy.app.handlers.persistent
+def reset_charm_physics_state(*_args) -> None:
+    _charm_states.clear()
+
+
+@bpy.app.handlers.persistent
+def _on_frame_change_post(scene, depsgraph=None) -> None:
+    if _baking_charm_physics or scene is None:
+        return
+    frame = int(scene.frame_current)
+    fps = float(scene.render.fps) / max(1e-6, float(scene.render.fps_base))
+    dt = 1.0 / max(1.0, fps)
+    for obj in bpy.data.objects:
+        raw = obj.get(attachments_mod.CHARM_PROP)
+        if not raw:
+            continue
+        state = attachments_mod.deserialize_charm(str(raw))
+        if state is None or not state.physics:
+            continue
+        owner = obj.get(importer.INSTANCE_PROP, "")
+        if not owner:
+            continue
+        armature = _charm_armature(owner)
+        if armature is None or _has_baked_charm_action(armature, owner):
+            continue
+        bones = _charm_bones(armature)
+        if bones is None:
+            continue
+        pb2, pb3, b2, b3 = bones
+        eval_arm = armature.evaluated_get(depsgraph) if depsgraph is not None else armature
+        pivot_v = eval_arm.matrix_world @ pb2.bone.head_local
+        pivot = (float(pivot_v.x), float(pivot_v.y), float(pivot_v.z))
+        mount_rot = _mat3_tuple(eval_arm.matrix_world.to_3x3())
+        params = _charm_physics_params(state)
+        prev = _charm_states.get(owner)
+        if prev is not None and prev.last_frame is not None and frame == prev.last_frame + 1:
+            new_state, q2, q3 = charm_physics.step_pendulum(
+                prev,
+                pivot,
+                mount_rot,
+                dt,
+                params=params,
+                bone2_rot=b2,
+                bone3_rot=b3,
+                frame=frame,
+            )
+            _charm_states[owner] = new_state
+        else:
+            q2, q3 = charm_physics.static_gravity_hang(
+                mount_rot,
+                params=params,
+                bone2_rot=b2,
+                bone3_rot=b3,
+            )
+            _charm_states[owner] = charm_physics.initial_state(
+                pivot,
+                mount_rot,
+                params=params,
+                frame=frame,
+            )
+        _apply_charm_quats(pb2, pb3, q2, q3)
+
+
+def register_handlers() -> None:
+    if _on_frame_change_post not in bpy.app.handlers.frame_change_post:
+        bpy.app.handlers.frame_change_post.append(_on_frame_change_post)
+    if reset_charm_physics_state not in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.append(reset_charm_physics_state)
+    if reset_charm_physics_state not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(reset_charm_physics_state)
+
+
+def unregister_handlers() -> None:
+    _charm_states.clear()
+    if _on_frame_change_post in bpy.app.handlers.frame_change_post:
+        bpy.app.handlers.frame_change_post.remove(_on_frame_change_post)
+    if reset_charm_physics_state in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.remove(reset_charm_physics_state)
+    if reset_charm_physics_state in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(reset_charm_physics_state)
+
+
 def attach_charm(
     session: Session,
     context: bpy.types.Context,
@@ -914,6 +1204,8 @@ def attach_charm(
     scale: float = 1.0,
     pattern: int = 0,
     wrapped_sticker: int = 0,
+    physics: bool = True,
+    damping: float = charm_physics.DEFAULT_DAMPING,
 ) -> attachments_mod.AttachedCharm:
     """Put a real CS2 charm on a held or standalone weapon's keychain point."""
     if slot != attachments_mod.CHARM_SLOT:
@@ -948,8 +1240,14 @@ def attach_charm(
         scale=scale,
         pattern=clamped_pattern,
         wrapped_sticker=applied_wrapped or int(wrapped_sticker or 0),
+        physics=bool(physics),
+        damping=max(0.02, min(1.0, float(damping))),
     )
     _store(root, attachments_mod.CHARM_PROP, attachments_mod.serialize_charm(state))
+    context.view_layer.update()
+    if state.physics:
+        frame = int(context.scene.frame_current) if context.scene is not None else None
+        update_charm_gravity(root, frame=frame)
     return state
 
 
@@ -978,6 +1276,8 @@ def set_charm_pattern(
         scale=state.scale,
         pattern=clamped,
         wrapped_sticker=state.wrapped_sticker,
+        physics=state.physics,
+        damping=state.damping,
     )
     _store(root, attachments_mod.CHARM_PROP, attachments_mod.serialize_charm(updated))
     return True
@@ -1009,6 +1309,8 @@ def set_slab_sticker(
         scale=state.scale,
         pattern=state.pattern,
         wrapped_sticker=int(kit.id) if kit is not None else 0,
+        physics=state.physics,
+        damping=state.damping,
     )
     _store(root, attachments_mod.CHARM_PROP, attachments_mod.serialize_charm(updated))
     return True
@@ -1019,6 +1321,8 @@ def remove_charm(target: bpy.types.Object) -> None:
     if root is None:
         return
     owner = _owner(root)
+    _charm_states.pop(owner, None)
+    _remove_charm_action(_charm_armature(owner), owner)
     from . import stickers as stickers_mod
 
     stickers_mod.clear_slab_sticker(_owned(CHARM_ROLE, owner))
@@ -1061,8 +1365,12 @@ def set_charm_placement(
         scale=scale,
         pattern=state.pattern,
         wrapped_sticker=state.wrapped_sticker,
+        physics=state.physics,
+        damping=state.damping,
     )
     _store(root, attachments_mod.CHARM_PROP, attachments_mod.serialize_charm(state))
+    if state.physics:
+        update_charm_gravity(root)
     return True
 
 
@@ -1430,8 +1738,12 @@ def holster_existing_weapon(
 
     _parent_to_bone(root, agent, parent_bone, mount_matrix)
     _sync_holstered_prop(agent)
-    importer._make_active(context, root)
+    if was_held_by is not None:
+        importer._make_active(context, agent)
+    else:
+        importer._make_active(context, root)
     context.view_layer.update()
+    update_charm_gravity(root)
     return root
 
 

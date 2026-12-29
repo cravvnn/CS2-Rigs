@@ -124,6 +124,8 @@ class AttachedCharm:
     scale: float = 1.0
     pattern: int = 0
     wrapped_sticker: int = 0
+    physics: bool = True
+    damping: float = 0.35
 
 
 GAME_INCH_TO_METRE = 0.0254
@@ -664,6 +666,8 @@ def serialize_charm(charm: AttachedCharm) -> str:
             "scale": round(float(charm.scale), 4),
             "pattern": clamp_pattern(charm.pattern),
             "wrapped_sticker": int(charm.wrapped_sticker),
+            "physics": bool(charm.physics),
+            "damping": round(max(0.02, min(1.0, float(charm.damping))), 4),
         }
     )
 
@@ -676,6 +680,11 @@ def deserialize_charm(raw: str) -> AttachedCharm | None:
         if not isinstance(row, dict) or not row.get("model"):
             return None
         offset = row.get("offset") or [0.0, 0.0, 0.0]
+        raw_damping = row.get("damping", 0.35)
+        try:
+            damping = max(0.02, min(1.0, float(raw_damping)))
+        except (TypeError, ValueError):
+            damping = 0.35
         return AttachedCharm(
             name=str(row.get("name", "")),
             label=str(row.get("label", "")),
@@ -685,6 +694,8 @@ def deserialize_charm(raw: str) -> AttachedCharm | None:
             scale=float(row.get("scale", 1.0)),
             pattern=clamp_pattern(int(row.get("pattern", 0) or 0)),
             wrapped_sticker=int(row.get("wrapped_sticker", 0) or 0),
+            physics=bool(row.get("physics", True)),
+            damping=damping,
         )
     except (TypeError, ValueError, IndexError, KeyError):
         return None

@@ -266,6 +266,33 @@ def test_charm_state_round_trips_with_offset_and_scale():
     assert at.deserialize_charm("not json") is None
 
 
+def test_charm_state_backwards_compatible_without_physics_fields():
+    legacy_raw = json.dumps(
+        {
+            "name": "kc_missinglink_banana",
+            "label": "That's Bananas",
+            "model": "weapons/keychains/missinglink/vmdl/kc_missinglink_banana.vmdl",
+            "slot": 0,
+            "offset": [0.0, 0.0, 0.0],
+            "scale": 1.0,
+            "pattern": 123,
+            "wrapped_sticker": 0,
+        }
+    )
+    loaded = at.deserialize_charm(legacy_raw)
+    assert loaded is not None
+    assert loaded.physics is True
+    assert loaded.damping == pytest.approx(0.35)
+    disabled = at.AttachedCharm(
+        name="kc_missinglink_banana",
+        label="That's Bananas",
+        model="weapons/keychains/missinglink/vmdl/kc_missinglink_banana.vmdl",
+        physics=False,
+        damping=0.6,
+    )
+    assert at.deserialize_charm(at.serialize_charm(disabled)) == disabled
+
+
 def test_stattrak_and_nametag_state_round_trip():
     assert at.deserialize_stattrak(at.serialize_stattrak(at.AttachedStatTrak(kills=1234))).kills == 1234
     assert at.deserialize_stattrak(at.serialize_stattrak(at.AttachedStatTrak(kills=9999999))).kills == at.MAX_KILLS
