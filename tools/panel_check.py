@@ -1161,6 +1161,28 @@ for state in ("idle", "offline", "checking", "available", "current", "failed", "
         assert first["text"] == "CS2-Rigs is Updated", first
 updater.status, updater.release = "offline", None
 
+# Background converter auto-update states (downloading, fallback offline, retry on error).
+orig_dl_state = cs2_rigs.session.converter_download_state
+orig_fallback = cs2_rigs.session.fallback_converter_version
+try:
+    cs2_rigs.session.converter_download_state = lambda: ("downloading", 32_000_000, 65_000_000, "", True)
+    dl_drawn = draw("converter updating in background", context)
+    assert any("Updating converter to" in t and "49%" in t for t in dl_drawn["texts"]), dl_drawn["texts"]
+
+    cs2_rigs.session.converter_download_state = lambda: ("failed", 0, None, "network timeout", True)
+    fail_drawn = draw("converter background update failed", context)
+    assert any("Converter update to" in t for t in fail_drawn["texts"]), fail_drawn["texts"]
+    assert "cs2rig.download_converter" in fail_drawn["operators"], fail_drawn["operators"]
+
+    cs2_rigs.session.converter_download_state = lambda: ("idle", 0, None, "", False)
+    cs2_rigs.session.fallback_converter_version = lambda: "21.1"
+    fb_drawn = draw("converter offline fallback to older version", context)
+    assert any("Using converter 21.1;" in t for t in fb_drawn["texts"]), fb_drawn["texts"]
+    assert "cs2rig.download_converter" in fb_drawn["operators"], fb_drawn["operators"]
+finally:
+    cs2_rigs.session.converter_download_state = orig_dl_state
+    cs2_rigs.session.fallback_converter_version = orig_fallback
+
 # The preferences draw too.
 class Preferences:
     layout = None

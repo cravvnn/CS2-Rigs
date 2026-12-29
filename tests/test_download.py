@@ -44,3 +44,109 @@ def test_extract_verified_accepts_valid_archive_and_rejects_bad_digest(tmp_path:
 
     with pytest.raises(download.DownloadError):
         download.extract_verified(archive, "0" * 64, dest)
+
+
+def test_any_installed_cli_prefers_pinned_and_falls_back_newest_first(tmp_path: Path):
+    tools = tmp_path / "tools"
+    assert download.any_installed_cli(tools) is None
+
+    # Ignore partial staging directories and empty placeholder binaries.
+    partial = tools / "source2viewer-21.2.1234.partial"
+    partial.mkdir(parents=True)
+    (partial / converter.CLI_NAME).write_bytes(b"partial")
+    empty = tools / "source2viewer-21.1"
+    empty.mkdir(parents=True)
+    (empty / converter.CLI_NAME).write_bytes(b"")
+    assert download.any_installed_cli(tools) is None
+
+    # With two older builds present, pick the newest older build.
+    old_20 = tools / "source2viewer-20.9"
+    old_20.mkdir(parents=True)
+    (old_20 / converter.CLI_NAME).write_bytes(b"cli-20.9")
+    old_21 = tools / "source2viewer-21.1"
+    (old_21 / converter.CLI_NAME).write_bytes(b"cli-21.1")
+    fallback = download.any_installed_cli(tools)
+    assert fallback == old_21 / converter.CLI_NAME
+    assert download.cli_version_of(fallback) == "21.1"
+
+    # Once the pinned build exists, prefer it over older builds.
+    pinned = download.cli_dir(tools)
+    pinned.mkdir(parents=True)
+    (pinned / converter.CLI_NAME).write_bytes(b"cli-pinned")
+    chosen = download.any_installed_cli(tools)
+    assert chosen == pinned / converter.CLI_NAME
+    assert download.cli_version_of(chosen) == download.CLI_VERSION
+
+
+def test_cleanup_old_clis_only_runs_when_pinned_is_present(tmp_path: Path):
+    tools = tmp_path / "tools"
+    old_21 = tools / "source2viewer-21.1"
+    old_21.mkdir(parents=True)
+    (old_21 / converter.CLI_NAME).write_bytes(b"old")
+    unrelated = tools / "other-tool"
+    unrelated.mkdir(parents=True)
+    partial = tools / "source2viewer-21.2.99.partial"
+    partial.mkdir(parents=True)
+
+    # Without the pinned build, nothing is deleted.
+    assert download.cleanup_old_clis(tools) == []
+    assert old_21.is_dir()
+
+    # Once the pinned build exists, only older managed source2viewer-* builds are deleted.
+    pinned = download.cli_dir(tools)
+    pinned.mkdir(parents=True)
+    (pinned / converter.CLI_NAME).write_bytes(b"new")
+    removed = download.cleanup_old_clis(tools)
+    assert removed == [old_21]
+    assert not old_21.exists()
+    assert pinned.is_dir()
+    assert unrelated.is_dir()
+    assert partial.is_dir()
+
+
+def test_download_cli_reports_progress_and_respects_cleanup_flag(tmp_path: Path, monkeypatch):
+    tools = tmp_path / "tools"
+    old_21 = tools / "source2viewer-21.1"
+    old_21.mkdir(parents=True)
+    (old_21 / converter.CLI_NAME).write_bytes(b"old")
+
+    archive_path = tmp_path / "payload.zip"
+    with zipfile.ZipFile(archive_path, "w") as bundle:
+        bundle.writestr(converter.CLI_NAME, b"x" * 1024)
+    payload = archive_path.read_bytes()
+    digest = hashlib.sha256(payload).hexdigest()
+
+    class FakeResponse:
+        def __init__(self, data: bytes):
+            self._data = data
+            self._offset = 0
+            self.headers = {"Content-Length": str(len(data))}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self, size: int = -1) -> bytes:
+            if self._offset >= len(self._data):
+                return b""
+            end = len(self._data) if size < 0 else self._offset + min(size, 256)
+            chunk = self._data[self._offset:end]
+            self._offset = end
+            return chunk
+
+    monkeypatch.setattr(download, "asset_for_platform", lambda *_: ("https://example/cli.zip", "cli.zip", digest))
+    monkeypatch.setattr(download.urllib.request, "urlopen", lambda req, timeout=60.0: FakeResponse(payload))
+
+    progress: list[tuple[int, int | None]] = []
+    cli = download.download_cli(tools, on_progress=lambda done, total: progress.append((done, total)), cleanup_old=False)
+    assert cli == download.cli_dir(tools) / converter.CLI_NAME
+    assert progress[0] == (0, len(payload))
+    assert progress[-1] == (len(payload), len(payload))
+    assert len(progress) >= 3
+    assert old_21.is_dir()  # deferred when cleanup_old=False
+
+    # Second call sees installed pinned build and cleans up when cleanup_old=True.
+    assert download.download_cli(tools, cleanup_old=True) == cli
+    assert not old_21.exists()

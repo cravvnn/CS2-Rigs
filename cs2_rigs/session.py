@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import re
 import tempfile
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -18,6 +20,7 @@ from .core import finish as finish_mod
 from .core import glb as glb_mod
 from .core import gloves as gloves_mod
 from .core import loadouts as loadouts_mod
+from .core import log as log_mod
 from .core import patches as patches_mod
 from .core import skins as skins_mod
 from .core import stickers as stickers_mod
@@ -478,6 +481,17 @@ def _stored_version(path: Path) -> int | None:
 
 
 _session: Session | None = None
+_session_fallback_version: str = ""
+_dl_lock = threading.Lock()
+_dl_status: str = "idle"  # idle, downloading, pending_switch, failed
+_dl_downloaded: int = 0
+_dl_total: int | None = None
+_dl_error: str = ""
+_dl_thread: threading.Thread | None = None
+_dl_timer_registered: bool = False
+_dl_can_switch: Callable[[], bool] | None = None
+_dl_on_ready: Callable[[], None] | None = None
+_dl_updating_existing: bool = False
 
 
 def _preferences():
@@ -492,8 +506,9 @@ def _setting(name: str, env: str) -> str:
 
 
 def reset() -> None:
-    global _session
+    global _session, _session_fallback_version
     _session = None
+    _session_fallback_version = ""
 
 
 def cache_root() -> Path:
@@ -501,8 +516,16 @@ def cache_root() -> Path:
     return Path(_setting("cache_dir", ENV_CACHE) or default_cache_root())
 
 
+def _tools_dir() -> Path:
+    return Cache(cache_root(), "").tools_dir
+
+
+def _custom_cli() -> Path | None:
+    return find_cli(_setting("converter_path", "CS2RIG_S2V_CLI") or None)
+
+
 def get() -> Session:
-    global _session
+    global _session, _session_fallback_version
     if _session is not None:
         return _session
     game_dir = _setting("game_dir", ENV_GAME)
@@ -515,12 +538,16 @@ def get() -> Session:
         raise SetupError("Counter-Strike 2 was not found. Set the game folder in the add-on preferences.")
     root = cache_root()
     tools_dir = Cache(root, install.version()).tools_dir
-    cli = find_cli(_setting("converter_path", "CS2RIG_S2V_CLI") or None) or download.installed_cli(tools_dir)
+    custom = _custom_cli()
+    pinned = None if custom is not None else download.installed_cli(tools_dir)
+    fallback = None if (custom is not None or pinned is not None) else download.any_installed_cli(tools_dir)
+    cli = custom or pinned or fallback
     if cli is None:
         raise ConverterMissing(
-            f"{CLI_NAME} is needed to read the game files. Press Download Converter, "
+            f"{CLI_NAME} is needed to read the game files. Allow online access in Preferences > System, "
             "or set its path in the add-on preferences."
         )
+    _session_fallback_version = download.cli_version_of(fallback) if fallback is not None else ""
     converter = Converter(cli)
     _session = Session(install, converter, Cache(root, install.version(), converter.tag()))
     return _session
@@ -542,6 +569,159 @@ def setup_problem() -> tuple[str, str] | None:
     return None
 
 
+def needs_converter_download() -> bool:
+    """True when no custom CLI is configured and the pinned converter version is not installed."""
+    if _custom_cli() is not None:
+        return False
+    return download.installed_cli(_tools_dir()) is None
+
+
+def fallback_converter_version() -> str:
+    """Version of an older managed converter currently used as fallback, or '' (zero disk I/O)."""
+    return _session_fallback_version
+
+
+def converter_download_state() -> tuple[str, int, int | None, str, bool]:
+    """Thread-safe snapshot: (status, downloaded_bytes, total_bytes, error, updating_existing)."""
+    with _dl_lock:
+        return _dl_status, _dl_downloaded, _dl_total, _dl_error, _dl_updating_existing
+
+
+def converter_progress_text() -> str:
+    """Human-readable status line for the panel while the converter downloads or switches."""
+    status, downloaded, total, _error, updating = converter_download_state()
+    verb = "Updating converter to" if updating else "Downloading converter"
+    if status == "pending_switch":
+        return f"Converter {download.CLI_VERSION} ready (waiting for active job)..."
+    if total and total > 0:
+        pct = min(100, int(downloaded * 100 / total))
+        return f"{verb} {download.CLI_VERSION}... {pct}% ({downloaded / 1e6:.0f} / {total / 1e6:.0f} MB)"
+    if downloaded > 0:
+        return f"{verb} {download.CLI_VERSION}... {downloaded / 1e6:.0f} MB"
+    return f"{verb} {download.CLI_VERSION}..."
+
+
+def _redraw_views() -> None:
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is None:
+        return
+    for window in wm.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+
+
+def _converter_worker(tools_dir: Path) -> None:
+    global _dl_status, _dl_downloaded, _dl_total, _dl_error
+
+    def on_progress(done: int, total: int | None) -> None:
+        global _dl_downloaded, _dl_total
+        with _dl_lock:
+            _dl_downloaded = done
+            _dl_total = total
+
+    try:
+        # Keep older versions on disk until the main thread confirms no job is using them.
+        download.download_cli(tools_dir, on_progress=on_progress, cleanup_old=False)
+    except download.DownloadError as exc:
+        with _dl_lock:
+            _dl_status = "failed"
+            _dl_error = str(exc)
+        log_mod.logger.warning("converter download failed: %s", exc)
+        return
+    with _dl_lock:
+        _dl_status = "pending_switch"
+        _dl_error = ""
+    log_mod.logger.info("converter %s downloaded and verified", download.CLI_VERSION)
+
+
+def _poll_converter_download() -> float | None:
+    global _dl_status, _dl_downloaded, _dl_total, _dl_error, _dl_timer_registered
+    with _dl_lock:
+        status = _dl_status
+        can_switch = _dl_can_switch
+        on_ready = _dl_on_ready
+    _redraw_views()
+    if status == "downloading":
+        return 0.25
+    if status == "pending_switch":
+        if can_switch is not None and not can_switch():
+            return 1.0
+        reset()
+        removed = download.cleanup_old_clis(_tools_dir())
+        if removed:
+            log_mod.logger.info("removed old converter folder(s): %s", ", ".join(p.name for p in removed))
+        with _dl_lock:
+            _dl_status = "idle"
+            _dl_downloaded = 0
+            _dl_total = None
+            _dl_error = ""
+            _dl_timer_registered = False
+        if on_ready is not None:
+            on_ready()
+        _redraw_views()
+        return None
+    with _dl_lock:
+        _dl_timer_registered = False
+    return None
+
+
+def start_converter_download(
+    *,
+    asked: bool = False,
+    can_switch: Callable[[], bool] | None = None,
+    on_ready: Callable[[], None] | None = None,
+) -> bool:
+    """Download or update the pinned converter in the background without blocking Blender."""
+    global _dl_status, _dl_downloaded, _dl_total, _dl_error, _dl_thread
+    global _dl_timer_registered, _dl_can_switch, _dl_on_ready, _dl_updating_existing
+    tools_dir = _tools_dir()
+    if not needs_converter_download():
+        if can_switch is None or can_switch():
+            download.cleanup_old_clis(tools_dir)
+        return False
+    if not bpy.app.online_access or (bpy.app.background and not asked):
+        return False
+    with _dl_lock:
+        if can_switch is not None:
+            _dl_can_switch = can_switch
+        if on_ready is not None:
+            _dl_on_ready = on_ready
+        if _dl_thread is not None and _dl_thread.is_alive():
+            return True
+        if _dl_status == "pending_switch":
+            return True
+        _dl_updating_existing = download.any_installed_cli(tools_dir) is not None
+        _dl_status = "downloading"
+        _dl_downloaded = 0
+        _dl_total = None
+        _dl_error = ""
+        _dl_thread = threading.Thread(
+            target=_converter_worker,
+            args=(tools_dir,),
+            name="cs2rig-converter-download",
+            daemon=True,
+        )
+        _dl_thread.start()
+        should_register = not bpy.app.background and not _dl_timer_registered
+        if should_register:
+            _dl_timer_registered = True
+    if should_register:
+        bpy.app.timers.register(_poll_converter_download, first_interval=0.25, persistent=True)
+    return True
+
+
+def stop_converter_download() -> None:
+    """Unregister the converter download poll timer cleanly when unloading the add-on."""
+    global _dl_timer_registered, _dl_can_switch, _dl_on_ready
+    if bpy.app.timers.is_registered(_poll_converter_download):
+        bpy.app.timers.unregister(_poll_converter_download)
+    with _dl_lock:
+        _dl_timer_registered = False
+        _dl_can_switch = None
+        _dl_on_ready = None
+
+
 def check_game_version() -> bool:
     """Start again from the game files if the game was updated since they were read. True if it was."""
     if _session is None:
@@ -553,8 +733,7 @@ def check_game_version() -> bool:
 
 
 def download_converter() -> Path:
-    """Fetch the pinned converter into the cache's tools folder."""
-    cache = Cache(Path(_setting("cache_dir", ENV_CACHE) or default_cache_root()), "")
-    path = download.download_cli(cache.tools_dir)
+    """Fetch the pinned converter synchronously into the cache's tools folder."""
+    path = download.download_cli(_tools_dir(), cleanup_old=True)
     reset()
     return path

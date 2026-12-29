@@ -1160,12 +1160,33 @@ class CS2RIG_PatchName(bpy.types.PropertyGroup):
     pass  # the patch search label is stored in the built-in `name`
 
 
+def _no_active_jobs() -> bool:
+    """True when no background map, preview, glove or finish job is currently running."""
+    if _building() is not None:
+        return False
+    if _preview_job is not None and _preview_job.running:
+        return False
+    if _glove_job is not None and (_job_active(_glove_job) or _glove_job.busy):
+        return False
+    if _finish_job is not None and (_job_active(_finish_job) or _finish_job.busy):
+        return False
+    return True
+
+
+def _on_converter_ready() -> None:
+    _invalidate_thumbnail_count()
+    maps.invalidate_ui_caches()
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is not None and "converter" in getattr(wm, "cs2rig_error", "").lower():
+        wm.cs2rig_error = ""
+
+
 class CS2RIG_OT_download_converter(bpy.types.Operator):
     bl_idname = "cs2rig.download_converter"
     bl_label = "Download Converter (65 MB)"
     bl_description = (
-        f"Download Source2Viewer-CLI {CLI_VERSION} from its GitHub release. "
-        "Needs online access in Preferences > System. Blender waits until it finishes"
+        f"Download Source2Viewer-CLI {CLI_VERSION} from its GitHub release in the background. "
+        "Needs online access in Preferences > System"
     )
 
     @_reports_errors
@@ -1173,8 +1194,19 @@ class CS2RIG_OT_download_converter(bpy.types.Operator):
         if not bpy.app.online_access:
             _report_error(self, context, "Blender is set to work offline. Allow online access in Preferences > System.")
             return {"CANCELLED"}
-        session.download_converter()
-        self.report({"INFO"}, "The converter is ready.")
+        if bpy.app.background:
+            session.download_converter()
+            self.report({"INFO"}, "The converter is ready.")
+            return {"FINISHED"}
+        started = session.start_converter_download(
+            asked=True,
+            can_switch=_no_active_jobs,
+            on_ready=_on_converter_ready,
+        )
+        if started:
+            self.report({"INFO"}, f"Downloading converter {CLI_VERSION} in the background.")
+        else:
+            self.report({"INFO"}, "The converter is ready.")
         return {"FINISHED"}
 
 
@@ -3896,6 +3928,9 @@ def _next_hint(
 ) -> str:
     """One line that says what to do next in the state the panel is in."""
     if not _agent_items:
+        dl_status = session.converter_download_state()[0]
+        if dl_status in ("downloading", "pending_switch") and session.setup_problem() is not None:
+            return f"Next: waiting for converter {CLI_VERSION} to finish downloading."
         return "Next: read the game files, then import an agent or weapon."
     if standalone is not None:
         if not paint.worn_skin(standalone):
@@ -4884,14 +4919,33 @@ class CS2RIG_PT_main(bpy.types.Panel):
         wm = context.window_manager
         _draw_update(layout)
         problem = session.setup_problem()
+        dl_status, _dl_done, _dl_total, dl_err, _dl_updating = session.converter_download_state()
+        if dl_status in ("downloading", "pending_switch"):
+            layout.label(text=session.converter_progress_text(), icon="TIME")
         if problem is not None and problem[0] == "game":
             col = layout.column()
             col.alert = True
             col.label(text=problem[1], icon="ERROR")
             layout.operator("cs2rig.show_preferences", icon="PREFERENCES")
         elif problem is not None:
-            layout.label(text="The converter is needed once (65 MB).", icon="INFO")
-            layout.operator("cs2rig.download_converter", icon="IMPORT")
+            if dl_status == "failed":
+                col = layout.column()
+                col.alert = True
+                col.label(text=dl_err or f"Could not download converter {CLI_VERSION}.", icon="ERROR")
+                layout.operator("cs2rig.download_converter", text="Retry Converter Download", icon="IMPORT")
+            elif dl_status not in ("downloading", "pending_switch"):
+                layout.label(text="The converter is needed once (65 MB).", icon="INFO")
+                layout.operator("cs2rig.download_converter", icon="IMPORT")
+        elif dl_status == "failed":
+            row = layout.row(align=True)
+            row.label(text=f"Converter update to {CLI_VERSION} failed.", icon="ERROR")
+            row.operator("cs2rig.download_converter", text="Retry", icon="FILE_REFRESH")
+        elif dl_status == "idle":
+            fallback = session.fallback_converter_version()
+            if fallback:
+                row = layout.row(align=True)
+                row.label(text=f"Using converter {fallback}; {CLI_VERSION} available.", icon="INFO")
+                row.operator("cs2rig.download_converter", text="Update", icon="IMPORT")
         if not _agent_items and problem is None:
             col = layout.column()
             col.scale_y = 1.4
@@ -5088,6 +5142,7 @@ def register():
         bpy.app.handlers.load_post.append(_on_file_loaded)
     _start_log()
     updater.start_check(_addon_version())
+    session.start_converter_download(can_switch=_no_active_jobs, on_ready=_on_converter_ready)
     wm = bpy.types.WindowManager
     wm.cs2rig_agent = EnumProperty(name="Agent", description="The agent to import. CT agents are listed first", items=lambda self, context: _agent_items or _PRESS_REFRESH)
     wm.cs2rig_auto_rig = BoolProperty(
@@ -5680,6 +5735,7 @@ def unregister():
     if _on_file_loaded in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_file_loaded)
     mapcrop_mod.stop_live_crop(None, restore=False)
+    session.stop_converter_download()
     _cancel_jobs()
     _map_job = _preview_job = _glove_job = _finish_job = None
     if _exit_hooked:
