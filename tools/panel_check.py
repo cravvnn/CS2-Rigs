@@ -32,6 +32,7 @@ ENUM_ITEMS = {
     "cs2rig_map_spot": lambda: cs2_rigs._spot_items(None, bpy.context),
     "cs2rig_sticker_slot": lambda: cs2_rigs._sticker_slot_items,
     "cs2rig_hdri": lambda: cs2_rigs._hdri_items,
+    "cs2rig_studio_saved": lambda: cs2_rigs._studio_saved_enum(None, bpy.context),
     "cs2rig_preset": lambda: cs2_rigs._preset_enum(None, bpy.context),
     "cs2rig_holster_weapon": lambda: cs2_rigs._weapon_items,
     "cs2rig_prop": lambda: cs2_rigs._prop_items,
@@ -772,7 +773,7 @@ for expected in (
     "cs2rig_crop_radius",
     "cs2rig_match_clips",
     "cs2rig_studio_preset",
-    "cs2rig_studio_backdrop",
+    "cs2rig_studio_backdrop_mode",
     "cs2rig_hdri",
     "cs2rig_hdri_strength",
     "cs2rig_hdri_rotation",
@@ -1094,11 +1095,36 @@ assert cs2_rigs.mapcrop_mod.crop_state(context, "de_dust2_vanity") is not None
 assert bpy.ops.cs2rig.reset_map_crop(name="de_dust2_vanity") == {"FINISHED"}
 assert cs2_rigs.mapcrop_mod.crop_state(context, "de_dust2_vanity") is None
 
-# Studio Kit active, turntable toggled on, then cleanly removed.
+# Studio Kit active, expanded v0.9.0 controls, turntable toggled on, then cleanly removed.
 assert bpy.ops.cs2rig.add_studio() == {"FINISHED"}
 studio_on = draw("studio active", context)
-for expected in ("cs2rig.frame_studio", "cs2rig.toggle_turntable", "cs2rig.remove_studio"):
+for expected in (
+    "cs2rig.browse_studio",
+    "cs2rig.load_custom_hdri",
+    "cs2rig.frame_studio",
+    "cs2rig.toggle_turntable",
+    "cs2rig.remove_studio",
+    "cs2rig.save_studio_preset",
+    "cs2rig.load_studio_preset",
+    "cs2rig.delete_studio_preset",
+):
     assert expected in studio_on["operators"], f"the panel did not draw {expected}"
+for expected_prop in (
+    "cs2rig_studio_preset",
+    "cs2rig_studio_backdrop_mode",
+    "cs2rig_studio_exposure",
+    "cs2rig_studio_rig_rotation",
+    "cs2rig_studio_framing",
+    "cs2rig_studio_focal",
+    "cs2rig_studio_dof",
+    "cs2rig_studio_key_scale",
+    "cs2rig_studio_turntable_mode",
+):
+    assert expected_prop in studio_on["names"], f"the panel did not draw {expected_prop}"
+wm.cs2rig_studio_backdrop_mode = "reflective"
+studio_refl = draw("studio reflective floor", context)
+assert "cs2rig_studio_floor_roughness" in studio_refl["names"], studio_refl["names"]
+wm.cs2rig_studio_backdrop_mode = "bowl"
 assert bpy.ops.cs2rig.toggle_turntable() == {"FINISHED"}
 studio_closed = draw("studio active with turntable, closed", context, all_closed=True)
 assert studio_closed["sections"]["cs2rig_studio"]["header_texts"] == ["Studio", "Studio · Turntable"]
@@ -1193,7 +1219,7 @@ class Preferences:
 
 prefs = Preferences()
 prefs.layout = Layout()
-for name in ("game_dir", "converter_path", "cache_dir", "log_dir"):
+for name in ("game_dir", "converter_path", "cache_dir", "hdri_dir", "log_dir"):
     setattr(prefs, name, "")
 cs2_rigs.CS2RIG_Preferences.draw(prefs, context)
 print("PANEL preferences:", len(prefs.layout.node.children), "items")

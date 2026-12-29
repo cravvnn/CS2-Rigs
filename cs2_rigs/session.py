@@ -20,11 +20,13 @@ from .core import download
 from .core import finish as finish_mod
 from .core import glb as glb_mod
 from .core import gloves as gloves_mod
+from .core import hdri as hdri_core
 from .core import loadouts as loadouts_mod
 from .core import log as log_mod
 from .core import patches as patches_mod
 from .core import skins as skins_mod
 from .core import stickers as stickers_mod
+from .core import studio as studio_core
 from .core import viewmodel as viewmodel_mod
 from .core.cache import Cache, default_cache_root
 from .core.converter import CLI_NAME, Converter, exported_path, find_cli
@@ -32,7 +34,59 @@ from .core.steam import GameInstall, find_install
 
 ENV_GAME = "CS2RIG_GAME_DIR"
 ENV_CACHE = "CS2RIG_CACHE_DIR"
+ENV_HDRI = "CS2RIG_HDRI_DIR"
 WEAPON_RIG_CLIP = "dropped"  # any clip will do: a weapon exported without one has no skeleton
+
+# Set by tests to keep their studio presets out of the user's real file.
+STUDIO_PRESET_PATH: Path | None = None
+
+_studio_preset_cache_key: tuple[str, int, int] | None = None
+_studio_preset_cache_data: dict[str, studio_core.StudioPreset] = {}
+_studio_preset_cache_names: list[str] = []
+
+
+class _CachedStudioPresetStore(studio_core.StudioPresetStore):
+    """StudioPresetStore with (path, mtime_ns, size) caching so UI redraws never re-parse JSON."""
+
+    def _stat_key(self) -> tuple[str, int, int]:
+        try:
+            st = self.path.stat()
+            return (str(self.path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (str(self.path), -1, -1)
+
+    def _ensure_cache(self) -> None:
+        global _studio_preset_cache_key, _studio_preset_cache_data, _studio_preset_cache_names
+        key = self._stat_key()
+        if key == _studio_preset_cache_key:
+            return
+        data = super().load()
+        _studio_preset_cache_key = key
+        _studio_preset_cache_data = data
+        _studio_preset_cache_names = sorted(data, key=str.casefold)
+
+    def load(self) -> dict[str, studio_core.StudioPreset]:
+        self._ensure_cache()
+        return dict(_studio_preset_cache_data)
+
+    def names(self) -> list[str]:
+        self._ensure_cache()
+        return list(_studio_preset_cache_names)
+
+    def get(self, name: str) -> studio_core.StudioPreset | None:
+        self._ensure_cache()
+        return _studio_preset_cache_data.get(name)
+
+    def save(self, preset: studio_core.StudioPreset) -> None:
+        global _studio_preset_cache_key
+        super().save(preset)
+        _studio_preset_cache_key = None
+
+    def delete(self, name: str) -> bool:
+        global _studio_preset_cache_key
+        deleted = super().delete(name)
+        _studio_preset_cache_key = None
+        return deleted
 
 
 class SetupError(RuntimeError):
@@ -77,6 +131,8 @@ class Session:
     _charm_by_id: dict | None = None
     _charm_by_name: dict | None = None
     _patch_by_name: dict | None = None
+    _cs2_hdris: list | None = None
+    _custom_hdris_cache: tuple[str, int, list] | None = None
 
     def entries(self) -> list:
         """The package's file listing, read once and shared by the lists that need it."""
@@ -470,6 +526,50 @@ class Session:
         path = self.converter.export_clip(self.install.main_package, source or clip, self.cache.clip_export_dir(clip), compose)
         return path, compose
 
+    def hdris(self) -> list[hdri_core.Skybox]:
+        """CS2 skies, curated direct EXRs, optional map-VPK skies, and mtime-cached custom HDRIs."""
+        if self._cs2_hdris is None:
+            self._cs2_hdris = hdri_core.available(
+                self.cache.hdri_dir,
+                self.converter,
+                self.install.main_package,
+                entries=self.entries,
+                maps_dir=self.install.maps_dir,
+            )
+        folder = custom_hdri_dir()
+        try:
+            mtime = folder.stat().st_mtime_ns if folder.is_dir() else -1
+        except OSError:
+            mtime = -1
+        folder_key = str(folder)
+        if self._custom_hdris_cache is None or self._custom_hdris_cache[0] != folder_key or self._custom_hdris_cache[1] != mtime:
+            self._custom_hdris_cache = (folder_key, mtime, hdri_core.scan_custom_hdris(folder))
+        custom = self._custom_hdris_cache[2]
+        if not custom:
+            return list(self._cs2_hdris)
+        return list(self._cs2_hdris) + list(custom)
+
+    def extract_hdri(self, skybox: hdri_core.Skybox) -> hdri_core.Sky:
+        """Extract/validate an HDRI and generate its cached 256x128 preview thumbnail."""
+        from . import hdri as hdri_rt
+
+        sky = hdri_core.extract(
+            self.converter,
+            Path(self.install.main_package),
+            skybox,
+            self.cache.hdri_dir / skybox.key,
+            game_csgo_dir=self.install.content_dir,
+        )
+        hdri_rt.ensure_thumbnail(
+            Path(sky.file),
+            self.cache.hdri_thumb_dir / f"{sky.key}.png",
+        )
+        return sky
+
+    def studio_presets(self) -> _CachedStudioPresetStore:
+        """Cached store for user-saved Studio & HDRI presets."""
+        return studio_presets_store(self.cache.studio_presets_file)
+
 
 def _stored_version(path: Path) -> int | None:
     """The version a cached list was written with, read from the start of the file."""
@@ -522,6 +622,22 @@ def reset() -> None:
 def cache_root() -> Path:
     """Where converted files are kept, read without needing the game itself."""
     return Path(_setting("cache_dir", ENV_CACHE) or default_cache_root())
+
+
+def custom_hdri_dir() -> Path:
+    """User custom HDRI folder from preferences/env, falling back to cache.user_hdri_dir."""
+    configured = _setting("hdri_dir", ENV_HDRI)
+    if configured:
+        return Path(configured)
+    return Cache(cache_root(), "").user_hdri_dir
+
+
+def studio_presets_store(path: Path | None = None) -> _CachedStudioPresetStore:
+    """Return the mtime-cached StudioPresetStore for `STUDIO_PRESET_PATH`, `path`, or the default cache root."""
+    if STUDIO_PRESET_PATH is not None:
+        return _CachedStudioPresetStore(STUDIO_PRESET_PATH)
+    target = Path(path) if path is not None else Cache(cache_root(), "").studio_presets_file
+    return _CachedStudioPresetStore(target)
 
 
 def _tools_dir() -> Path:

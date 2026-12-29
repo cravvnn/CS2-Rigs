@@ -16,7 +16,7 @@ from bpy_extras.io_utils import ImportHelper
 
 from . import attachments as attachment_mod
 from . import campath as campath_mod
-from . import clip_browser, clip_previews, eyes, fp_rig, gloves, hdri, importer, loadouts, mapcrop as mapcrop_mod, maplive as maplive_mod, mapnav, maps, nla, paint, patches, props as props_mod, rig, session, stickers, studio, updater, viewmodel, weapon_rig
+from . import clip_browser, clip_previews, eyes, fp_rig, gloves, hdri, importer, loadouts, mapcrop as mapcrop_mod, maplive as maplive_mod, mapnav, maps, nla, paint, patches, props as props_mod, rig, session, stickers, studio, studio_browser, updater, viewmodel, weapon_rig
 from .core import attachments as attachments_core
 from .core import cache as cache_mod
 from .core import campath as campath_core
@@ -94,6 +94,25 @@ _studio_preset_items: list[tuple[str, str, str]] = [
     (studio_core.PRESETS[key].key, studio_core.PRESETS[key].label, studio_core.PRESETS[key].description)
     for key in studio_core.PRESET_ORDER
 ]
+_studio_backdrop_mode_items: list[tuple[str, str, str]] = [
+    (key, studio_core.BACKDROP_MODE_LABELS[key], f"Studio backdrop mode: {studio_core.BACKDROP_MODE_LABELS[key]}")
+    for key in studio_core.BACKDROP_MODES
+]
+_studio_framing_items: list[tuple[str, str, str]] = [
+    (studio_core.FRAMING_PRESETS[key].key, studio_core.FRAMING_PRESETS[key].label, studio_core.FRAMING_PRESETS[key].description)
+    for key in studio_core.FRAMING_ORDER
+]
+_studio_turntable_mode_items: list[tuple[str, str, str]] = [
+    ("camera", "Orbit Camera", "Orbit the studio camera and lights 360 degrees around the subject"),
+    ("lights", "Spin Lights", "Keep the camera fixed and spin the studio lighting rig 360 degrees"),
+]
+_hdri_bg_mode_items: list[tuple[str, str, str]] = [
+    (key, hdri_core.BACKGROUND_MODE_LABELS[key], f"Camera background mode: {hdri_core.BACKGROUND_MODE_LABELS[key]}")
+    for key in hdri_core.BACKGROUND_MODES
+]
+_studio_saved_items: list[tuple[str, str, str]] = [
+    ("NONE", "No preset", "Choose a saved studio preset to load")
+]
 _pov_preset_items: list[tuple[str, str, str]] = [
     (vm_core.PRESETS[key].key, vm_core.PRESETS[key].label, vm_core.PRESETS[key].description)
     for key in vm_core.PRESET_ORDER
@@ -107,12 +126,119 @@ _spot_enum_items: list[tuple[str, str, str]] = []
 _spot_choices: dict[str, tuple[str, object]] = {}
 
 
+def _on_studio_preset_changed(self, context) -> None:
+    """Apply a newly selected lighting preset live and reset any custom backdrop color override."""
+    global _syncing_studio
+    if _syncing_studio or context is None or context.scene is None:
+        return
+    preset = studio_core.get_preset(self.cs2rig_studio_preset)
+    _syncing_studio = True
+    try:
+        self.cs2rig_studio_backdrop_color = preset.backdrop.color
+    finally:
+        _syncing_studio = False
+    if studio.has_studio(context.scene):
+        studio.apply_studio_look(
+            context,
+            preset.key,
+            backdrop_mode=self.cs2rig_studio_backdrop_mode,
+            backdrop_color=None,
+            floor_roughness=self.cs2rig_studio_floor_roughness,
+            exposure=self.cs2rig_studio_exposure,
+            rig_rotation=self.cs2rig_studio_rig_rotation,
+            key_scale=self.cs2rig_studio_key_scale,
+            fill_scale=self.cs2rig_studio_fill_scale,
+            rim_scale=self.cs2rig_studio_rim_scale,
+        )
+
+
 def _on_studio_setting_changed(self, context) -> None:
-    """Update the studio lighting and backdrop live when the user tweaks a Studio setting."""
+    """Update studio lighting, exposure, light rotation, scales and backdrop mode live."""
+    global _syncing_studio
+    if _syncing_studio or context is None or context.scene is None:
+        return
+    _syncing_studio = True
+    try:
+        self.cs2rig_studio_backdrop = self.cs2rig_studio_backdrop_mode != "off"
+    finally:
+        _syncing_studio = False
+    if studio.has_studio(context.scene):
+        studio.apply_studio_look(
+            context,
+            self.cs2rig_studio_preset,
+            backdrop_mode=self.cs2rig_studio_backdrop_mode,
+            floor_roughness=self.cs2rig_studio_floor_roughness,
+            exposure=self.cs2rig_studio_exposure,
+            rig_rotation=self.cs2rig_studio_rig_rotation,
+            key_scale=self.cs2rig_studio_key_scale,
+            fill_scale=self.cs2rig_studio_fill_scale,
+            rim_scale=self.cs2rig_studio_rim_scale,
+        )
+
+
+def _on_studio_legacy_backdrop_changed(self, context) -> None:
+    """Keep legacy cs2rig_studio_backdrop bool synchronized with cs2rig_studio_backdrop_mode."""
+    global _syncing_studio
+    if _syncing_studio or context is None or context.scene is None:
+        return
+    new_mode = "bowl" if self.cs2rig_studio_backdrop else "off"
+    _syncing_studio = True
+    try:
+        self.cs2rig_studio_backdrop_mode = new_mode
+    finally:
+        _syncing_studio = False
+    if studio.has_studio(context.scene):
+        studio.apply_studio_look(context, self.cs2rig_studio_preset, backdrop_mode=new_mode)
+
+
+def _on_studio_backdrop_color_changed(self, context) -> None:
     if _syncing_studio or context is None or context.scene is None:
         return
     if studio.has_studio(context.scene):
-        studio.apply_studio_look(context, self.cs2rig_studio_preset, self.cs2rig_studio_backdrop)
+        studio.apply_studio_look(
+            context,
+            self.cs2rig_studio_preset,
+            backdrop_mode=self.cs2rig_studio_backdrop_mode,
+            backdrop_color=tuple(float(c) for c in self.cs2rig_studio_backdrop_color),
+        )
+
+
+def _on_studio_framing_changed(self, context) -> None:
+    global _syncing_studio
+    if _syncing_studio or context is None or context.scene is None:
+        return
+    preset = studio_core.get_framing(self.cs2rig_studio_framing)
+    _syncing_studio = True
+    try:
+        self.cs2rig_studio_focal = preset.focal_mm
+    finally:
+        _syncing_studio = False
+    if studio.has_studio(context.scene):
+        studio.frame_subject(context, framing_key=preset.key, focal_mm=preset.focal_mm)
+
+
+def _on_studio_camera_changed(self, context) -> None:
+    if _syncing_studio or context is None or context.scene is None:
+        return
+    if studio.has_studio(context.scene):
+        studio.apply_camera_settings(
+            context,
+            focal_length=self.cs2rig_studio_focal,
+            dof_enabled=self.cs2rig_studio_dof,
+            dof_fstop=self.cs2rig_studio_dof_fstop,
+        )
+
+
+def _on_studio_turntable_option_changed(self, context) -> None:
+    if _syncing_studio or context is None or context.scene is None:
+        return
+    if studio.has_studio(context.scene) and studio.has_turntable(context.scene):
+        studio.set_turntable(
+            context,
+            True,
+            mode=self.cs2rig_studio_turntable_mode,
+            clockwise=self.cs2rig_studio_turntable_cw,
+        )
 
 
 def _on_hdri_strength_changed(self, context) -> None:
@@ -129,6 +255,34 @@ def _on_hdri_rotation_changed(self, context) -> None:
         return
     if hdri.has_hdri(context.scene):
         hdri.set_rotation(context.scene, self.cs2rig_hdri_rotation)
+
+
+def _on_hdri_temperature_changed(self, context) -> None:
+    if _syncing_hdri or context is None or context.scene is None:
+        return
+    if hdri.has_hdri(context.scene):
+        hdri.set_temperature(context.scene, self.cs2rig_hdri_temperature)
+
+
+def _on_hdri_bg_mode_changed(self, context) -> None:
+    if _syncing_hdri or context is None or context.scene is None:
+        return
+    if hdri.has_hdri(context.scene):
+        hdri.set_bg_mode(context.scene, self.cs2rig_hdri_bg_mode)
+
+
+def _on_hdri_bg_blur_changed(self, context) -> None:
+    if _syncing_hdri or context is None or context.scene is None:
+        return
+    if hdri.has_hdri(context.scene):
+        hdri.set_bg_blur(context.scene, self.cs2rig_hdri_bg_blur)
+
+
+def _on_hdri_bg_color_changed(self, context) -> None:
+    if _syncing_hdri or context is None or context.scene is None:
+        return
+    if hdri.has_hdri(context.scene):
+        hdri.set_bg_color(context.scene, tuple(float(c) for c in self.cs2rig_hdri_bg_color))
 
 
 def _target_live_map(context) -> str:
@@ -295,6 +449,22 @@ def _on_live_target_changed(self, context) -> None:
 
 def _hdri_enum(self, context):
     return _hdri_items or [("NONE", "No CS2 skies", "Read the game files to list the game's skies")]
+
+
+def _studio_saved_enum(self, context):
+    names = session.studio_presets_store().names()
+    items = [("NONE", "No preset", "Choose a saved studio preset to load")]
+    items += [(name, name, "A saved studio preset") for name in names]
+    _studio_saved_items[:] = items
+    return _studio_saved_items
+
+
+def _refresh_custom_hdris() -> None:
+    try:
+        current = session.get()
+    except RuntimeError:
+        return
+    _fill_hdri(current)
 
 
 def _fill_charms(context: bpy.types.Context, charm_list: list[attachments_core.Charm]) -> None:
@@ -908,21 +1078,24 @@ def _fill_lists(context: bpy.types.Context, current: session.Session) -> None:
 
 
 def _fill_hdri(current: session.Session) -> None:
-    """List the game's skies. The catalogue is built once and kept in the cache."""
+    """List CS2 skies, curated direct EXRs, optional map-VPK skies, and custom user HDRIs."""
     try:
-        skies = hdri_core.available(
-            current.cache.hdri_dir,
-            current.converter,
-            current.install.main_package,
-            entries=current.entries,
-        )
+        skies = current.hdris()
     except (RuntimeError, OSError) as exc:  # the rest of the panel still works without skies
         log_mod.logger.warning("listing the CS2 skies failed: %s", exc)
         return
     _hdri_skies.clear()
     _hdri_skies.update({sky.key: sky for sky in skies})
     _hdri_items[:] = [
-        (sky.key, sky.label, sky.material + (f", the sky {sky.map} uses" if sky.map else ""))
+        (
+            sky.key,
+            sky.label,
+            (
+                sky.file_path
+                if sky.source_kind == "file"
+                else (sky.texture or sky.material) + (f", the sky {sky.map} uses" if sky.map else "")
+            ),
+        )
         for sky in skies
     ]
 
@@ -1005,21 +1178,52 @@ def _sync_hdri_controls(context: bpy.types.Context) -> None:
         _choose(wm, "cs2rig_hdri", hdri.key(context.scene.world), _hdri_items)
         wm.cs2rig_hdri_strength = hdri.strength(context.scene)
         wm.cs2rig_hdri_rotation = hdri.rotation_offset(context.scene)
+        wm.cs2rig_hdri_temperature = hdri.temperature(context.scene)
+        _choose(wm, "cs2rig_hdri_bg_mode", hdri.bg_mode(context.scene), _hdri_bg_mode_items)
+        wm.cs2rig_hdri_bg_blur = hdri.bg_blur(context.scene)
+        wm.cs2rig_hdri_bg_color = hdri.bg_color(context.scene)
     finally:
         _syncing_hdri = False
 
 
+def _sync_studio_controls(context: bpy.types.Context) -> None:
+    """Point the Studio sliders and dropdowns at the active studio collection."""
+    global _syncing_studio
+    if context is None or not studio.has_studio(context.scene):
+        return
+    wm = context.window_manager
+    scene = context.scene
+    _syncing_studio = True
+    try:
+        _choose(wm, "cs2rig_studio_preset", studio.studio_preset(scene), _studio_preset_items)
+        mode = studio.studio_backdrop_mode(scene)
+        _choose(wm, "cs2rig_studio_backdrop_mode", mode, _studio_backdrop_mode_items)
+        wm.cs2rig_studio_backdrop = mode != "off"
+        wm.cs2rig_studio_backdrop_color = studio.studio_backdrop_color(scene)
+        wm.cs2rig_studio_floor_roughness = studio.studio_floor_roughness(scene)
+        wm.cs2rig_studio_exposure = studio.studio_exposure(scene)
+        wm.cs2rig_studio_rig_rotation = studio.studio_rig_rotation(scene)
+        ks, fs, rs = studio.studio_light_scales(scene)
+        wm.cs2rig_studio_key_scale = ks
+        wm.cs2rig_studio_fill_scale = fs
+        wm.cs2rig_studio_rim_scale = rs
+        _choose(wm, "cs2rig_studio_framing", studio.studio_framing(scene), _studio_framing_items)
+        wm.cs2rig_studio_focal = studio.studio_focal_length(scene)
+        dof_on, dof_fstop = studio.studio_dof(scene)
+        wm.cs2rig_studio_dof = dof_on
+        wm.cs2rig_studio_dof_fstop = dof_fstop
+        _choose(wm, "cs2rig_studio_turntable_mode", studio.studio_turntable_mode(scene), _studio_turntable_mode_items)
+        wm.cs2rig_studio_turntable_cw = studio.studio_turntable_clockwise(scene)
+    finally:
+        _syncing_studio = False
+
+
 def _sync_to_scene(context: bpy.types.Context) -> None:
     """Point the panel at what the scene has: studio settings, HDRI, agent/FP rig, weapon, finish, gloves and clip."""
-    global _syncing_studio, _syncing_pov
+    global _syncing_pov
     wm = context.window_manager
     if studio.has_studio(context.scene):
-        _syncing_studio = True
-        try:
-            _choose(wm, "cs2rig_studio_preset", studio.studio_preset(context.scene), _studio_preset_items)
-            wm.cs2rig_studio_backdrop = studio.studio_backdrop_enabled(context.scene)
-        finally:
-            _syncing_studio = False
+        _sync_studio_controls(context)
     if hdri.has_hdri(context.scene):
         _sync_hdri_controls(context)
     armature = importer.find_character_rig(context)
@@ -1133,6 +1337,12 @@ class CS2RIG_Preferences(bpy.types.AddonPreferences):
         description="Where converted game files are kept. Leave empty for the default",
         update=lambda self, context: session.reset(),
     )
+    hdri_dir: StringProperty(
+        name="Custom HDRI Folder",
+        subtype="DIR_PATH",
+        description="Folder containing custom .exr or .hdr environment maps. Leave empty for the default",
+        update=lambda self, context: _refresh_custom_hdris(),
+    )
     log_dir: StringProperty(
         name="Log Folder",
         subtype="DIR_PATH",
@@ -1148,6 +1358,7 @@ class CS2RIG_Preferences(bpy.types.AddonPreferences):
         row = layout.row()
         row.operator("cs2rig.clear_cache", text="Clear Old Game Versions").everything = False
         row.operator("cs2rig.clear_cache", text="Clear All Converted Files").everything = True
+        layout.prop(self, "hdri_dir")
         layout.prop(self, "log_dir")
         row = layout.row()
         row.operator("cs2rig.open_log_folder", icon="FILE_FOLDER")
@@ -3846,8 +4057,8 @@ class CS2RIG_OT_apply_hdri(bpy.types.Operator):
     bl_idname = "cs2rig.apply_hdri"
     bl_label = "Apply HDRI"
     bl_description = (
-        "Light the scene with the chosen CS2 sky, in one click. It takes about a second the first time, "
-        "then it is instant; HDRI Strength and HDRI Rotation adjust it live"
+        "Light the scene with the chosen CS2 or custom HDRI, in one click. It takes about a second the first time, "
+        "then it is instant; Strength, Rotation, Temperature and Background adjust it live"
     )
     bl_options = {"REGISTER", "UNDO"}
 
@@ -3865,15 +4076,44 @@ class CS2RIG_OT_apply_hdri(bpy.types.Operator):
             _report_error(self, context, "Choose a CS2 HDRI first.")
             return {"CANCELLED"}
         current = session.get()
-        sky = hdri_core.extract(
-            current.converter,
-            Path(current.install.main_package),
-            skybox,
-            current.cache.hdri_dir / skybox.key,
-        )
+        sky = current.extract_hdri(skybox)
         hdri.apply(context.scene, sky)
         _sync_hdri_controls(context)
-        self.report({"INFO"}, f"Lit with {sky.label}. Adjust it with HDRI Strength and HDRI Rotation.")
+        self.report({"INFO"}, f"Lit with {sky.label}. Adjust it with Strength, Rotation, Temperature and Background.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_load_custom_hdri(bpy.types.Operator, ImportHelper):
+    bl_idname = "cs2rig.load_custom_hdri"
+    bl_label = "Load HDRI File"
+    bl_description = "Load any local .exr or .hdr environment map onto the scene"
+    bl_options = {"REGISTER", "UNDO"}
+
+    filename_ext = ".exr"
+    filter_glob: StringProperty(default="*.exr;*.hdr", options={"HIDDEN"})
+
+    @_reports_errors
+    def execute(self, context):
+        path = Path(bpy.path.abspath(self.filepath))
+        if not path.is_file():
+            _report_error(self, context, f"HDRI file not found: {path}")
+            return {"CANCELLED"}
+        skybox = hdri_core.Skybox(
+            key=f"custom_{path.stem.lower()}",
+            label=path.stem,
+            category="custom",
+            source_kind="file",
+            file_path=str(path),
+        )
+        sky = hdri_core.extract(None, path, skybox, path.parent)
+        hdri.apply(context.scene, sky)
+        try:
+            current = session.get()
+            hdri.ensure_thumbnail(path, current.cache.hdri_thumb_dir / f"{sky.key}.png")
+        except RuntimeError:
+            pass
+        _sync_hdri_controls(context)
+        self.report({"INFO"}, f"Loaded custom HDRI: {sky.label}.")
         return {"FINISHED"}
 
 
@@ -3906,7 +4146,22 @@ class CS2RIG_OT_add_studio(bpy.types.Operator):
     def execute(self, context):
         wm = context.window_manager
         preset = studio_core.get_preset(wm.cs2rig_studio_preset)
-        studio.add_or_update_studio(context, preset.key, wm.cs2rig_studio_backdrop)
+        studio.add_or_update_studio(
+            context,
+            preset.key,
+            backdrop_mode=wm.cs2rig_studio_backdrop_mode,
+            framing=wm.cs2rig_studio_framing,
+            focal_length=wm.cs2rig_studio_focal,
+            dof_enabled=wm.cs2rig_studio_dof,
+            dof_fstop=wm.cs2rig_studio_dof_fstop,
+            exposure=wm.cs2rig_studio_exposure,
+            rig_rotation=wm.cs2rig_studio_rig_rotation,
+            key_scale=wm.cs2rig_studio_key_scale,
+            fill_scale=wm.cs2rig_studio_fill_scale,
+            rim_scale=wm.cs2rig_studio_rim_scale,
+            floor_roughness=wm.cs2rig_studio_floor_roughness,
+        )
+        _sync_studio_controls(context)
         self.report({"INFO"}, f"Studio ready ({preset.label}).")
         return {"FINISHED"}
 
@@ -3940,7 +4195,9 @@ class CS2RIG_OT_frame_studio(bpy.types.Operator):
 
     @_reports_errors
     def execute(self, context):
-        studio.frame_subject(context)
+        wm = context.window_manager
+        studio.frame_subject(context, framing_key=wm.cs2rig_studio_framing)
+        _sync_studio_controls(context)
         self.report({"INFO"}, "Framed the studio on the subject.")
         return {"FINISHED"}
 
@@ -3948,7 +4205,7 @@ class CS2RIG_OT_frame_studio(bpy.types.Operator):
 class CS2RIG_OT_toggle_turntable(bpy.types.Operator):
     bl_idname = "cs2rig.toggle_turntable"
     bl_label = "Turntable"
-    bl_description = "Orbit the studio camera and lights 360 degrees across the scene frame range without altering agent animation"
+    bl_description = "Orbit the studio camera or lights 360 degrees across the scene frame range without altering agent animation"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -3957,9 +4214,106 @@ class CS2RIG_OT_toggle_turntable(bpy.types.Operator):
 
     @_reports_errors
     def execute(self, context):
+        wm = context.window_manager
         enable = not studio.has_turntable(context.scene)
-        studio.set_turntable(context, enable)
+        studio.set_turntable(
+            context,
+            enable,
+            mode=wm.cs2rig_studio_turntable_mode,
+            clockwise=wm.cs2rig_studio_turntable_cw,
+        )
         self.report({"INFO"}, "Added 360° turntable." if enable else "Removed turntable.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_save_studio_preset(bpy.types.Operator):
+    bl_idname = "cs2rig.save_studio_preset"
+    bl_label = "Save"
+    bl_description = "Save the current Studio and HDRI setup as a named preset"
+    bl_options = {"REGISTER"}
+
+    name: StringProperty(name="Preset Name", description="The name to save this studio preset under")
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene is not None and (studio.has_studio(context.scene) or hdri.has_hdri(context.scene))
+
+    @_reports_errors
+    def execute(self, context):
+        wm = context.window_manager
+        name = self.name.strip() or wm.cs2rig_studio_saved_name.strip()
+        if not name and wm.cs2rig_studio_saved not in ("", "NONE"):
+            name = wm.cs2rig_studio_saved
+        if not name:
+            _report_error(self, context, "Type a studio preset name first.")
+            return {"CANCELLED"}
+        preset = studio.capture_preset(context, name)
+        session.studio_presets_store().save(preset)
+        wm.cs2rig_studio_saved_name = preset.name
+        _choose(wm, "cs2rig_studio_saved", preset.name, _studio_saved_enum(None, context))
+        self.report({"INFO"}, f"Saved studio preset '{preset.name}'.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_load_studio_preset(bpy.types.Operator):
+    bl_idname = "cs2rig.load_studio_preset"
+    bl_label = "Load"
+    bl_description = "Apply a saved Studio and HDRI preset to the scene"
+    bl_options = {"REGISTER", "UNDO"}
+
+    name: StringProperty(name="Preset Name", description="The saved studio preset to apply")
+
+    @classmethod
+    def poll(cls, context):
+        return bool(session.studio_presets_store().names())
+
+    @_reports_errors
+    def execute(self, context):
+        wm = context.window_manager
+        name = self.name.strip() or wm.cs2rig_studio_saved
+        if not name or name == "NONE":
+            _report_error(self, context, "Choose a saved studio preset first.")
+            return {"CANCELLED"}
+        preset = session.studio_presets_store().get(name)
+        if preset is None:
+            _report_error(self, context, f"Studio preset '{name}' is no longer there.")
+            return {"CANCELLED"}
+        sess = None
+        try:
+            sess = session.get()
+        except RuntimeError:
+            pass
+        studio.apply_preset(context, sess, preset)
+        _sync_to_scene(context)
+        self.report({"INFO"}, f"Loaded studio preset '{preset.name}'.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_delete_studio_preset(bpy.types.Operator):
+    bl_idname = "cs2rig.delete_studio_preset"
+    bl_label = "Delete Studio Preset"
+    bl_description = "Delete a saved Studio preset"
+    bl_options = {"REGISTER"}
+
+    name: StringProperty(name="Preset Name", description="The saved studio preset to delete")
+
+    @classmethod
+    def poll(cls, context):
+        return bool(session.studio_presets_store().names())
+
+    @_reports_errors
+    def execute(self, context):
+        wm = context.window_manager
+        name = self.name.strip() or wm.cs2rig_studio_saved
+        if not name or name == "NONE":
+            _report_error(self, context, "Choose a saved studio preset first.")
+            return {"CANCELLED"}
+        if not session.studio_presets_store().delete(name):
+            _report_error(self, context, f"Studio preset '{name}' is no longer there.")
+            return {"CANCELLED"}
+        if wm.cs2rig_studio_saved == name:
+            wm.cs2rig_studio_saved = "NONE"
+        self.report({"INFO"}, f"Deleted studio preset '{name}'.")
         return {"FINISHED"}
 
 
@@ -4938,30 +5292,76 @@ def _draw_studio(layout, context) -> None:
         return
     body.use_property_split = True
     wm = context.window_manager
+
+    body.operator("cs2rig.browse_studio", icon="VIEWZOOM")
+
+    # HDRI environment controls.
     body.prop(wm, "cs2rig_hdri")
     row = body.row(align=True)
     row.operator("cs2rig.apply_hdri", icon="WORLD")
+    row.operator("cs2rig.load_custom_hdri", text="", icon="FILE_FOLDER")
     row.operator("cs2rig.remove_hdri", text="", icon="X")
-    sliders = body.column()
-    sliders.use_property_split = True
-    sliders.enabled = hdri.has_hdri(context.scene) and not maplive_mod.is_live_world(context.scene.world)
-    sliders.prop(wm, "cs2rig_hdri_strength")
-    sliders.prop(wm, "cs2rig_hdri_rotation")
+    hdri_live = hdri.has_hdri(context.scene) and not maplive_mod.is_live_world(context.scene.world)
+    if hdri_live:
+        sliders = body.column()
+        sliders.use_property_split = True
+        sliders.prop(wm, "cs2rig_hdri_strength")
+        sliders.prop(wm, "cs2rig_hdri_rotation")
+        sliders.prop(wm, "cs2rig_hdri_temperature")
+        sliders.prop(wm, "cs2rig_hdri_bg_mode")
+        if wm.cs2rig_hdri_bg_mode == "blurred":
+            sliders.prop(wm, "cs2rig_hdri_bg_blur", slider=True)
+        elif wm.cs2rig_hdri_bg_mode == "solid":
+            sliders.prop(wm, "cs2rig_hdri_bg_color")
+
+    # Studio stage controls.
+    body.separator()
     body.prop(wm, "cs2rig_studio_preset")
-    body.prop(wm, "cs2rig_studio_backdrop")
+    body.prop(wm, "cs2rig_studio_backdrop_mode")
     if not studio.has_studio(context.scene):
         body.operator("cs2rig.add_studio", icon="LIGHT_AREA")
-        return
-    turntable = studio.has_turntable(context.scene)
-    row = body.row(align=True)
-    row.operator("cs2rig.frame_studio", icon="CAMERA_DATA")
-    row.operator(
-        "cs2rig.toggle_turntable",
-        text="Turntable",
-        depress=turntable,
-        icon="CHECKBOX_HLT" if turntable else "CHECKBOX_DEHLT",
-    )
-    body.operator("cs2rig.remove_studio", icon="X")
+    else:
+        body.prop(wm, "cs2rig_studio_exposure")
+        body.prop(wm, "cs2rig_studio_rig_rotation")
+        mode = wm.cs2rig_studio_backdrop_mode
+        if mode == "reflective":
+            body.prop(wm, "cs2rig_studio_floor_roughness", slider=True)
+        if mode in ("bowl", "reflective"):
+            body.prop(wm, "cs2rig_studio_backdrop_color")
+        body.prop(wm, "cs2rig_studio_framing")
+        body.operator("cs2rig.frame_studio", icon="CAMERA_DATA")
+
+        detail_hdr, detail_body = body.panel("cs2rig_studio_detail", default_closed=True)
+        detail_hdr.label(text="Camera & Lights")
+        if detail_body is not None:
+            detail_body.use_property_split = True
+            detail_body.prop(wm, "cs2rig_studio_focal")
+            detail_body.prop(wm, "cs2rig_studio_dof")
+            if wm.cs2rig_studio_dof:
+                detail_body.prop(wm, "cs2rig_studio_dof_fstop")
+            detail_body.prop(wm, "cs2rig_studio_key_scale")
+            detail_body.prop(wm, "cs2rig_studio_fill_scale")
+            detail_body.prop(wm, "cs2rig_studio_rim_scale")
+            turntable = studio.has_turntable(context.scene)
+            detail_body.operator(
+                "cs2rig.toggle_turntable",
+                text="Turntable",
+                depress=turntable,
+                icon="CHECKBOX_HLT" if turntable else "CHECKBOX_DEHLT",
+            )
+            detail_body.prop(wm, "cs2rig_studio_turntable_mode")
+            detail_body.prop(wm, "cs2rig_studio_turntable_cw")
+
+        body.operator("cs2rig.remove_studio", icon="X")
+
+    # Saved Studio presets (matching Loadouts UX).
+    body.separator()
+    body.prop(wm, "cs2rig_studio_saved")
+    body.prop(wm, "cs2rig_studio_saved_name")
+    prow = body.row(align=True)
+    prow.operator("cs2rig.save_studio_preset", icon="FILE_TICK")
+    prow.operator("cs2rig.load_studio_preset", icon="FILEBROWSER")
+    prow.operator("cs2rig.delete_studio_preset", text="", icon="X")
 
 
 def _draw_tools(layout, context) -> None:
@@ -5192,11 +5592,15 @@ _classes = (
     CS2RIG_OT_reset_map_crop,
     CS2RIG_OT_import_campath,
     CS2RIG_OT_apply_hdri,
+    CS2RIG_OT_load_custom_hdri,
     CS2RIG_OT_remove_hdri,
     CS2RIG_OT_add_studio,
     CS2RIG_OT_remove_studio,
     CS2RIG_OT_frame_studio,
     CS2RIG_OT_toggle_turntable,
+    CS2RIG_OT_save_studio_preset,
+    CS2RIG_OT_load_studio_preset,
+    CS2RIG_OT_delete_studio_preset,
     CS2RIG_PT_main,
 )
 
@@ -5209,6 +5613,7 @@ def register():
         atexit.register(_cancel_jobs)
         _exit_hooked = True
     clip_browser.register()
+    studio_browser.register()
     attachment_mod.register_handlers()
     if _forget_glove_job not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_forget_glove_job)
@@ -5717,17 +6122,151 @@ def register():
         description="Studio lighting and backdrop mood",
         items=_studio_preset_items,
         default="studio",
-        update=_on_studio_setting_changed,
+        update=_on_studio_preset_changed,
     )
     wm.cs2rig_studio_backdrop = BoolProperty(
         name="Backdrop",
         description="Show the seamless curved studio backdrop behind the subject",
         default=True,
+        update=_on_studio_legacy_backdrop_changed,
+    )
+    wm.cs2rig_studio_backdrop_mode = EnumProperty(
+        name="Backdrop",
+        description="Studio backdrop style: matte bowl, glossy reflective floor, transparent shadow catcher, or off",
+        items=_studio_backdrop_mode_items,
+        default="bowl",
         update=_on_studio_setting_changed,
+    )
+    wm.cs2rig_studio_backdrop_color = FloatVectorProperty(
+        name="Backdrop Color",
+        description="Custom backdrop tint override. Updates live",
+        subtype="COLOR",
+        size=3,
+        min=0.0,
+        max=1.0,
+        default=(0.058, 0.064, 0.074),
+        update=_on_studio_backdrop_color_changed,
+    )
+    wm.cs2rig_studio_floor_roughness = FloatProperty(
+        name="Floor Roughness",
+        description="Glossiness of the reflective studio floor (0 = mirror, 1 = matte). Updates live",
+        min=0.0,
+        max=1.0,
+        default=0.08,
+        precision=2,
+        update=_on_studio_setting_changed,
+    )
+    wm.cs2rig_studio_exposure = FloatProperty(
+        name="Exposure",
+        description="Overall brightness multiplier for all three studio softboxes. Updates live",
+        min=0.0,
+        max=10.0,
+        soft_max=3.0,
+        default=1.0,
+        precision=2,
+        update=_on_studio_setting_changed,
+    )
+    wm.cs2rig_studio_rig_rotation = FloatProperty(
+        name="Light Rotation",
+        description="Rotate the 3-point studio light rig around the subject in degrees. Updates live",
+        min=-360.0,
+        max=360.0,
+        default=0.0,
+        step=100,
+        precision=1,
+        update=_on_studio_setting_changed,
+    )
+    wm.cs2rig_studio_key_scale = FloatProperty(
+        name="Key Light",
+        description="Relative brightness multiplier for the Key softbox. Updates live",
+        min=0.0,
+        max=5.0,
+        soft_max=2.5,
+        default=1.0,
+        precision=2,
+        update=_on_studio_setting_changed,
+    )
+    wm.cs2rig_studio_fill_scale = FloatProperty(
+        name="Fill Light",
+        description="Relative brightness multiplier for the Fill softbox. Updates live",
+        min=0.0,
+        max=5.0,
+        soft_max=2.5,
+        default=1.0,
+        precision=2,
+        update=_on_studio_setting_changed,
+    )
+    wm.cs2rig_studio_rim_scale = FloatProperty(
+        name="Rim Light",
+        description="Relative brightness multiplier for the Rim softbox. Updates live",
+        min=0.0,
+        max=5.0,
+        soft_max=2.5,
+        default=1.0,
+        precision=2,
+        update=_on_studio_setting_changed,
+    )
+    wm.cs2rig_studio_framing = EnumProperty(
+        name="Framing",
+        description="Camera angle and crop preset for Frame Subject",
+        items=_studio_framing_items,
+        default="full",
+        update=_on_studio_framing_changed,
+    )
+    wm.cs2rig_studio_focal = FloatProperty(
+        name="Focal Length",
+        description="Studio camera lens focal length in millimetres. Updates live",
+        min=12.0,
+        max=300.0,
+        soft_min=24.0,
+        soft_max=135.0,
+        default=studio_core.DEFAULT_FOCAL_LENGTH_MM,
+        step=100,
+        precision=1,
+        update=_on_studio_camera_changed,
+    )
+    wm.cs2rig_studio_dof = BoolProperty(
+        name="Depth of Field",
+        description="Auto-focus studio camera Depth of Field on the subject target",
+        default=False,
+        update=_on_studio_camera_changed,
+    )
+    wm.cs2rig_studio_dof_fstop = FloatProperty(
+        name="f-Stop",
+        description="Aperture f-stop for studio Depth of Field (lower = stronger background blur)",
+        min=0.7,
+        max=32.0,
+        soft_min=1.2,
+        soft_max=11.0,
+        default=2.8,
+        precision=1,
+        update=_on_studio_camera_changed,
+    )
+    wm.cs2rig_studio_turntable_mode = EnumProperty(
+        name="Turntable Mode",
+        description="Orbit the camera and lights around the subject, or keep the camera locked and spin only the lights",
+        items=_studio_turntable_mode_items,
+        default="camera",
+        update=_on_studio_turntable_option_changed,
+    )
+    wm.cs2rig_studio_turntable_cw = BoolProperty(
+        name="Clockwise",
+        description="Reverse turntable orbit direction",
+        default=False,
+        update=_on_studio_turntable_option_changed,
+    )
+    wm.cs2rig_studio_saved = EnumProperty(
+        name="Saved Preset",
+        description="A saved Studio and HDRI preset to load or delete",
+        items=_studio_saved_enum,
+    )
+    wm.cs2rig_studio_saved_name = StringProperty(
+        name="Preset Name",
+        description="Name to save the current Studio and HDRI setup under",
     )
     wm.cs2rig_hdri = EnumProperty(
         name="CS2 HDRI",
-        description="A real in-game CS2 sky to light this scene with, with no map needed",
+        description="A real in-game CS2 sky, inspect cubemap, or custom HDRI to light this scene with",
         items=_hdri_enum,
     )
     wm.cs2rig_hdri_strength = FloatProperty(
@@ -5750,6 +6289,42 @@ def register():
         step=100,
         precision=1,
         update=_on_hdri_rotation_changed,
+    )
+    wm.cs2rig_hdri_temperature = FloatProperty(
+        name="Temperature (K)",
+        description="White-balance temperature tint for the HDRI (6500K is neutral, lower is warmer, higher is cooler)",
+        min=hdri_core.MIN_TEMPERATURE,
+        max=hdri_core.MAX_TEMPERATURE,
+        default=hdri_core.DEFAULT_TEMPERATURE,
+        step=100,
+        precision=0,
+        update=_on_hdri_temperature_changed,
+    )
+    wm.cs2rig_hdri_bg_mode = EnumProperty(
+        name="Background",
+        description="What the camera sees behind the subject while the HDRI keeps lighting and reflecting",
+        items=_hdri_bg_mode_items,
+        default="hdri",
+        update=_on_hdri_bg_mode_changed,
+    )
+    wm.cs2rig_hdri_bg_blur = FloatProperty(
+        name="Background Blur",
+        description="Amount of smooth bokeh blur on the HDRI camera background (0 = sharp, 1 = soft)",
+        min=0.0,
+        max=1.0,
+        default=hdri.DEFAULT_BG_BLUR,
+        precision=2,
+        update=_on_hdri_bg_blur_changed,
+    )
+    wm.cs2rig_hdri_bg_color = FloatVectorProperty(
+        name="BG Color",
+        description="Solid camera backdrop color while keeping full HDRI lighting and reflections",
+        subtype="COLOR",
+        size=3,
+        min=0.0,
+        max=1.0,
+        default=hdri.DEFAULT_BG_COLOR,
+        update=_on_hdri_bg_color_changed,
     )
     wm.cs2rig_pov_preset = EnumProperty(
         name="Preset",
@@ -5809,6 +6384,7 @@ def register():
 
 def unregister():
     global _exit_hooked, _map_job, _preview_job, _glove_job, _finish_job
+    studio_browser.unregister()
     clip_browser.unregister()
     attachment_mod.unregister_handlers()
     if _forget_glove_job in bpy.app.handlers.load_pre:
@@ -5864,9 +6440,29 @@ def unregister():
         "cs2rig_pov_offset_x",
         "cs2rig_pov_fov",
         "cs2rig_pov_preset",
+        "cs2rig_hdri_bg_color",
+        "cs2rig_hdri_bg_blur",
+        "cs2rig_hdri_bg_mode",
+        "cs2rig_hdri_temperature",
         "cs2rig_hdri_rotation",
         "cs2rig_hdri_strength",
         "cs2rig_hdri",
+        "cs2rig_studio_saved_name",
+        "cs2rig_studio_saved",
+        "cs2rig_studio_turntable_cw",
+        "cs2rig_studio_turntable_mode",
+        "cs2rig_studio_dof_fstop",
+        "cs2rig_studio_dof",
+        "cs2rig_studio_focal",
+        "cs2rig_studio_framing",
+        "cs2rig_studio_rim_scale",
+        "cs2rig_studio_fill_scale",
+        "cs2rig_studio_key_scale",
+        "cs2rig_studio_rig_rotation",
+        "cs2rig_studio_exposure",
+        "cs2rig_studio_floor_roughness",
+        "cs2rig_studio_backdrop_color",
+        "cs2rig_studio_backdrop_mode",
         "cs2rig_studio_backdrop",
         "cs2rig_studio_preset",
         "cs2rig_preset_name",
