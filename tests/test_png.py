@@ -51,3 +51,11 @@ def test_rows_use_the_sub_filter_and_decode_to_the_same_pixels():
     assert rows[0, 1:5].tolist() == expected[0, :4].tolist()
     assert rows[0, 5:9].tolist() == ((expected[0, 4:8].astype(int) - expected[0, 0:4]) & 0xFF).tolist()
     assert _decode(data).tolist() == expected.reshape(3, 5, 4).tolist()
+
+
+def test_sub_filter_uint8_wraparound_roundtrips_exactly():
+    # Descending values force uint8 subtraction wraparound (e.g. 0 - 255 == 1 mod 256).
+    values = np.array([[[1.0, 0.0, 0.5], [0.0, 1.0, 0.2], [0.9, 0.1, 0.8]]], dtype=np.float32)
+    data = png.encode(values)
+    assert _decode(data).tolist() == png.to_bytes(values).tolist()
+    assert int(png.to_bytes(np.float32(0.5))) == 128

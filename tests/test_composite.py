@@ -259,3 +259,21 @@ def test_masked_spray_and_halftone_and_patina_age():
             for name in ("colour", "roughness", "metalness", "paint"):
                 assert np.isfinite(out[name]).all() and out[name].min() >= 0.0 and out[name].max() <= 1.0
         assert not np.allclose(fresh["colour"], aged["colour"])
+
+
+def test_multistrip_compose_matches_single_strip_exactly():
+    rng = np.random.default_rng(19)
+    size = 264  # > 256 so compose exercises the multi-strip ThreadPoolExecutor path
+    tex = {name: rng.random(image.shape, dtype=np.float32) for name, image in inputs().items()}
+    tex["g_tNormal"] = rng.random((4, 4, 3), dtype=np.float32)
+    tex["g_tCaseHardeningColorRamp"] = _ramp_texture()
+    params = {"F_CASE_HARDENING": 1, "F_CASE_HARDENING_TRILINEAR": 1}
+    multi = composite.compose(composite.GUNSMITH, params, tex, size, wear=0.35, separate_inputs=True)
+    saved = composite._STRIP_ROWS
+    try:
+        composite._STRIP_ROWS = size
+        single = composite.compose(composite.GUNSMITH, params, tex, size, wear=0.35, separate_inputs=True)
+    finally:
+        composite._STRIP_ROWS = saved
+    for k in multi:
+        assert np.array_equal(multi[k], single[k]), f"mismatch in {k}"

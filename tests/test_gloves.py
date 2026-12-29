@@ -456,3 +456,62 @@ def test_cuff_profile_fit_respects_the_stretch_cap():
     assert fit is not None
     assert fit.scale_at(0.0) == pytest.approx(gloves.MIN_CUFF_SCALE)
     assert fit.scale_at(1.0) <= 1.12 + 1e-9
+
+
+def test_tiled_glove_compose_matches_single_strip_bit_exact():
+    rng = np.random.default_rng(77)
+    size = 16
+
+    def rand_tex(c=4):
+        return (rng.integers(0, 256, size=(size, size, c), dtype=np.uint8).astype(np.float32)) / np.float32(255.0)
+
+    # Gen 1: exercises _dfdy edge sharpening across strip boundaries + wrap-around.
+    g1_tex = {
+        "g_tLayerMask": rand_tex(4),
+        "g_tSurface": rand_tex(4),
+        "g_tNoise": rand_tex(4),
+        "g_tNormal": rand_tex(3),
+        "g_tPattern": rand_tex(4),
+    }
+    for i in range(1, 5):
+        g1_tex[f"g_tDetail{i}"] = rand_tex(4)
+        g1_tex[f"g_tGrunge{i}"] = rand_tex(4)
+        g1_tex[f"g_tDetailNormal{i}"] = rand_tex(3)
+        g1_tex[f"g_tDamageNormal{i}"] = rand_tex(3)
+    g1_vals = {"F_PATTERN": 1, "F_CLOTH_SHADING": 1}
+
+    def alloc():
+        return {
+            "colour": np.empty((size, size, 3), dtype=np.float32),
+            "roughness": np.empty((size, size), dtype=np.float32),
+            "metalness": np.empty((size, size), dtype=np.float32),
+            "normal": np.empty((size, size, 3), dtype=np.float32),
+            "occlusion": np.empty((size, size), dtype=np.float32),
+            "cloth": np.empty((size, size), dtype=np.float32),
+            "sheen": np.empty((size, size, 3), dtype=np.float32),
+        }
+
+    ref1, tiled1 = alloc(), alloc()
+    gloves._older_tiled(g1_vals, g1_tex, size, 0.35, ref1, strip_rows=size)
+    gloves._older_tiled(g1_vals, g1_tex, size, 0.35, tiled1, strip_rows=4)
+    for k in ref1:
+        assert np.array_equal(ref1[k], tiled1[k]), f"gen1 mismatch in {k}"
+
+    # Gen 2 (with puffy paint): exercises _emboss_normal on both puffy_height and bevel_u across strip boundaries.
+    g2_tex = {
+        "g_tLayerId": rand_tex(4),
+        "g_tTintId": rand_tex(4),
+        "g_tObjectProperties": rand_tex(4),
+        "g_tNormal": rand_tex(3),
+        "g_tPattern": rand_tex(4),
+    }
+    for i in range(1, 5):
+        for kind in ("Surface", "SurfaceNormal", "SurfaceProperties", "Substrate", "SubstrateNormal", "SubstrateProperties", "Damage", "Grime"):
+            g2_tex[f"g_t{kind}{i}"] = rand_tex(4)
+    g2_vals = {"g_tLayerId": "x", "F_PATTERN": 1, "F_PATTERN_PAINT": 1, "F_PUFFY_PAINT": 1, "F_TINT_ID": 1, "F_CLOTH_SHADING": 1}
+
+    ref2, tiled2 = alloc(), alloc()
+    gloves._newer_tiled(g2_vals, g2_tex, size, 0.35, ref2, strip_rows=size)
+    gloves._newer_tiled(g2_vals, g2_tex, size, 0.35, tiled2, strip_rows=4)
+    for k in ref2:
+        assert np.array_equal(ref2[k], tiled2[k]), f"gen2 mismatch in {k}"

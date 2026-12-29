@@ -16,18 +16,24 @@ _SUB = 1  # the Sub filter, which predicts each byte from the one a pixel furthe
 
 def to_bytes(values) -> np.ndarray:
     """Values in [0, 1] as bytes, rounded the way Blender stores a float written to a byte image."""
-    return np.floor(np.clip(np.asarray(values, dtype=np.float32), 0.0, 1.0) * np.float32(255.0) + np.float32(0.5)).astype(np.uint8)
+    arr = np.asarray(values, dtype=np.float32)
+    if arr.ndim == 0:
+        return np.floor(np.clip(arr, np.float32(0.0), np.float32(1.0)) * np.float32(255.0) + np.float32(0.5)).astype(np.uint8)
+    tmp = np.clip(arr, np.float32(0.0), np.float32(1.0))
+    tmp *= np.float32(255.0)
+    tmp += np.float32(0.5)
+    return tmp.astype(np.uint8)
 
 
 def _filtered_rows(pixels: np.ndarray, channels: int) -> np.ndarray:
     """The image rows with the Sub filter: each byte minus the same channel of the pixel left of it."""
     height, width, _ = pixels.shape
-    flat = pixels.reshape(height, width * channels).astype(np.int16)
-    filtered = flat.copy()
-    filtered[:, channels:] = flat[:, channels:] - flat[:, :-channels]
-    rows = np.empty((height, 1 + width * channels), dtype=np.uint8)
+    stride = width * channels
+    flat = np.ascontiguousarray(pixels).reshape(height, stride)
+    rows = np.empty((height, 1 + stride), dtype=np.uint8)
     rows[:, 0] = _SUB
-    rows[:, 1:] = (filtered & 0xFF).astype(np.uint8)
+    rows[:, 1:1 + channels] = flat[:, :channels]
+    np.subtract(flat[:, channels:], flat[:, :-channels], out=rows[:, 1 + channels:])
     return rows
 
 
@@ -40,10 +46,11 @@ def encode(values) -> bytes:
     rows = _filtered_rows(pixels, channels)
 
     def chunk(kind: bytes, data: bytes) -> bytes:
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        crc = zlib.crc32(data, zlib.crc32(kind))
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
 
     header = struct.pack(">IIBBBBB", width, height, 8, _COLOUR_TYPES[channels], 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows.tobytes(), _LEVEL)) + chunk(b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(memoryview(rows), _LEVEL)) + chunk(b"IEND", b"")
 
 
 def write(path: Path, values) -> None:

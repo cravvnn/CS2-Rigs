@@ -109,12 +109,13 @@ _CH_BOX_OFFSETS = ((1.0 / 2048.0, 1.0 / 2048.0), (-1.0 / 2048.0, -1.0 / 2048.0),
 
 def srgb_to_linear(x):
     x = np.asarray(x, dtype=np.float32)
-    return np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4).astype(np.float32)
+    hi = np.power(np.maximum((x + np.float32(0.055)) / np.float32(1.055), np.float32(0.0)), np.float32(2.4))
+    return np.where(x <= np.float32(0.04045), x / np.float32(12.92), hi)
 
 
 def linear_to_srgb(x):
-    x = np.clip(np.asarray(x, dtype=np.float32), 0.0, 1.0)
-    return np.where(x <= 0.0031308, x * 12.92, 1.055 * x ** (1 / 2.4) - 0.055).astype(np.float32)
+    x = np.clip(np.asarray(x, dtype=np.float32), np.float32(0.0), np.float32(1.0))
+    return np.where(x <= np.float32(0.0031308), x * np.float32(12.92), np.float32(1.055) * np.power(x, np.float32(1.0 / 2.4)) - np.float32(0.055))
 
 
 def saturate(x):
@@ -164,7 +165,7 @@ _PARTS = 16
 def _pool() -> ThreadPoolExecutor:
     global _POOL
     if _POOL is None:
-        _POOL = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1), thread_name_prefix="cs2rig-sample")
+        _POOL = ThreadPoolExecutor(max_workers=min(6, os.cpu_count() or 1), thread_name_prefix="cs2rig-sample")
     return _POOL
 
 
@@ -177,26 +178,78 @@ def _wrap_index(coord, size, mode):
 def _sample_into(out, flat, width, height, x, y, mode_u, mode_v):
     x0 = np.floor(x)
     y0 = np.floor(y)
-    fx = (x - x0)[..., None].astype(np.float32)
-    fy = (y - y0)[..., None].astype(np.float32)
+    fx = (x - x0)[..., None].astype(np.float32, copy=False)
+    fy = (y - y0)[..., None].astype(np.float32, copy=False)
     x0 = x0.astype(np.int32)
     y0 = y0.astype(np.int32)
-    xa, xb = _wrap_index(x0, width, mode_u), _wrap_index(x0 + 1, width, mode_u)
-    ya, yb = _wrap_index(y0, height, mode_v) * width, _wrap_index(y0 + 1, height, mode_v) * width
-    gx = 1 - fx
-    top = np.take(flat, ya + xa, axis=0)
+    xa = _wrap_index(x0, width, mode_u)
+    xb = _wrap_index(x0 + np.int32(1), width, mode_u)
+    ya = _wrap_index(y0, height, mode_v) * np.int32(width)
+    yb = _wrap_index(y0 + np.int32(1), height, mode_v) * np.int32(width)
+    gx = np.float32(1.0) - fx
+    idx = ya + xa
+    top = np.take(flat, idx, axis=0)
     top *= gx
-    right = np.take(flat, ya + xb, axis=0)
+    np.add(ya, xb, out=idx)
+    right = np.take(flat, idx, axis=0)
     right *= fx
     top += right
-    bottom = np.take(flat, yb + xa, axis=0)
+    np.add(yb, xa, out=idx)
+    bottom = np.take(flat, idx, axis=0)
     bottom *= gx
-    right = np.take(flat, yb + xb, axis=0)
+    np.add(yb, xb, out=idx)
+    np.take(flat, idx, axis=0, out=right)
     right *= fx
     bottom += right
-    top *= 1 - fy
+    top *= np.float32(1.0) - fy
     bottom *= fy
     np.add(top, bottom, out=out)
+
+
+def _sample_flat(flat, width, height, ndim, u, v, mode_u=CLAMP, mode_v=CLAMP):
+    """Single-threaded bilinear lookup on an already-flattened contiguous image."""
+    x, y = np.broadcast_arrays(np.asarray(u * np.float32(width) - np.float32(0.5)), np.asarray(v * np.float32(height) - np.float32(0.5)))
+    out = np.empty(x.shape + (flat.shape[1],), dtype=np.result_type(flat.dtype, np.float32))
+    _sample_into(out, flat, width, height, x, y, mode_u, mode_v)
+    return out if ndim == 3 else out[..., 0]
+
+
+def _sample_st(image, u, v, mode_u=CLAMP, mode_v=CLAMP):
+    """Single-threaded bilinear lookup, safe to call inside worker-pool strips."""
+    height, width = image.shape[:2]
+    flat = np.ascontiguousarray(image).reshape(height * width, -1)
+    return _sample_flat(flat, width, height, image.ndim, u, v, mode_u, mode_v)
+
+
+def _prepare_flat(image):
+    height, width = image.shape[:2]
+    return np.ascontiguousarray(image).reshape(height * width, -1), width, height, image.ndim
+
+
+def _fit_strip(image, size, y0, y1, u_strip, v_strip):
+    """Strip `[y0:y1]` of `fit(image, size)` without materializing the full frame."""
+    h, w = image.shape[:2]
+    if h == size and w == size:
+        return image[y0:y1]
+    factor = 1
+    while h >= 2 * size and w >= 2 * size and h % 2 == 0 and w % 2 == 0:
+        h //= 2
+        w //= 2
+        factor *= 2
+    if factor > 1 and h == size and w == size:
+        sub = image[y0 * factor : y1 * factor]
+        steps = factor.bit_length() - 1
+        for _ in range(steps):
+            sub = (sub[0::2, 0::2] + sub[1::2, 0::2] + sub[0::2, 1::2] + sub[1::2, 1::2]) * np.float32(0.25)
+        return sub
+    if factor > 1:
+        # Non-exact larger image: downsample once on the needed rows then sample.
+        src = image
+        steps = factor.bit_length() - 1
+        for _ in range(steps):
+            src = (src[0::2, 0::2] + src[1::2, 0::2] + src[0::2, 1::2] + src[1::2, 1::2]) * np.float32(0.25)
+        return _sample_st(src, u_strip, v_strip, CLAMP, CLAMP)
+    return _sample_st(image, u_strip, v_strip, CLAMP, CLAMP)
 
 
 def sample(image, u, v, mode_u=CLAMP, mode_v=CLAMP):
@@ -378,27 +431,33 @@ def _hemi_oct(normal):
     return np.stack(((n[..., 0] + n[..., 1]) / denom * 0.5 + 0.5, (n[..., 0] - n[..., 1]) / denom * 0.5 + 0.5), axis=-1).astype(np.float32)
 
 
-def _smoothed_position(textures, u, v, size):
+def _smoothed_position(pos_flat, u, v, shape):
     """17-tap disk blur of g_tPosition (* 2), matching the triplanar shader lookup."""
-    image = textures.get("g_tPosition")
-    if image is None:
-        return np.broadcast_to(np.asarray((1.0, 1.0, 1.0), dtype=np.float32), (size, size, 3))
-    acc = np.zeros((size, size, 3), dtype=np.float32)
-    pos_rgb = image[..., :3]
+    if pos_flat is None:
+        return np.broadcast_to(np.asarray((1.0, 1.0, 1.0), dtype=np.float32), shape + (3,))
+    acc = np.zeros(shape + (3,), dtype=np.float32)
+    flat, width, height, _ = pos_flat
+    tmp = np.empty(shape + (3,), dtype=np.float32)
+    fw = np.float32(width)
+    fh = np.float32(height)
+    half = np.float32(0.5)
     for dx, dy in _POSITION_TAPS:
-        acc += sample(pos_rgb, u + dx * 0.2, v + dy * 0.2, CLAMP, CLAMP)
-    return acc * (2.0 / len(_POSITION_TAPS))
+        x = (u + np.float32(dx * 0.2)) * fw - half
+        y = (v + np.float32(dy * 0.2)) * fh - half
+        _sample_into(tmp, flat, width, height, x, y, CLAMP, CLAMP)
+        acc += tmp
+    acc *= np.float32(2.0 / len(_POSITION_TAPS))
+    return acc
 
 
-def _patina_age_pass(style, p, textures, u, v, size, wear, cavity, patina_area, wear_tex, grunge_raw, pattern, pattern_alpha, base, base_surface, colours, unpainted, scuff, exposure, edge, softness_value, worn_through, paint_roughness, paint_metalness):
+def _patina_age_pass(style, p, textures, u, v, size, y0, y1, shape, wear, cavity, patina_area, wear_tex, grunge_raw, pattern, pattern_alpha, base, base_surface, colours, unpainted, scuff, exposure, edge, softness_value, worn_through, paint_roughness, paint_metalness, patina_ramp_flat, nrm_flat, patina_age_mask_flat):
     """Ageing patina pass (F_PATINA_AGE) for Antiqued and Gunsmith finishes."""
     inv_cav = 1.0 - cavity
     cav_sq = inv_cav ** 4 * 0.25
-    age_mask = sample(textures["g_tPatinaAgeMask"], u, v, WRAP, WRAP)[..., 0] if "g_tPatinaAgeMask" in textures else np.zeros((size, size), dtype=np.float32)
+    age_mask = _sample_flat(*patina_age_mask_flat, u, v, WRAP, WRAP)[..., 0] if patina_age_mask_flat is not None else np.zeros(shape, dtype=np.float32)
     pos_tex = textures.get("g_tPosition")
-    pos_z = np.full((size, size), 0.5, dtype=np.float32) if pos_tex is None else fit(pos_tex, size)[..., 2]
-    nrm_tex = textures.get("g_tNormal")
-    nrm = np.full((size, size, 2), 0.5, dtype=np.float32) if nrm_tex is None else _hemi_oct(sample(nrm_tex, u, v, WRAP, WRAP))
+    pos_z = np.full(shape, 0.5, dtype=np.float32) if pos_tex is None else _fit_strip(pos_tex, size, y0, y1, u, v)[..., 2]
+    nrm = np.full(shape + (2,), 0.5, dtype=np.float32) if nrm_flat is None else _hemi_oct(_sample_flat(*nrm_flat, u, v, WRAP, WRAP))
     nrm_edge = smoothstep(0.05, 0.5, np.minimum(nrm, 1.0 - nrm))
 
     grunge_pat_rgb = mix(
@@ -417,13 +476,7 @@ def _patina_age_pass(style, p, textures, u, v, size, wear, cavity, patina_area, 
         0.004,
         0.996,
     )
-    ramp_tex = textures.get("g_tPatinaAgeColorRamp")
-    if ramp_tex is None:
-        ramp_tex = np.ones((2, 2, 4), dtype=np.float32)
-    elif ramp_tex.shape[-1] == 3:
-        ramp_tex = np.concatenate((ramp_tex, np.ones_like(ramp_tex[..., :1])), axis=-1)
-    ramp_tex = np.concatenate((srgb_to_linear(ramp_tex[..., :3]), ramp_tex[..., 3:4]), axis=-1)
-    ramp = sample(ramp_tex, ramp_u, np.full_like(ramp_u, 0.5), CLAMP, CLAMP)
+    ramp = _sample_flat(*patina_ramp_flat, ramp_u, np.full_like(ramp_u, 0.5), CLAMP, CLAMP)
     ox = ramp[..., 3]
 
     grunge_lum = luma(saturate(grunge_pat_rgb))
@@ -471,6 +524,17 @@ def _patina_age_pass(style, p, textures, u, v, size, wear, cavity, patina_area, 
     return out_colour, out_rough, out_metal, left
 
 
+def _prepare_srgb_rgba(image):
+    if image is None:
+        image = np.ones((2, 2, 4), dtype=np.float32)
+    elif image.shape[-1] == 3:
+        image = np.concatenate((image, np.ones_like(image[..., :1])), axis=-1)
+    return np.concatenate((srgb_to_linear(image[..., :3]), image[..., 3:4]), axis=-1)
+
+
+_STRIP_ROWS = 32
+
+
 def compose(style, params, textures, size, wear=0.0, separate_inputs=False):
     """Colour and surface textures for one finish on one weapon.
 
@@ -489,17 +553,7 @@ def compose(style, params, textures, size, wear=0.0, separate_inputs=False):
     """
     p = {**DEFAULTS, **STYLE_DEFAULTS.get(style, {}), **params}
     wear = float(min(max(wear, 0.0), 1.0))
-    centres = (np.arange(size, dtype=np.float32) + 0.5) / size
-    u, v = np.meshgrid(centres, centres)
-
-    def weapon(name, channels, fallback):
-        image = textures.get(name)
-        if image is None:
-            return np.broadcast_to(np.asarray(fallback, dtype=np.float32), (size, size, channels))
-        return fit(image, size)[..., :channels]
-
-    def colour(name):
-        return srgb_to_linear(p[name])[:3]
+    centres = (np.arange(size, dtype=np.float32) + np.float32(0.5)) / np.float32(size)
 
     def layer_scale(by_length=False):
         if p["g_bIgnoreWeaponSizeScale"]:
@@ -510,40 +564,6 @@ def compose(style, params, textures, size, wear=0.0, separate_inputs=False):
         return uv_transform(p[f"g_fl{layer}TexCoordRotation"], p[f"g_fl{layer}TexCoordScale"] * layer_scale(by_length), p[f"g_v{layer}TexCoordOffset"])
 
     by_length = style in POSITION_STYLES
-    occlusion = weapon("g_tAmbientOcclusion", 4, (1.0, 1.0, 1.0, 0.0))
-    cavity = srgb_to_linear(occlusion[..., 0])
-    shade = srgb_to_linear(occlusion[..., 1])
-    unpainted = occlusion[..., 3]
-    cavity_raw = cavity
-    if separate_inputs:
-        cavity_raw = cavity ** 1.5
-        cavity = cavity_raw * 0.96
-    masks = weapon("g_tMasks", 3, (1.0, 0.0, 0.0))
-    base = srgb_to_linear(weapon("g_tColor", 3, (0.5, 0.5, 0.5)))
-    base_surface = weapon("g_tMetalness", 2, (0.5, 0.0))
-    wear_tex = sample(textures["g_tWear"], *_place(layer_rows("Wear", by_length), u, v), WRAP, WRAP)[..., 0]
-    grunge_raw = sample(textures["g_tGrunge"], *_place(layer_rows("Grunge", by_length), u, v), WRAP, WRAP)
-    grunge_raw = np.concatenate((srgb_to_linear(grunge_raw[..., :3]), grunge_raw[..., 3:4]), axis=-1)
-    grunge = mix(1.0, grunge_raw, ((1.0 - cavity) ** 4 * 0.25 + 0.75 * wear)[..., None])
-
-    if not separate_inputs:
-        scuff = wear_tex * cavity
-    elif style == SPRAY:
-        scuff = wear_tex * mix(smoothstep(0.0, 0.68, cavity ** 1.1), smoothstep(0.0, 0.51, cavity ** 0.8), wear ** 0.3)
-    else:
-        scuff = wear_tex * mix(smoothstep(0.0, 0.72, cavity ** 1.3), smoothstep(0.0, 0.4, cavity), wear ** 1.2)
-    ov_low, ov_high = (0.56, 0.74) if separate_inputs else (0.58, 0.68)
-    low, high = (0.56, 0.74) if separate_inputs and style != GUNSMITH else (0.58, 0.68)
-
-    def worn_through(amount, softness):
-        return smoothstep(low - softness, high + softness, amount)
-
-    def fresh_edge(amount, bare, softness):
-        """0 where the paint is pristine, which is where brightening applies."""
-        if separate_inputs:
-            return smoothstep(0.53 - softness, 0.72 + softness, amount)
-        return smoothstep(0.0, 0.01, bare)
-
     use_all_masks = style == SPRAY and bool(p["F_USE_ALL_MASKS"])
     halftone = bool(p["F_SPRAYPAINT_HALFTONE"]) and style in POSITION_STYLES
     case_hardening = bool(p["F_CASE_HARDENING"]) and style in (SOLID, ANTIQUED, GUNSMITH)
@@ -551,23 +571,13 @@ def compose(style, params, textures, size, wear=0.0, separate_inputs=False):
     patina_age = bool(p["F_PATINA_AGE"]) and not case_hardening and style in (ANTIQUED, GUNSMITH)
     overlay = bool(p["F_OVERLAY_TEXTURE"])
 
-    def triplanar(image, rows, modes, position, facing):
-        x, y, z = position[..., 0], position[..., 1], position[..., 2]
-        side = sample(image, *_place(rows, y, z), *modes)
-        top = sample(image, *_place(rows, x, z), *modes)
-        front = sample(image, *_place(rows, y, x), *modes)
-        blend_top, blend_front = p["g_vSprayBlend"][0], p["g_vSprayBlend"][1]
-        return mix(mix(side, top, (blend_top * np.abs(facing[..., 1]) ** 7)[..., None]), front, (blend_front * np.abs(facing[..., 2]) ** 7)[..., None])
+    # Pre-prepare shared transforms and flattened/linearised source textures once.
+    wear_rows = layer_rows("Wear", by_length)
+    grunge_rows = layer_rows("Grunge", by_length)
+    wear_flat = _prepare_flat(textures["g_tWear"])
+    grunge_flat = _prepare_flat(textures["g_tGrunge"])
 
-    def surface_facing():
-        facing = weapon("g_tSurface", 3, (0.5, 0.5, 1.0))
-        if separate_inputs and p["g_bBiasSpray"]:
-            facing = linear_to_srgb(facing)
-        facing = facing * 2.0 - 1.0
-        return facing / np.maximum(np.linalg.norm(facing, axis=-1, keepdims=True), 1e-6)
-
-    pattern = None
-    pat_image = pat_rows = pat_u = pat_v = ch_pos = ch_facing = None
+    pat_rows = pat_flat = pat_alpha_flat = None
     pat_modes = (int(p["g_nPatternTextureHorizontalSampling"]), int(p["g_nPatternTextureVerticalSampling"]))
     if style in PATTERN_STYLES or case_hardening:
         pat_rows = layer_rows("Pattern", by_length)
@@ -576,337 +586,456 @@ def compose(style, params, textures, size, wear=0.0, separate_inputs=False):
             pat_image = np.concatenate((pat_image, np.ones_like(pat_image[..., :1])), axis=-1)
         if style in COLOUR_PATTERN_STYLES:
             pat_image = np.concatenate((srgb_to_linear(pat_image[..., :3]), pat_image[..., 3:4]), axis=-1)
-        if style in POSITION_STYLES:
-            position = _smoothed_position(textures, u, v, size) if halftone else weapon("g_tPosition", 3, (0.5, 0.5, 0.5)) * 2.0
-            if halftone:
-                position = position.copy()
-                position[..., 2] *= -1.0
-            facing = surface_facing()
-            pattern = triplanar(pat_image, pat_rows, pat_modes, position, facing)
-            if halftone:
-                pattern = _halftone_pattern(pattern, pat_image, position, facing, cavity, shade, p, layer_scale(by_length), pat_modes, triplanar)
-        elif ch_trilinear:
-            ch_pos = _smoothed_position(textures, u, v, size)
-            ch_facing = surface_facing()
-            pattern = triplanar(pat_image, pat_rows, pat_modes, ch_pos, ch_facing)
-        else:
-            pat_u, pat_v = _place(pat_rows, u, v)
-            pattern = sample(pat_image, pat_u, pat_v, *pat_modes)
+        pat_flat = _prepare_flat(pat_image)
+        if halftone:
+            pat_alpha_flat = _prepare_flat(pat_image[..., 3:4])
 
-    ch_ramp = None
+    pos_flat = None
+    if (halftone or ch_trilinear) and "g_tPosition" in textures:
+        pos_flat = _prepare_flat(textures["g_tPosition"][..., :3])
+
+    ch_ramp_flat = None
+    nrm_flat = None
     if case_hardening:
-        ramp_tex = textures.get("g_tCaseHardeningColorRamp")
-        if ramp_tex is None:
-            ramp_tex = np.ones((2, 2, 4), dtype=np.float32)
-        elif ramp_tex.shape[-1] == 3:
-            ramp_tex = np.concatenate((ramp_tex, np.ones_like(ramp_tex[..., :1])), axis=-1)
-        ramp_tex = np.concatenate((srgb_to_linear(ramp_tex[..., :3]), ramp_tex[..., 3:4]), axis=-1)
-        nrm_tex = textures.get("g_tNormal")
-        nrm = np.full((size, size, 2), 0.5, dtype=np.float32) if nrm_tex is None else _hemi_oct(sample(nrm_tex, u, v, WRAP, WRAP))
-        edge_nrm = smoothstep(0.85, 0.20, np.minimum(nrm, 1.0 - nrm))
-        geo_inf = float(p["g_flCaseHardeningGeometricInfluence"])
-        pat_inf = float(p["g_flCaseHardeningPatternInfluence"])
-        ramp_off = float(p["g_flCaseHardeningRampOffset"])
-        geo = mix(0.5, np.maximum(cavity, 0.0) ** 0.85, geo_inf) * mix(1.0, shade * (np.minimum(edge_nrm[..., 0], edge_nrm[..., 1]) * 2.0), geo_inf)
-        ramp_v = np.maximum(pattern[..., 1] * pat_inf, (1.0 - shade) * 0.2 * geo_inf) + ramp_off
+        ch_ramp_flat = _prepare_flat(_prepare_srgb_rgba(textures.get("g_tCaseHardeningColorRamp")))
+        if "g_tNormal" in textures:
+            nrm_flat = _prepare_flat(textures["g_tNormal"])
 
-        def ramp_lookup(pat_x):
-            return sample(ramp_tex, mix(geo * 2.0, geo + pat_x, pat_inf), ramp_v, CLAMP, CLAMP)
+    patina_ramp_flat = None
+    patina_age_mask_flat = None
+    if patina_age:
+        patina_ramp_flat = _prepare_flat(_prepare_srgb_rgba(textures.get("g_tPatinaAgeColorRamp")))
+        if "g_tNormal" in textures and nrm_flat is None:
+            nrm_flat = _prepare_flat(textures["g_tNormal"])
+        if "g_tPatinaAgeMask" in textures:
+            patina_age_mask_flat = _prepare_flat(textures["g_tPatinaAgeMask"])
 
-        ch_ramp = ramp_lookup(pattern[..., 0])
-        if style in (SOLID, GUNSMITH):
-            for dx, dy in _CH_BOX_OFFSETS:
-                if ch_trilinear:
-                    tap_x = triplanar(pat_image, pat_rows, pat_modes, ch_pos + np.array((0.0, dx, dy), dtype=np.float32), ch_facing)[..., 0]
-                else:
-                    tap_x = sample(pat_image, pat_u + dx, pat_v + dy, *pat_modes)[..., 0]
-                ch_ramp = ch_ramp + ramp_lookup(tap_x)
-            ch_ramp = ch_ramp * 0.2
-        if style == ANTIQUED:
-            pattern = ch_ramp
-        elif style == GUNSMITH:
-            pattern = mix(pattern, ch_ramp, masks[..., 1:2])
-
-    ov_rgb = ov_raw_w = ov_strength_a = None
     ov_mask_mode = int(p["F_OVERLAY_MASK"])
     ov_blend_mode = int(p["F_OVERLAY_BLEND_MODE"])
     ov_dur = 1.0 - float(p["g_fOverlayDurability"])
     ov_mat_strength = float(p["g_fOverlayMaterialStrength"])
     ov_rough = float(p["g_fOverlayRoughness"])
     ov_metal = float(p["g_fOverlayMetalness"])
+    ov_flat = ov_mask_flat = ov_rows = None
     if overlay:
-        ov_tex = textures.get("g_tOverlay")
-        if ov_tex is None:
-            ov_tex = np.ones((2, 2, 4), dtype=np.float32)
-        elif ov_tex.shape[-1] == 3:
-            ov_tex = np.concatenate((ov_tex, np.ones_like(ov_tex[..., :1])), axis=-1)
-        ov_tex = np.concatenate((srgb_to_linear(ov_tex[..., :3]), ov_tex[..., 3:4]), axis=-1)
+        ov_flat = _prepare_flat(_prepare_srgb_rgba(textures.get("g_tOverlay")))
         if p["g_bOverlayUsesUniqueUVs"]:
-            ov_u, ov_v = _place(layer_rows("Overlay", by_length), u, v)
+            ov_rows = layer_rows("Overlay", by_length)
         elif p["g_bOverlayUsesPatternUVs"]:
-            ov_u, ov_v = _place(layer_rows("Pattern", by_length), u, v)
-        else:
-            ov_u, ov_v = u, v
-        ov_sample = sample(ov_tex, ov_u, ov_v, WRAP, WRAP)
-        ov_mask_tex = sample(textures["g_tOverlayMask"], u, v, WRAP, WRAP)[..., 0] if (ov_mask_mode == 8 and "g_tOverlayMask" in textures) else np.ones((size, size), dtype=np.float32)
-        ov_raw_w = _overlay_alpha(ov_sample[..., 3], style, ov_mask_mode, masks, pattern, use_all_masks, ov_mask_tex)
-        ov_strength_a = ov_raw_w * float(p["g_fOverlayStrength"])
-        ov_rgb = ov_sample[..., :3] * float(p["g_fOverlayBrightness"])
+            ov_rows = layer_rows("Pattern", by_length)
+        if ov_mask_mode == 8 and "g_tOverlayMask" in textures:
+            ov_mask_flat = _prepare_flat(textures["g_tOverlayMask"])
 
-    def overlay_wear(bare_val, softness_val):
-        ov_bare = smoothstep(ov_low - softness_val, ov_high + softness_val, scuff * (wear * 6.0 + 1.0) * ov_dur)
-        if ov_mask_mode == 0:
-            bare_val = np.maximum(0.0, mix(bare_val, np.minimum(bare_val, ov_bare), ov_strength_a))
-        ov_w = ov_strength_a * saturate(1.0 - ov_bare) if ov_blend_mode == 4 else ov_strength_a
-        ov_mat_w = (1.0 - ov_bare) * ov_w * ov_mat_strength
-        return bare_val, ov_bare, ov_w, ov_mat_w
+    paint_rough_flat = _prepare_flat(textures["g_tPaintRoughness"]) if (p["F_ROUGHNESS_TEXTURE"] and "g_tPaintRoughness" in textures) else None
+    paint_metal_flat = _prepare_flat(textures["g_tPaintMetalness"]) if (p["F_METALNESS_TEXTURE"] and "g_tPaintMetalness" in textures) else None
+    pat_scale_fitted = layer_scale(by_length)
 
-    pattern_alpha = pattern[..., 3] if pattern is not None else np.float32(1.0)
-    # Pattern alpha between a half and one marks edges that are already bare.
-    edge = smoothstep(0.5, 0.6, pattern_alpha) * smoothstep(1.0, 0.9, pattern_alpha)
-
+    ov_low, ov_high = (0.56, 0.74) if separate_inputs else (0.58, 0.68)
+    low, high = (0.56, 0.74) if separate_inputs and style != GUNSMITH else (0.58, 0.68)
     durability = 1.0 - np.asarray(p["g_vPaintDurability"], dtype=np.float32)
     softness_value = float(p["g_fWearSoftness"])
     brightness = float(p["g_flColorBrightness"])
-    colours = [colour(f"g_vColor{i}") for i in range(4)]
-    exposure = (unpainted + scuff) * (wear * 6.0 + 1.0)
-    grunge_dulling = (1.0 - grunge[..., 3]) * wear * wear * 0.5
+    colours = [srgb_to_linear(p[f"g_vColor{i}"])[:3] for i in range(4)]
 
-    def painted(switch, texture, on_pattern, value):
-        """A paint property that is one number, or a texture when the finish brings one."""
-        if p[switch] and texture in textures:
-            where = _place(layer_rows("Pattern", by_length), u, v) if p[on_pattern] else (u, v)
-            return sample(textures[texture], *where, WRAP, WRAP)[..., 0]
-        return np.float32(p[value])
+    out_colour_full = np.empty((size, size, 3), dtype=np.float32)
+    out_rough_full = np.empty((size, size), dtype=np.float32)
+    out_metal_full = np.empty((size, size), dtype=np.float32)
+    out_paint_full = np.empty((size, size), dtype=np.float32)
 
-    def paint_roughness():
-        return painted("F_ROUGHNESS_TEXTURE", "g_tPaintRoughness", "g_bRoughnessUsesPatternUVs", "g_flPaintRoughness")
+    def run_strip(y0: int, y1: int) -> None:
+        sh = y1 - y0
+        shape = (sh, size)
+        u = np.broadcast_to(centres[None, :], shape)
+        v = np.broadcast_to(centres[y0:y1, None], shape)
 
-    def paint_metalness():
-        return painted("F_METALNESS_TEXTURE", "g_tPaintMetalness", "g_bMetalnessUsesPatternUVs", "g_flPaintMetalness")
+        def weapon(name, channels, fallback):
+            image = textures.get(name)
+            if image is None:
+                return np.broadcast_to(np.asarray(fallback, dtype=np.float32), shape + (channels,))
+            return _fit_strip(image, size, y0, y1, u, v)[..., :channels]
 
-    if style in (SOLID, HYDROGRAPHIC, SPRAY):
-        ov_dur_scale = mix(1.0, ov_dur, ov_raw_w) if overlay else np.float32(1.0)
-        if style == SOLID:
-            zones = masks
-            hardness = _by_masks(durability, zones)
-            amount = exposure * ov_dur_scale * hardness
-        elif style == HYDROGRAPHIC:
-            hardness = mix(mix(_by_masks(durability, pattern), durability[2], masks[..., 1]), durability[3], masks[..., 2])
-            extra_m = saturate(masks[..., 1] + masks[..., 2])
-            pat_h = smoothstep(0.0, 0.5, pattern_alpha)
-            if overlay:
-                h_factor = (np.maximum(extra_m, pat_h) if ov_mask_mode == 0 else pat_h) * ov_dur_scale
-                if ov_mask_mode > 0:
-                    h_factor = np.maximum(extra_m, h_factor)
-            else:
-                h_factor = np.maximum(extra_m, pat_h)
-            amount = (exposure + edge) * h_factor * hardness
-        else:
-            hardness = _by_masks(durability, pattern)
-            if use_all_masks:
-                hardness = mix(mix(hardness, durability[2], masks[..., 1]), durability[3], masks[..., 2])
-            amount = exposure * ov_dur_scale * hardness
-        softness = softness_value * hardness
-        if style != SOLID:
-            # Each colour of the pattern wears away a little before the next.
-            first = 0.56 - 0.06 * wear
-            second = 0.54 - 0.12 * wear
-            third = 0.52 - 0.18 * wear
-            zones = pattern[..., :3] * np.stack(
-                (smoothstep(0.58 + softness, first - softness, amount), smoothstep(first + softness, second - softness, amount), smoothstep(second + softness, third - softness, amount)),
-                axis=-1,
-            )
-        bare = worn_through(amount, softness)
-        if overlay:
-            bare, _, ov_w, ov_mat_w = overlay_wear(bare, softness)
-
-        def per_zone(values):
-            picked = _by_masks(values, zones)
-            if style == HYDROGRAPHIC or use_all_masks:
-                third_value, fourth_value = (np.asarray(x, dtype=np.float32) for x in values[2:4])
-                extra = masks[..., None, 1:3] if third_value.ndim else masks[..., 1:3]
-                picked = mix(mix(picked, third_value, extra[..., 0]), fourth_value, extra[..., 1])
-            return picked
-
-        metalness = per_zone(p["g_vPaintMetalness"])
-        if p["F_ROUGHNESS_PER_COLOR"]:
-            rough = per_zone(p["g_vPaintRoughness"])
-        elif style == SOLID and p["F_ROUGHNESS_TEXTURE"] and "g_tPaintRoughness" in textures:
-            rough = sample(textures["g_tPaintRoughness"], u, v, WRAP, WRAP)[..., 0]
-        else:
-            rough = np.float32(p["g_flPaintRoughness"])
-        if style == SOLID and case_hardening:
-            ch_mix = (tuple(p["g_vCaseHardening"]) + (0.0, 0.0, 0.0, 0.0))[:4]
-            tint = _by_masks([mix(colours[i], ch_ramp[..., :3], float(ch_mix[i])) for i in range(4)], zones)
-        else:
-            tint = per_zone(colours)
-        if overlay:
-            if style != SOLID:
-                tint = mix(tint, base, bare[..., None])
-            tint = _overlay_blend(tint, ov_rgb, ov_w, ov_blend_mode)
-            rough = mix(rough, ov_rough, ov_mat_w)
-            out_metal_paint = mix(metalness, ov_metal, ov_mat_w)
-        else:
-            out_metal_paint = metalness
-        if style != SOLID:
-            tint = saturate(tint * mix(brightness, 1.0, fresh_edge(amount, bare, softness) * (1.0 - edge))[..., None])
-        paint = tint * grunge[..., :3]
-        out_colour = mix(_levels(tint, paint, metalness, wear), base, bare[..., None])
-        out_rough = mix(np.minimum(1.0, rough + grunge_dulling), base_surface[..., 0], bare)
-        out_metal = mix(out_metal_paint, base_surface[..., 1], bare)
-        left = 1.0 - bare
-
-    elif style in (ANODIZED, ANODIZED_MULTI, ANODIZED_AIR):
-        paintable = masks[..., 0]
-        ov_dur_scale = mix(1.0, ov_dur, ov_raw_w) if overlay else np.float32(1.0)
-        if style == ANODIZED:
-            hardness = np.float32(1.0)
-            amount = exposure * ov_dur_scale
-        else:
-            hardness = mix(mix(_by_masks(durability, pattern), durability[2], masks[..., 1]), durability[3], masks[..., 2])
-            amount = ((exposure + edge) if style == ANODIZED_MULTI else exposure) * ov_dur_scale * hardness
-        softness = softness_value * hardness
-        worn = worn_through(amount, softness)
-        bare = np.maximum(1.0 - paintable, worn)
-        scraped = fresh_edge(amount, worn, softness) * (1.0 - edge) * paintable
-        if overlay:
-            bare, _, ov_w, ov_mat_w = overlay_wear(bare, softness)
-        rough = np.float32(p["g_flPaintRoughness"])
-        if style == ANODIZED_MULTI:
-            thin = 1.0 - np.minimum(1.0, pattern_alpha * 2.0)
-            rough = mix(np.where(pattern_alpha >= 0.5, rough, thin * thin * 0.85 + 0.15), rough, np.maximum(np.maximum(masks[..., 1], masks[..., 2]), bare))
-        rough = np.minimum(1.0, mix(rough, 0.35, scraped) + (1.0 - luma(grunge[..., :3])) * 0.2)
-        out_rough = mix(base_surface[..., 0], rough, np.maximum(0.0, 1.0 - bare))
-        out_metal = mix(paintable, base_surface[..., 1], bare)
-        if style == ANODIZED:
-            tint = colours[0]
-        else:
-            zones = pattern[..., :3] * paintable[..., None] if style == ANODIZED_MULTI else pattern[..., :3]
-            tint = _by_masks(colours, zones)
-            tint = mix(mix(tint, colours[2], masks[..., 1:2]), colours[3], masks[..., 2:3])
-        tint = mix(mix(base, tint, paintable[..., None]), BARE_ANODIZED, scraped[..., None])
-        if overlay:
-            if style != ANODIZED:
-                tint = mix(tint, base, bare[..., None])
-            tint = _overlay_blend(tint, ov_rgb, ov_w, ov_blend_mode)
-            out_rough = mix(out_rough, ov_rough, ov_mat_w)
-            out_metal = mix(out_metal, ov_metal, ov_mat_w)
-        boost = mix(brightness, 1.0, scraped)[..., None]
-        tint = saturate(saturate(tint * boost) * boost)
-        paint = tint * mix(grunge[..., :3], 1.0, scraped[..., None])
-        out_colour = mix(_levels(tint, paint, np.float32(1.0), wear), base, bare[..., None])
-        left = 1.0 - bare
-
-    elif style == CUSTOM:
-        hardness = np.maximum(0.0, smoothstep(0.0, 0.5, pattern_alpha))
-        if overlay:
-            hardness = np.maximum(0.0, hardness * mix(1.0, ov_dur, ov_raw_w))
-        softness = softness_value * hardness
-        bare = worn_through((exposure + edge) * hardness, softness)
-        if overlay:
-            bare, _, ov_w, ov_mat_w = overlay_wear(bare, softness)
-        metalness = paint_metalness()
-        rough = paint_roughness()
-        tint = saturate(pattern[..., :3] * brightness)
-        if overlay:
-            tint = _overlay_blend(mix(tint, base, bare[..., None]), ov_rgb, ov_w, ov_blend_mode)
-            rough = mix(rough, ov_rough, ov_mat_w)
-            out_metal_paint = mix(metalness, ov_metal, ov_mat_w)
-        else:
-            out_metal_paint = metalness
-        paint = tint * grunge[..., :3]
-        out_colour = mix(_levels(tint, paint, metalness, wear), base, bare[..., None])
-        out_rough = mix(np.minimum(1.0, rough + grunge_dulling), base_surface[..., 0], bare)
-        out_metal = mix(out_metal_paint, base_surface[..., 1], bare)
-        left = 1.0 - bare
-
-    elif patina_age:
-        out_colour, out_rough, out_metal, left = _patina_age_pass(
-            style, p, textures, u, v, size, wear, cavity, masks[..., 0], wear_tex, grunge_raw,
-            pattern, pattern_alpha, base, base_surface, colours, unpainted, scuff, exposure, edge,
-            softness_value, worn_through, paint_roughness, paint_metalness,
-        )
-
-    else:  # ANTIQUED and GUNSMITH: metal that tarnishes instead of paint that chips
-        patina_area = masks[..., 0]
-        grime = saturate(grunge_raw[..., 0] * grunge_raw[..., 1] * grunge_raw[..., 2])
+        occlusion = weapon("g_tAmbientOcclusion", 4, (1.0, 1.0, 1.0, 0.0))
+        cavity = srgb_to_linear(occlusion[..., 0])
+        shade = srgb_to_linear(occlusion[..., 1])
+        unpainted = occlusion[..., 3]
+        cavity_raw = cavity
         if separate_inputs:
-            scratched = smoothstep(0.2, 0.6, wear_tex * shade * (wear_tex * smoothstep(0.2, 0.3, cavity)) * wear)
-            aged = smoothstep(0.5 * wear, 0.0, saturate(cavity_raw * 11.52 * shade - wear * grime * 2.0)) * wear
-            clean = 1.0 - aged
-            dirt = aged * 0.15 * wear
-            grunge = np.maximum(grunge, saturate(scratched * 2.0)[..., None])
+            cavity_raw = cavity ** 1.5
+            cavity = cavity_raw * 0.96
+        masks = weapon("g_tMasks", 3, (1.0, 0.0, 0.0))
+        base = srgb_to_linear(weapon("g_tColor", 3, (0.5, 0.5, 0.5)))
+        base_surface = weapon("g_tMetalness", 2, (0.5, 0.0))
+        wear_tex = _sample_flat(*wear_flat, *_place(wear_rows, u, v), WRAP, WRAP)[..., 0]
+        grunge_raw = _sample_flat(*grunge_flat, *_place(grunge_rows, u, v), WRAP, WRAP)
+        grunge_raw = np.concatenate((srgb_to_linear(grunge_raw[..., :3]), grunge_raw[..., 3:4]), axis=-1)
+        grunge = mix(1.0, grunge_raw, ((1.0 - cavity) ** 4 * 0.25 + 0.75 * wear)[..., None])
+
+        if not separate_inputs:
+            scuff = wear_tex * cavity
+        elif style == SPRAY:
+            scuff = wear_tex * mix(smoothstep(0.0, 0.68, cavity ** 1.1), smoothstep(0.0, 0.51, cavity ** 0.8), wear ** 0.3)
         else:
-            scratched = smoothstep(0.1, 0.2, wear_tex * shade * cavity * cavity * wear)
-            clean = smoothstep(0.0, 0.15, saturate(cavity * shade - wear * 0.1) - grime * 0.23 + 0.08)
-            dirt = (1.0 - clean) * 0.15 * wear
-        grunge_luma = luma(grunge[..., :3])
-        grunge_wear = (1.0 - grunge[..., 3]) * wear
-        rough = paint_roughness()
-        metalness = paint_metalness()
+            scuff = wear_tex * mix(smoothstep(0.0, 0.72, cavity ** 1.3), smoothstep(0.0, 0.4, cavity), wear ** 1.2)
+
+        def worn_through(amount, softness):
+            return smoothstep(low - softness, high + softness, amount)
+
+        def fresh_edge(amount, bare, softness):
+            if separate_inputs:
+                return smoothstep(0.53 - softness, 0.72 + softness, amount)
+            return smoothstep(0.0, 0.01, bare)
+
+        def triplanar(image_flat, rows, modes, position, facing):
+            x, y, z = position[..., 0], position[..., 1], position[..., 2]
+            side = _sample_flat(*image_flat, *_place(rows, y, z), *modes)
+            top = _sample_flat(*image_flat, *_place(rows, x, z), *modes)
+            front = _sample_flat(*image_flat, *_place(rows, y, x), *modes)
+            blend_top, blend_front = p["g_vSprayBlend"][0], p["g_vSprayBlend"][1]
+            return mix(mix(side, top, (blend_top * np.abs(facing[..., 1]) ** 7)[..., None]), front, (blend_front * np.abs(facing[..., 2]) ** 7)[..., None])
+
+        def surface_facing():
+            facing = weapon("g_tSurface", 3, (0.5, 0.5, 1.0))
+            if separate_inputs and p["g_bBiasSpray"]:
+                facing = linear_to_srgb(facing)
+            facing = facing * 2.0 - 1.0
+            return facing / np.maximum(np.linalg.norm(facing, axis=-1, keepdims=True), 1e-6)
+
+        pattern = None
+        pat_u = pat_v = ch_pos = ch_facing = None
+        if pat_flat is not None:
+            if style in POSITION_STYLES:
+                position = _smoothed_position(pos_flat, u, v, shape) if halftone else weapon("g_tPosition", 3, (0.5, 0.5, 0.5)) * 2.0
+                if halftone:
+                    position = position.copy()
+                    position[..., 2] *= -1.0
+                facing = surface_facing()
+                pattern = triplanar(pat_flat, pat_rows, pat_modes, position, facing)
+                if halftone:
+                    base_rot = float(p["g_flPatternTexCoordRotation"])
+                    ht_scale = float(p["g_flPatternTexCoordScale"]) * pat_scale_fitted
+                    ht_offset = p["g_vPatternTexCoordOffset"]
+                    dots = np.stack(
+                        [
+                            triplanar(pat_alpha_flat, uv_transform(base_rot + float(p[f"g_flHalftoneRotationOffset{ch}"]), ht_scale, ht_offset), pat_modes, position, facing)[..., 0]
+                            for ch in ("A", "B", "C")
+                        ],
+                        axis=-1,
+                    )
+                    lx, ly, lz = (float(x) for x in p["g_vHalftonePatternLevels"][:3])
+                    ht_low, ht_pow, ht_high = -lx, -1.4427 * math.log(max(0.0001, 1.0 - ly)), 2.0 - lz
+                    tx, ty = float(p["g_vHalftoneThresholds"][0]), float(p["g_vHalftoneThresholds"][1])
+                    if p["g_bHalftoneInCavity"]:
+                        grad = smoothstep(ht_low, ht_high, np.maximum(np.minimum(cavity, float(p["g_fHalftoneCavityCutoff"])) * shade * 2.0, 0.0) ** ht_pow)
+                        factor = grad if tx > ty else (1.0 - grad)
+                    else:
+                        grad = smoothstep(ht_low, ht_high, np.maximum(cavity * shade * 2.0, 0.0) ** ht_pow)
+                        factor = (1.0 - grad) if tx > ty else grad
+                    rgb = smoothstep(tx, ty, pattern[..., :3] * factor[..., None] * dots)
+                    pattern = np.concatenate((rgb, pattern[..., 3:4]), axis=-1)
+            elif ch_trilinear:
+                ch_pos = _smoothed_position(pos_flat, u, v, shape)
+                ch_facing = surface_facing()
+                pattern = triplanar(pat_flat, pat_rows, pat_modes, ch_pos, ch_facing)
+            else:
+                pat_u, pat_v = _place(pat_rows, u, v)
+                pattern = _sample_flat(*pat_flat, pat_u, pat_v, *pat_modes)
+
+        ch_ramp = None
         if case_hardening:
-            ch_mask = masks[..., 1] if style == GUNSMITH else np.float32(1.0)
-            ch_metal = mix(1.0, pattern_alpha, ch_mask) if style == GUNSMITH else ch_ramp[..., 3]
-            rough = mix(rough, rough * (1.0 - 0.25 * luma(pattern[..., :3])), ch_mask)
-        else:
-            ch_metal = np.float32(1.0)
-        bare = ov_bare = ov_w = ov_mat_w = None
-        all_patina = patina_area > 0.99
-        if style == GUNSMITH or overlay:
+            nrm = np.full(shape + (2,), 0.5, dtype=np.float32) if nrm_flat is None else _hemi_oct(_sample_flat(*nrm_flat, u, v, WRAP, WRAP))
+            edge_nrm = smoothstep(0.85, 0.20, np.minimum(nrm, 1.0 - nrm))
+            geo_inf = float(p["g_flCaseHardeningGeometricInfluence"])
+            pat_inf = float(p["g_flCaseHardeningPatternInfluence"])
+            ramp_off = float(p["g_flCaseHardeningRampOffset"])
+            geo = mix(0.5, np.maximum(cavity, 0.0) ** 0.85, geo_inf) * mix(1.0, shade * (np.minimum(edge_nrm[..., 0], edge_nrm[..., 1]) * 2.0), geo_inf)
+            ramp_v = np.maximum(pattern[..., 1] * pat_inf, (1.0 - shade) * 0.2 * geo_inf) + ramp_off
+
+            def ramp_lookup(pat_x):
+                return _sample_flat(*ch_ramp_flat, mix(geo * 2.0, geo + pat_x, pat_inf), ramp_v, CLAMP, CLAMP)
+
+            ch_ramp = ramp_lookup(pattern[..., 0])
+            if style in (SOLID, GUNSMITH):
+                for dx, dy in _CH_BOX_OFFSETS:
+                    if ch_trilinear:
+                        tap_x = triplanar(pat_flat, pat_rows, pat_modes, ch_pos + np.array((0.0, dx, dy), dtype=np.float32), ch_facing)[..., 0]
+                    else:
+                        tap_x = _sample_flat(*pat_flat, pat_u + dx, pat_v + dy, *pat_modes)[..., 0]
+                    ch_ramp = ch_ramp + ramp_lookup(tap_x)
+                ch_ramp = ch_ramp * 0.2
+            if style == ANTIQUED:
+                pattern = ch_ramp
+            elif style == GUNSMITH:
+                pattern = mix(pattern, ch_ramp, masks[..., 1:2])
+
+        ov_rgb = ov_raw_w = ov_strength_a = None
+        if overlay:
+            if ov_rows is not None:
+                ov_u, ov_v = _place(ov_rows, u, v)
+            else:
+                ov_u, ov_v = u, v
+            ov_sample = _sample_flat(*ov_flat, ov_u, ov_v, WRAP, WRAP)
+            ov_mask_tex = _sample_flat(*ov_mask_flat, u, v, WRAP, WRAP)[..., 0] if ov_mask_flat is not None else np.ones(shape, dtype=np.float32)
+            ov_raw_w = _overlay_alpha(ov_sample[..., 3], style, ov_mask_mode, masks, pattern, use_all_masks, ov_mask_tex)
+            ov_strength_a = ov_raw_w * float(p["g_fOverlayStrength"])
+            ov_rgb = ov_sample[..., :3] * float(p["g_fOverlayBrightness"])
+
+        def overlay_wear(bare_val, softness_val):
+            ov_bare = smoothstep(ov_low - softness_val, ov_high + softness_val, scuff * (wear * 6.0 + 1.0) * ov_dur)
+            if ov_mask_mode == 0:
+                bare_val = np.maximum(0.0, mix(bare_val, np.minimum(bare_val, ov_bare), ov_strength_a))
+            ov_w = ov_strength_a * saturate(1.0 - ov_bare) if ov_blend_mode == 4 else ov_strength_a
+            ov_mat_w = (1.0 - ov_bare) * ov_w * ov_mat_strength
+            return bare_val, ov_bare, ov_w, ov_mat_w
+
+        pattern_alpha = pattern[..., 3] if pattern is not None else np.float32(1.0)
+        edge = smoothstep(0.5, 0.6, pattern_alpha) * smoothstep(1.0, 0.9, pattern_alpha)
+        exposure = (unpainted + scuff) * (wear * 6.0 + 1.0)
+        grunge_dulling = (1.0 - grunge[..., 3]) * wear * wear * 0.5
+
+        def painted(tex_flat, on_pattern, value):
+            if tex_flat is not None:
+                where = _place(pat_rows if pat_rows is not None else layer_rows("Pattern", by_length), u, v) if p[on_pattern] else (u, v)
+                return _sample_flat(*tex_flat, *where, WRAP, WRAP)[..., 0]
+            return np.float32(p[value])
+
+        def paint_roughness():
+            return painted(paint_rough_flat, "g_bRoughnessUsesPatternUVs", "g_flPaintRoughness")
+
+        def paint_metalness():
+            return painted(paint_metal_flat, "g_bMetalnessUsesPatternUVs", "g_flPaintMetalness")
+
+        if style in (SOLID, HYDROGRAPHIC, SPRAY):
+            ov_dur_scale = mix(1.0, ov_dur, ov_raw_w) if overlay else np.float32(1.0)
+            if style == SOLID:
+                zones = masks
+                hardness = _by_masks(durability, zones)
+                amount = exposure * ov_dur_scale * hardness
+            elif style == HYDROGRAPHIC:
+                hardness = mix(mix(_by_masks(durability, pattern), durability[2], masks[..., 1]), durability[3], masks[..., 2])
+                extra_m = saturate(masks[..., 1] + masks[..., 2])
+                pat_h = smoothstep(0.0, 0.5, pattern_alpha)
+                if overlay:
+                    h_factor = (np.maximum(extra_m, pat_h) if ov_mask_mode == 0 else pat_h) * ov_dur_scale
+                    if ov_mask_mode > 0:
+                        h_factor = np.maximum(extra_m, h_factor)
+                else:
+                    h_factor = np.maximum(extra_m, pat_h)
+                amount = (exposure + edge) * h_factor * hardness
+            else:
+                hardness = _by_masks(durability, pattern)
+                if use_all_masks:
+                    hardness = mix(mix(hardness, durability[2], masks[..., 1]), durability[3], masks[..., 2])
+                amount = exposure * ov_dur_scale * hardness
+            softness = softness_value * hardness
+            if style != SOLID:
+                first = 0.56 - 0.06 * wear
+                second = 0.54 - 0.12 * wear
+                third = 0.52 - 0.18 * wear
+                zones = pattern[..., :3] * np.stack(
+                    (smoothstep(0.58 + softness, first - softness, amount), smoothstep(first + softness, second - softness, amount), smoothstep(second + softness, third - softness, amount)),
+                    axis=-1,
+                )
+            bare = worn_through(amount, softness)
+            if overlay:
+                bare, _, ov_w, ov_mat_w = overlay_wear(bare, softness)
+
+            def per_zone(values):
+                picked = _by_masks(values, zones)
+                if style == HYDROGRAPHIC or use_all_masks:
+                    third_value, fourth_value = (np.asarray(x, dtype=np.float32) for x in values[2:4])
+                    extra = masks[..., None, 1:3] if third_value.ndim else masks[..., 1:3]
+                    picked = mix(mix(picked, third_value, extra[..., 0]), fourth_value, extra[..., 1])
+                return picked
+
+            metalness = per_zone(p["g_vPaintMetalness"])
+            if p["F_ROUGHNESS_PER_COLOR"]:
+                rough = per_zone(p["g_vPaintRoughness"])
+            elif style == SOLID and paint_rough_flat is not None:
+                rough = _sample_flat(*paint_rough_flat, u, v, WRAP, WRAP)[..., 0]
+            else:
+                rough = np.float32(p["g_flPaintRoughness"])
+            if style == SOLID and case_hardening:
+                ch_mix = (tuple(p["g_vCaseHardening"]) + (0.0, 0.0, 0.0, 0.0))[:4]
+                tint = _by_masks([mix(colours[i], ch_ramp[..., :3], float(ch_mix[i])) for i in range(4)], zones)
+            else:
+                tint = per_zone(colours)
+            if overlay:
+                if style != SOLID:
+                    tint = mix(tint, base, bare[..., None])
+                tint = _overlay_blend(tint, ov_rgb, ov_w, ov_blend_mode)
+                rough = mix(rough, ov_rough, ov_mat_w)
+                out_metal_paint = mix(metalness, ov_metal, ov_mat_w)
+            else:
+                out_metal_paint = metalness
+            if style != SOLID:
+                tint = saturate(tint * mix(brightness, 1.0, fresh_edge(amount, bare, softness) * (1.0 - edge))[..., None])
+            paint = tint * grunge[..., :3]
+            out_colour = mix(_levels(tint, paint, metalness, wear), base, bare[..., None])
+            out_rough = mix(np.minimum(1.0, rough + grunge_dulling), base_surface[..., 0], bare)
+            out_metal = mix(out_metal_paint, base_surface[..., 1], bare)
+            left = 1.0 - bare
+
+        elif style in (ANODIZED, ANODIZED_MULTI, ANODIZED_AIR):
+            paintable = masks[..., 0]
+            ov_dur_scale = mix(1.0, ov_dur, ov_raw_w) if overlay else np.float32(1.0)
+            if style == ANODIZED:
+                hardness = np.float32(1.0)
+                amount = exposure * ov_dur_scale
+            else:
+                hardness = mix(mix(_by_masks(durability, pattern), durability[2], masks[..., 1]), durability[3], masks[..., 2])
+                amount = ((exposure + edge) if style == ANODIZED_MULTI else exposure) * ov_dur_scale * hardness
+            softness = softness_value * hardness
+            worn = worn_through(amount, softness)
+            bare = np.maximum(1.0 - paintable, worn)
+            scraped = fresh_edge(amount, worn, softness) * (1.0 - edge) * paintable
+            if overlay:
+                bare, _, ov_w, ov_mat_w = overlay_wear(bare, softness)
+            rough = np.float32(p["g_flPaintRoughness"])
+            if style == ANODIZED_MULTI:
+                thin = 1.0 - np.minimum(1.0, pattern_alpha * 2.0)
+                rough = mix(np.where(pattern_alpha >= 0.5, rough, thin * thin * 0.85 + 0.15), rough, np.maximum(np.maximum(masks[..., 1], masks[..., 2]), bare))
+            rough = np.minimum(1.0, mix(rough, 0.35, scraped) + (1.0 - luma(grunge[..., :3])) * 0.2)
+            out_rough = mix(base_surface[..., 0], rough, np.maximum(0.0, 1.0 - bare))
+            out_metal = mix(paintable, base_surface[..., 1], bare)
+            if style == ANODIZED:
+                tint = colours[0]
+            else:
+                zones = pattern[..., :3] * paintable[..., None] if style == ANODIZED_MULTI else pattern[..., :3]
+                tint = _by_masks(colours, zones)
+                tint = mix(mix(tint, colours[2], masks[..., 1:2]), colours[3], masks[..., 2:3])
+            tint = mix(mix(base, tint, paintable[..., None]), BARE_ANODIZED, scraped[..., None])
+            if overlay:
+                if style != ANODIZED:
+                    tint = mix(tint, base, bare[..., None])
+                tint = _overlay_blend(tint, ov_rgb, ov_w, ov_blend_mode)
+                out_rough = mix(out_rough, ov_rough, ov_mat_w)
+                out_metal = mix(out_metal, ov_metal, ov_mat_w)
+            boost = mix(brightness, 1.0, scraped)[..., None]
+            tint = saturate(saturate(tint * boost) * boost)
+            paint = tint * mix(grunge[..., :3], 1.0, scraped[..., None])
+            out_colour = mix(_levels(tint, paint, np.float32(1.0), wear), base, bare[..., None])
+            left = 1.0 - bare
+
+        elif style == CUSTOM:
             hardness = np.maximum(0.0, smoothstep(0.0, 0.5, pattern_alpha))
             if overlay:
                 hardness = np.maximum(0.0, hardness * mix(1.0, ov_dur, ov_raw_w))
-            base_exp = ((np.minimum(unpainted, 1.0 - patina_area) + scuff) * (wear * 6.0 + 1.0)) if style == GUNSMITH else exposure
-            amount = (base_exp + edge) * hardness
             softness = softness_value * hardness
-            bare = np.where(all_patina, amount, smoothstep(0.58 - softness, 0.68 + softness, amount))
+            bare = worn_through((exposure + edge) * hardness, softness)
             if overlay:
-                bare, ov_bare, ov_w, ov_mat_w = overlay_wear(bare, softness)
-        if style == GUNSMITH:
-            thin = 1.0 - np.minimum(1.0, pattern_alpha * 2.0)
-            rough = mix(rough, np.where(pattern_alpha >= 0.5, rough, thin * thin * 0.85 + 0.15), patina_area)
-        rough = saturate(rough * mix(1.0, 0.9, scratched) + (1.0 - grunge_luma) * wear * 0.05 + dirt + grunge_wear * 0.15)
-        patina_metal = mix(ch_metal * mix(1.0, np.sqrt(clean * grunge[..., 3] * grunge_luma), wear), 1.0, scratched)
-        rough = mix(np.minimum(1.0, rough + grunge_wear * wear * 0.5), rough, patina_area)
-        tint = mix(pattern[..., :3], pattern[..., :3] * brightness, np.maximum(patina_area, float(p["g_nColorAdjustmentMode"]))[..., None])
-        tarnish = mix(mix(colours[1], colours[3], math.sqrt(wear)), mix(colours[1], colours[2], wear), clean[..., None])
-        patina = mix(tarnish * tint, colours[0] * luma(tint)[..., None], scratched[..., None])
-        if overlay:
-            patina = _overlay_blend(patina, ov_rgb, (1.0 - ov_bare) * ov_w, ov_blend_mode)
-            non_pat = _overlay_blend(mix(saturate(tint), base, bare[..., None]) if style == GUNSMITH else base, ov_rgb, ov_w, ov_blend_mode)
-            paint = mix(non_pat, patina, patina_area[..., None]) * grunge[..., :3]
-            source = mix(non_pat, non_pat * colours[1], patina_area[..., None])
-            level_metal = mix(metalness, ch_metal, patina_area) if style == GUNSMITH else ch_metal
-            fitted = _levels(source, paint, level_metal, wear)
-            out_colour = mix(fitted, base, (bare * (1.0 - patina_area))[..., None])
-            if style == GUNSMITH:
-                out_rough = mix(mix(base_surface[..., 0], rough, np.where(all_patina, 1.0, np.maximum(0.0, 1.0 - bare))), ov_rough, ov_mat_w)
-                out_metal = mix(mix(mix(metalness, base_surface[..., 1], bare), patina_metal, patina_area), ov_metal, ov_mat_w)
+                bare, _, ov_w, ov_mat_w = overlay_wear(bare, softness)
+            metalness = paint_metalness()
+            rough = paint_roughness()
+            tint = saturate(pattern[..., :3] * brightness)
+            if overlay:
+                tint = _overlay_blend(mix(tint, base, bare[..., None]), ov_rgb, ov_w, ov_blend_mode)
+                rough = mix(rough, ov_rough, ov_mat_w)
+                out_metal_paint = mix(metalness, ov_metal, ov_mat_w)
             else:
-                out_rough = mix(mix(base_surface[..., 0], rough, (bare <= 0.996) * patina_area), ov_rough, ov_mat_w)
-                out_metal = mix(mix(base_surface[..., 1], patina_metal, patina_area), ov_metal, ov_mat_w)
+                out_metal_paint = metalness
+            paint = tint * grunge[..., :3]
+            out_colour = mix(_levels(tint, paint, metalness, wear), base, bare[..., None])
+            out_rough = mix(np.minimum(1.0, rough + grunge_dulling), base_surface[..., 0], bare)
+            out_metal = mix(out_metal_paint, base_surface[..., 1], bare)
             left = 1.0 - bare
-        elif style == GUNSMITH:
-            paint = mix(tint, patina, patina_area[..., None]) * grunge[..., :3]
-            source = mix(tint, tint * colours[1], patina_area[..., None])
-            fitted = _levels(source, paint, mix(metalness, ch_metal, patina_area), wear)
-            out_colour = mix(fitted, base, (bare * (1.0 - patina_area))[..., None])
-            out_rough = mix(base_surface[..., 0], rough, np.where(all_patina, 1.0, np.maximum(0.0, 1.0 - bare)))
-            out_metal = mix(mix(metalness, base_surface[..., 1], bare), patina_metal, patina_area)
-            left = 1.0 - bare
-        else:
-            paint = patina * grunge[..., :3]
-            fitted = _levels(tint * colours[1], paint, ch_metal, wear)
-            out_colour = mix(fitted, base, (1.0 - patina_area)[..., None])
-            out_rough = mix(base_surface[..., 0], rough, (unpainted <= 0.996) * patina_area)
-            out_metal = mix(base_surface[..., 1], patina_metal, patina_area)
-            left = 1.0 - unpainted
 
-    shape = (size, size)
+        elif patina_age:
+            out_colour, out_rough, out_metal, left = _patina_age_pass(
+                style, p, textures, u, v, size, y0, y1, shape, wear, cavity, masks[..., 0], wear_tex, grunge_raw,
+                pattern, pattern_alpha, base, base_surface, colours, unpainted, scuff, exposure, edge,
+                softness_value, worn_through, paint_roughness, paint_metalness, patina_ramp_flat, nrm_flat, patina_age_mask_flat,
+            )
+
+        else:
+            patina_area = masks[..., 0]
+            grime = saturate(grunge_raw[..., 0] * grunge_raw[..., 1] * grunge_raw[..., 2])
+            if separate_inputs:
+                scratched = smoothstep(0.2, 0.6, wear_tex * shade * (wear_tex * smoothstep(0.2, 0.3, cavity)) * wear)
+                aged = smoothstep(0.5 * wear, 0.0, saturate(cavity_raw * 11.52 * shade - wear * grime * 2.0)) * wear
+                clean = 1.0 - aged
+                dirt = aged * 0.15 * wear
+                grunge = np.maximum(grunge, saturate(scratched * 2.0)[..., None])
+            else:
+                scratched = smoothstep(0.1, 0.2, wear_tex * shade * cavity * cavity * wear)
+                clean = smoothstep(0.0, 0.15, saturate(cavity * shade - wear * 0.1) - grime * 0.23 + 0.08)
+                dirt = (1.0 - clean) * 0.15 * wear
+            grunge_luma = luma(grunge[..., :3])
+            grunge_wear = (1.0 - grunge[..., 3]) * wear
+            rough = paint_roughness()
+            metalness = paint_metalness()
+            if case_hardening:
+                ch_mask = masks[..., 1] if style == GUNSMITH else np.float32(1.0)
+                ch_metal = mix(1.0, pattern_alpha, ch_mask) if style == GUNSMITH else ch_ramp[..., 3]
+                rough = mix(rough, rough * (1.0 - 0.25 * luma(pattern[..., :3])), ch_mask)
+            else:
+                ch_metal = np.float32(1.0)
+            bare = ov_bare = ov_w = ov_mat_w = None
+            all_patina = patina_area > 0.99
+            if style == GUNSMITH or overlay:
+                hardness = np.maximum(0.0, smoothstep(0.0, 0.5, pattern_alpha))
+                if overlay:
+                    hardness = np.maximum(0.0, hardness * mix(1.0, ov_dur, ov_raw_w))
+                base_exp = ((np.minimum(unpainted, 1.0 - patina_area) + scuff) * (wear * 6.0 + 1.0)) if style == GUNSMITH else exposure
+                amount = (base_exp + edge) * hardness
+                softness = softness_value * hardness
+                bare = np.where(all_patina, amount, smoothstep(0.58 - softness, 0.68 + softness, amount))
+                if overlay:
+                    bare, ov_bare, ov_w, ov_mat_w = overlay_wear(bare, softness)
+            if style == GUNSMITH:
+                thin = 1.0 - np.minimum(1.0, pattern_alpha * 2.0)
+                rough = mix(rough, np.where(pattern_alpha >= 0.5, rough, thin * thin * 0.85 + 0.15), patina_area)
+            rough = saturate(rough * mix(1.0, 0.9, scratched) + (1.0 - grunge_luma) * wear * 0.05 + dirt + grunge_wear * 0.15)
+            patina_metal = mix(ch_metal * mix(1.0, np.sqrt(clean * grunge[..., 3] * grunge_luma), wear), 1.0, scratched)
+            rough = mix(np.minimum(1.0, rough + grunge_wear * wear * 0.5), rough, patina_area)
+            tint = mix(pattern[..., :3], pattern[..., :3] * brightness, np.maximum(patina_area, float(p["g_nColorAdjustmentMode"]))[..., None])
+            tarnish = mix(mix(colours[1], colours[3], math.sqrt(wear)), mix(colours[1], colours[2], wear), clean[..., None])
+            patina = mix(tarnish * tint, colours[0] * luma(tint)[..., None], scratched[..., None])
+            if overlay:
+                patina = _overlay_blend(patina, ov_rgb, (1.0 - ov_bare) * ov_w, ov_blend_mode)
+                non_pat = _overlay_blend(mix(saturate(tint), base, bare[..., None]) if style == GUNSMITH else base, ov_rgb, ov_w, ov_blend_mode)
+                paint = mix(non_pat, patina, patina_area[..., None]) * grunge[..., :3]
+                source = mix(non_pat, non_pat * colours[1], patina_area[..., None])
+                level_metal = mix(metalness, ch_metal, patina_area) if style == GUNSMITH else ch_metal
+                fitted = _levels(source, paint, level_metal, wear)
+                out_colour = mix(fitted, base, (bare * (1.0 - patina_area))[..., None])
+                if style == GUNSMITH:
+                    out_rough = mix(mix(base_surface[..., 0], rough, np.where(all_patina, 1.0, np.maximum(0.0, 1.0 - bare))), ov_rough, ov_mat_w)
+                    out_metal = mix(mix(mix(metalness, base_surface[..., 1], bare), patina_metal, patina_area), ov_metal, ov_mat_w)
+                else:
+                    out_rough = mix(mix(base_surface[..., 0], rough, (bare <= 0.996) * patina_area), ov_rough, ov_mat_w)
+                    out_metal = mix(mix(base_surface[..., 1], patina_metal, patina_area), ov_metal, ov_mat_w)
+                left = 1.0 - bare
+            elif style == GUNSMITH:
+                paint = mix(tint, patina, patina_area[..., None]) * grunge[..., :3]
+                source = mix(tint, tint * colours[1], patina_area[..., None])
+                fitted = _levels(source, paint, mix(metalness, ch_metal, patina_area), wear)
+                out_colour = mix(fitted, base, (bare * (1.0 - patina_area))[..., None])
+                out_rough = mix(base_surface[..., 0], rough, np.where(all_patina, 1.0, np.maximum(0.0, 1.0 - bare)))
+                out_metal = mix(mix(metalness, base_surface[..., 1], bare), patina_metal, patina_area)
+                left = 1.0 - bare
+            else:
+                paint = patina * grunge[..., :3]
+                fitted = _levels(tint * colours[1], paint, ch_metal, wear)
+                out_colour = mix(fitted, base, (1.0 - patina_area)[..., None])
+                out_rough = mix(base_surface[..., 0], rough, (unpainted <= 0.996) * patina_area)
+                out_metal = mix(base_surface[..., 1], patina_metal, patina_area)
+                left = 1.0 - unpainted
+
+        out_colour_full[y0:y1] = linear_to_srgb(np.broadcast_to(out_colour, shape + (3,)))
+        out_rough_full[y0:y1] = saturate(np.broadcast_to(out_rough, shape))
+        out_metal_full[y0:y1] = saturate(np.broadcast_to(out_metal, shape))
+        out_paint_full[y0:y1] = saturate(np.broadcast_to(left, shape))
+
+    if size <= 256:
+        run_strip(0, size)
+    else:
+        strips = [(y0, min(y0 + _STRIP_ROWS, size)) for y0 in range(0, size, _STRIP_ROWS)]
+        for done in [_pool().submit(run_strip, y0, y1) for y0, y1 in strips]:
+            done.result()
+
     return {
-        "colour": linear_to_srgb(np.broadcast_to(out_colour, shape + (3,))),
-        "roughness": saturate(np.broadcast_to(out_rough, shape)).astype(np.float32),
-        "metalness": saturate(np.broadcast_to(out_metal, shape)).astype(np.float32),
-        "paint": saturate(np.broadcast_to(left, shape)).astype(np.float32),
+        "colour": out_colour_full,
+        "roughness": out_rough_full,
+        "metalness": out_metal_full,
+        "paint": out_paint_full,
     }
