@@ -260,7 +260,7 @@ def import_viewmodel(
             if mod.type == "ARMATURE":
                 mod.object = armature
                 mod.use_deform_preserve_volume = False
-    importer.harden_character_materials([*base_meshes, *keep_agent_objs])
+    importer.harden_character_materials([*base_meshes, *keep_agent_objs], session=session)
 
     if agent_bare_arm_mat is not None:
         armature[BARE_ARM_MAT_PROP] = agent_bare_arm_mat

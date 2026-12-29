@@ -1265,3 +1265,11 @@ def test_sticker_slab_parsed_across_all_code_formats():
     assert g2_parsed.charm is not None
     assert g2_parsed.charm.id == 37
     assert g2_parsed.charm.wrapped_sticker == 3533
+
+
+def test_thirteen_token_sticker_slab_rejects_unknown_wrapped_sticker():
+    raw = "!gen 16 0 0 0.05 0 0 0 0 0 0 0 0 0 0 37 0 9999999"
+    with pytest.raises(lo.LoadoutError, match="Unknown sticker id 9999999"):
+        lo.parse_gen_code(raw, TABLE, stickers={3533})
+    ok = lo.parse_gen_code("!gen 16 0 0 0.05 0 0 0 0 0 0 0 0 0 0 37 0 3533", TABLE, stickers={3533})
+    assert ok.charm is not None and ok.charm.id == 37 and ok.charm.wrapped_sticker == 3533

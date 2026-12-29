@@ -154,7 +154,7 @@ def _bring_in(context: bpy.types.Context, glb: Path, armature: bpy.types.Object)
     prefix = armature.name.removesuffix(".fp_skeleton").removesuffix(".skeleton")
     mesh.name = f"{prefix}.gloves"
     mesh[importer.ROLE_PROP] = importer.GLOVE_ROLE
-    importer.harden_character_materials([mesh])
+    importer.harden_character_materials([mesh], apply_cloth=False, apply_roughness_adjust=False)
     return mesh
 
 

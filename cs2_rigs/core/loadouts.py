@@ -1197,6 +1197,8 @@ def _parse_numeric(
         except LoadoutError:
             classic = None
         if classic is not None:
+            if stickers is not None and wrapped and wrapped not in stickers:
+                raise LoadoutError(f"Unknown sticker id {wrapped} for Sticker Slab.")
             charm = GenCharm(
                 id=charm_id,
                 pattern=charm_pattern,

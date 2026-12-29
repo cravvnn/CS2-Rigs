@@ -1226,7 +1226,10 @@ print("PANEL preferences:", len(prefs.layout.node.children), "items")
 
 if out_dir is not None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "panel_states.json").write_text(json.dumps(STATES, indent=1), encoding="utf-8")
+    (out_dir / "panel_states.json").write_text(
+        json.dumps(STATES, indent=1, default=lambda v: list(v) if hasattr(v, "__iter__") else str(v)),
+        encoding="utf-8",
+    )
     print("PANEL states written to", out_dir / "panel_states.json")
 
 print("PANEL OK")

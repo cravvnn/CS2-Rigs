@@ -236,7 +236,24 @@ def check_props():
     wm = bpy.context.window_manager
     keys = [item[0] for item in cs2_rigs._prop_items]
     print("PROPS available:", keys)
-    assert set(keys) == {"c4", "hegrenade", "flashbang", "smokegrenade", "molotov", "incendiarygrenade", "decoy", "defuser", "defuser_multimeter", "taser", "chicken"}, keys
+    assert set(keys) == {
+        "c4",
+        "hegrenade",
+        "flashbang",
+        "smokegrenade",
+        "molotov",
+        "incendiarygrenade",
+        "decoy",
+        "defuser",
+        "defuser_multimeter",
+        "taser",
+        "chicken",
+        "chicken_polish",
+        "chicken_silkie",
+        "chick",
+        "chicken_roasted",
+        "chicken_egg",
+    }, keys
     for key in keys:
         arms_before = len(bpy.data.armatures)
         wm.cs2rig_prop = key

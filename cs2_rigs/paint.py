@@ -639,6 +639,19 @@ def worn_skin_settings(target: bpy.types.Object) -> tuple[str, float, int] | Non
     return root[SKIN_PROP], float(root.get(WEAR_PROP, 0.0)), int(root.get(SEED_PROP, 0))
 
 
+def _realign_charm(session: Session, target: bpy.types.Object) -> None:
+    """Re-seat an attached charm onto the newly shown weapon body (HD vs legacy)."""
+    from . import attachments as attachments_mod
+
+    state = attachments_mod.charm_state(target)
+    if state is None:
+        return
+    try:
+        attachments_mod.set_charm_placement(session, target, offset=state.offset, scale=state.scale)
+    except RuntimeError:
+        pass
+
+
 def remove_skin(target: bpy.types.Object, session: Session | None = None) -> None:
     """Give the held or standalone weapon its stock look back, preserving any applied stickers."""
     stickers.strip_sticker_materials(target)
@@ -664,6 +677,8 @@ def remove_skin(target: bpy.types.Object, session: Session | None = None) -> Non
         _show_only(current, legacy)
     if session is not None and stickers.applied_stickers(target):
         stickers.reapply_from_props(session, target, remap=True)
+    if session is not None:
+        _realign_charm(session, target)
 
 
 def _paint_slot(session: Session, target: bpy.types.Object, kit: skins_mod.PaintKit) -> tuple[bpy.types.Object, int, str]:
@@ -841,6 +856,7 @@ class FinishJob:
         root[SEED_PROP] = self.seed
         if stickers.applied_stickers(target):
             stickers.reapply_from_props(self.session, target, remap=True)
+        _realign_charm(self.session, target)
 
     def step(self, context: bpy.types.Context) -> bool:
         """Move the job on from the main thread. True once the finish is on the weapon."""

@@ -1445,6 +1445,8 @@ def set_charm_placement(
         return False
     bone_name, placement = _resolve_charm_mount(session, target, root, offset, scale)
     _parent_to_bone(charm_root, root, bone_name, placement)
+    if bpy.context.view_layer is not None:
+        bpy.context.view_layer.update()
     state = attachments_mod.AttachedCharm(
         name=state.name,
         label=state.label,

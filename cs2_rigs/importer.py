@@ -369,7 +369,13 @@ def _apply_cloth_shading(
             pass
 
 
-def harden_character_materials(objects, session: Session | None = None) -> int:
+def harden_character_materials(
+    objects,
+    session: Session | None = None,
+    *,
+    apply_cloth: bool = True,
+    apply_roughness_adjust: bool = True,
+) -> int:
     """Make imported character materials opaque, solid-shadowed, cloth-shaded and matte-skinned.
 
     Explicit `F_TRANSLUCENT = 1` visors are upgraded to translucent tinted glass
@@ -413,14 +419,16 @@ def harden_character_materials(objects, session: Session | None = None) -> int:
                 socket = shader.inputs.get(name)
                 if socket is not None and not socket.is_linked:
                     socket.default_value = 0.0
-            adjust = eyewear_core.extract_roughness_adjust(values)
-            if adjust is not None:
-                _apply_roughness_adjust(material, shader, adjust)
+            if apply_roughness_adjust:
+                adjust = eyewear_core.extract_roughness_adjust(values)
+                if adjust is not None:
+                    _apply_roughness_adjust(material, shader, adjust)
             if opaque and _is_skin_material(material, values):
                 _clamp_roughness(material, shader, SKIN_ROUGHNESS_FLOOR)
-            cloth = eyewear_core.extract_cloth_params(values)
-            if opaque and cloth is not None:
-                _apply_cloth_shading(material, shader, cloth, session)
+            if opaque and apply_cloth:
+                cloth = eyewear_core.extract_cloth_params(values)
+                if cloth is not None:
+                    _apply_cloth_shading(material, shader, cloth, session)
     return updated
 
 
