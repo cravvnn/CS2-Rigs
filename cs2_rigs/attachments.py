@@ -13,11 +13,13 @@ import uuid
 from pathlib import Path
 
 import bpy
+import numpy as np
 from mathutils import Euler, Matrix, Quaternion, Vector
 
 from . import importer
 from .core import attachments as attachments_mod
 from .core import catalog as catalog_mod
+from .core import composite as composite_mod
 from .core import glb as glb_mod
 from .core import targets
 from .session import Session, SetupError
@@ -44,6 +46,12 @@ CHARM_CLIP = "idle"
 
 LED_IMAGE_PROP = "cs2rig_stattrak_image"
 LED_MATERIAL_PROP = "cs2rig_stattrak_material"
+STATTRAK_BASE_UV = "CS2_StatTrak_BaseUV"
+STATTRAK_DISPLAY_SLOT_PROP = "cs2rig_stattrak_display_slot"
+CHARM_BASE_MATERIAL_PROP = "cs2rig_charm_base_material"
+CHARM_PATTERN_MATERIAL_PROP = "cs2rig_charm_pattern_material"
+CHARM_PATTERN_IMAGE_PROP = "cs2rig_charm_pattern_image"
+CHARM_VMAT_PROP = "cs2rig_charm_vmat"
 LED_WIDTH = 384
 LED_HEIGHT = 64
 LED_CELL = 64
@@ -77,6 +85,155 @@ def _vmat_name(material: bpy.types.Material | None) -> str:
         return str(material["vmat"]["Name"])
     except (TypeError, KeyError):
         return ""
+
+
+def _upstream_image_node(socket, seen: set | None = None):
+    """Find the upstream TEX_IMAGE node feeding `socket`, following pass-through nodes."""
+    if socket is None or not socket.is_linked:
+        return None
+    if seen is None:
+        seen = set()
+    node = socket.links[0].from_node
+    if node in seen:
+        return None
+    seen.add(node)
+    if node.type == "TEX_IMAGE" and node.image is not None:
+        return node
+    for inp in node.inputs:
+        found = _upstream_image_node(inp, seen)
+        if found is not None:
+            return found
+    return None
+
+
+def _image_pixels(image: bpy.types.Image) -> np.ndarray | None:
+    """Read a Blender image's pixels as float32 (H, W, 4) top-row-first."""
+    width, height = image.size
+    if width <= 0 or height <= 0:
+        return None
+    values = np.empty(width * height * 4, dtype=np.float32)
+    image.pixels.foreach_get(values)
+    return values.reshape(height, width, 4)[::-1].copy()
+
+
+def _resize_pixels(pixels: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    if pixels.shape[:2] == shape:
+        return pixels
+    rows = np.arange(shape[0]) * pixels.shape[0] // shape[0]
+    cols = np.arange(shape[1]) * pixels.shape[1] // shape[1]
+    return pixels[rows][:, cols]
+
+
+def _packed_charm_image(name: str, pixels: np.ndarray, owner: str) -> bpy.types.Image:
+    height, width = pixels.shape[:2]
+    image = bpy.data.images.new(name, width, height, alpha=True)
+    image[CHARM_PATTERN_IMAGE_PROP] = owner
+    image.pixels.foreach_set(np.ascontiguousarray(pixels[::-1], dtype=np.float32).ravel())
+    image.update()
+    try:
+        image.pack()
+    except RuntimeError:
+        pass
+    return image
+
+
+def _clean_charm_pattern_data(owner: str) -> None:
+    for material in [m for m in bpy.data.materials if m.get(CHARM_PATTERN_MATERIAL_PROP) == owner]:
+        if material.users == 0:
+            bpy.data.materials.remove(material)
+    for image in [i for i in bpy.data.images if i.get(CHARM_PATTERN_IMAGE_PROP) == owner]:
+        if image.users == 0:
+            bpy.data.images.remove(image)
+
+
+def _tint_mask_pixels(session: Session, path: str, shape: tuple[int, int]) -> np.ndarray | None:
+    if not path:
+        return None
+    try:
+        file_path = str(session.texture(path))
+    except (RuntimeError, OSError):
+        return None
+    existing = next((img for img in bpy.data.images if bpy.path.abspath(img.filepath) == file_path), None)
+    loaded = existing if existing is not None else bpy.data.images.load(file_path, check_existing=False)
+    try:
+        pixels = _image_pixels(loaded)
+    finally:
+        if existing is None and loaded.users == 0:
+            bpy.data.images.remove(loaded)
+    if pixels is None:
+        return None
+    return _resize_pixels(pixels, shape)[..., 0]
+
+
+def _apply_charm_pattern(
+    session: Session,
+    objects: list[bpy.types.Object],
+    owner: str,
+    pattern: int,
+) -> bool:
+    """Recolor any F_ENABLE_ADJUSTMENTS charm material from its stock base material."""
+    pattern = attachments_mod.clamp_pattern(pattern)
+    changed = False
+    for obj in objects:
+        if obj.type != "MESH":
+            continue
+        for slot in obj.material_slots:
+            mat = slot.material
+            if mat is None or "cs2rig_sticker_base_material" in mat.keys():
+                continue
+            base = mat.get(CHARM_BASE_MATERIAL_PROP)
+            base_mat = base if isinstance(base, bpy.types.Material) else mat
+            vmat_name = str(base_mat.get(CHARM_VMAT_PROP, "")) or _vmat_name(base_mat)
+            if not vmat_name:
+                continue
+            try:
+                values = session.material(vmat_name)
+            except (RuntimeError, SetupError):
+                continue
+            if not values.get("F_ENABLE_ADJUSTMENTS"):
+                continue
+            vmat_text = session.material_text(vmat_name)
+            adj = attachments_mod.resolve_charm_adjustments(values, vmat_text, pattern)
+            if adj is None:
+                if slot.material is not base_mat:
+                    slot.link = "OBJECT"
+                    slot.material = base_mat
+                    changed = True
+                continue
+            bsdf = _principled(base_mat)
+            color_node = _upstream_image_node(bsdf.inputs["Base Color"]) if bsdf is not None else None
+            if color_node is None or color_node.image is None:
+                continue
+            pixels = _image_pixels(color_node.image)
+            if pixels is None:
+                continue
+            mask = _tint_mask_pixels(session, adj["tint_mask"], pixels.shape[:2]) if adj["tint_mask"] else None
+            if mask is None:
+                mask = np.ones(pixels.shape[:2], dtype=np.float32)
+            linear = attachments_mod.adjust_charm_color(
+                composite_mod.srgb_to_linear(pixels[..., :3]),
+                mask,
+                brightness=adj["brightness"],
+                contrast=adj["contrast"],
+                saturation=adj["saturation"],
+                hue=adj["hue"],
+            )
+            pixels[..., :3] = composite_mod.linear_to_srgb(linear)
+            recolored = base_mat.copy()
+            recolored.name = f"{base_mat.name} (pattern {pattern})"
+            recolored[CHARM_BASE_MATERIAL_PROP] = base_mat
+            recolored[CHARM_PATTERN_MATERIAL_PROP] = owner
+            recolored_bsdf = _principled(recolored)
+            recolored_node = _upstream_image_node(recolored_bsdf.inputs["Base Color"]) if recolored_bsdf is not None else None
+            if recolored_node is None:
+                bpy.data.materials.remove(recolored)
+                continue
+            recolored_node.image = _packed_charm_image(recolored.name, pixels, owner)
+            slot.link = "OBJECT"
+            slot.material = recolored
+            changed = True
+    _clean_charm_pattern_data(owner)
+    return changed
 
 
 def _unique_collection(name: str) -> bpy.types.Collection:
@@ -327,6 +484,7 @@ def _apply_charm_material(session: Session, objects: list[bpy.types.Object], vma
             bsdf = _principled(material)
             if material is None or bsdf is None or material.node_tree is None:
                 continue
+            material[CHARM_VMAT_PROP] = vmat_path
             tree = material.node_tree
             color_node = tree.nodes.new("ShaderNodeTexImage")
             color_node.image = color
@@ -586,6 +744,109 @@ def _display_material(material: bpy.types.Material) -> bpy.types.Material:
     return replacement
 
 
+def _find_stattrak_display(
+    session: Session,
+    objects: list[bpy.types.Object],
+) -> tuple[bpy.types.Object | None, int | None, str]:
+    """Find the StatTrak display mesh object, its display material slot index, and its vmat path."""
+    for obj in objects:
+        if obj.type != "MESH" or obj.data is None:
+            continue
+        for index, slot in enumerate(obj.material_slots):
+            material = slot.material
+            if material is None:
+                continue
+            vmat_name = _vmat_name(material)
+            if STAT_TRAK_DISPLAY_MATERIAL in vmat_name:
+                return obj, index, vmat_name
+            if vmat_name:
+                try:
+                    if session.material(vmat_name).get("F_STATTRAK"):
+                        return obj, index, vmat_name
+                except (RuntimeError, SetupError):
+                    pass
+    return None, None, ""
+
+
+def _has_native_stattrak_digits(obj: bpy.types.Object, slot_index: int) -> bool:
+    mesh = obj.data
+    if mesh is None or not mesh.uv_layers:
+        return False
+    layer = mesh.uv_layers[0]
+    for polygon in mesh.polygons:
+        if polygon.material_index != slot_index:
+            continue
+        for loop in polygon.loop_indices:
+            if 1.0 - layer.data[loop].uv[1] < 0.0:
+                return True
+    return False
+
+
+def _apply_native_stattrak_uvs(obj: bpy.types.Object, slot_index: int, kills: int) -> bool:
+    mesh = obj.data
+    if mesh is None or not mesh.uv_layers:
+        return False
+    active = mesh.uv_layers[0]
+    base = mesh.uv_layers.get(STATTRAK_BASE_UV)
+    if base is None:
+        base = mesh.uv_layers.new(name=STATTRAK_BASE_UV, do_init=False)
+        for index in range(len(active.data)):
+            base.data[index].uv = active.data[index].uv
+    mesh.uv_layers.active_index = 0
+    if hasattr(active, "active_render"):
+        active.active_render = True
+    shifted = False
+    for polygon in mesh.polygons:
+        if polygon.material_index != slot_index:
+            continue
+        for loop in polygon.loop_indices:
+            base_u, base_v = base.data[loop].uv
+            if 1.0 - base_v < 0.0:
+                active.data[loop].uv = (attachments_mod.stattrak_u(base_u, kills), base_v)
+                shifted = True
+    if shifted:
+        mesh.update()
+    return shifted
+
+
+def _setup_native_stattrak(
+    session: Session,
+    objects: list[bpy.types.Object],
+    owner: str,
+    kills: int,
+) -> bool:
+    """Shift the native StatTrak digit polygons onto their atlas cells and wire self-illumination."""
+    obj, slot_index, vmat_name = _find_stattrak_display(session, objects)
+    if obj is None or slot_index is None or not _has_native_stattrak_digits(obj, slot_index):
+        return False
+    obj.data = obj.data.copy()
+    if not _apply_native_stattrak_uvs(obj, slot_index, kills):
+        return False
+    base_mat = obj.material_slots[slot_index].material
+    if base_mat is not None:
+        glowing = base_mat.copy()
+        glowing.name = _unique_object_name(f"{base_mat.name} ({kills})")
+        glowing[LED_MATERIAL_PROP] = owner
+        bsdf = _principled(glowing)
+        color_node = _upstream_image_node(bsdf.inputs["Base Color"]) if bsdf is not None else None
+        brightness = 2.5
+        if vmat_name:
+            try:
+                values = session.material(vmat_name)
+                raw_brightness = float(values.get("g_flSelfIllumBrightness", 0.0) or 0.0)
+                if raw_brightness > 0.5:
+                    brightness = raw_brightness
+            except (RuntimeError, SetupError, TypeError, ValueError):
+                pass
+        if bsdf is not None and color_node is not None and glowing.node_tree is not None:
+            glowing.node_tree.links.new(color_node.outputs["Color"], bsdf.inputs["Emission Color"])
+            bsdf.inputs["Emission Strength"].default_value = brightness
+        obj.material_slots[slot_index].link = "OBJECT"
+        obj.material_slots[slot_index].material = glowing
+    obj[STATTRAK_DISPLAY_SLOT_PROP] = int(slot_index)
+    return True
+
+
 def _set_display_material(objects: list[bpy.types.Object]) -> int | None:
     """Replace the game's dynamic display material and return its slot index."""
     for obj in objects:
@@ -631,6 +892,8 @@ def attach_charm(
     _parent_to_bone(charm_root, root, point.parent_bone, placement)
     _tag_group(objects, CHARM_ROLE, owner, charm_root, slot=slot)
     _apply_charm_material(session, objects, charm.material)
+    clamped_pattern = attachments_mod.clamp_pattern(pattern)
+    _apply_charm_pattern(session, objects, owner, clamped_pattern)
     applied_wrapped = 0
     if attachments_mod.is_sticker_slab(charm) and int(wrapped_sticker or 0) > 0:
         kit = _sticker_kit_by_id(session, int(wrapped_sticker))
@@ -646,11 +909,41 @@ def attach_charm(
         slot=slot,
         offset=offset,
         scale=scale,
-        pattern=int(pattern),
+        pattern=clamped_pattern,
         wrapped_sticker=applied_wrapped or int(wrapped_sticker or 0),
     )
     _store(root, attachments_mod.CHARM_PROP, attachments_mod.serialize_charm(state))
     return state
+
+
+def set_charm_pattern(
+    session: Session,
+    target: bpy.types.Object,
+    pattern: int,
+) -> bool:
+    """Recolor the attached charm for a new $KeychainSeed pattern without re-importing."""
+    root = importer.weapon_root(target)
+    state = charm_state(target)
+    if root is None or state is None:
+        return False
+    owner = _owner(root)
+    objects = _owned(CHARM_ROLE, owner)
+    if not objects:
+        return False
+    clamped = attachments_mod.clamp_pattern(pattern)
+    _apply_charm_pattern(session, objects, owner, clamped)
+    updated = attachments_mod.AttachedCharm(
+        name=state.name,
+        label=state.label,
+        model=state.model,
+        slot=state.slot,
+        offset=state.offset,
+        scale=state.scale,
+        pattern=clamped,
+        wrapped_sticker=state.wrapped_sticker,
+    )
+    _store(root, attachments_mod.CHARM_PROP, attachments_mod.serialize_charm(updated))
+    return True
 
 
 def set_slab_sticker(
@@ -693,6 +986,7 @@ def remove_charm(target: bpy.types.Object) -> None:
 
     stickers_mod.clear_slab_sticker(_owned(CHARM_ROLE, owner))
     _remove_owned(CHARM_ROLE, owner)
+    _clean_charm_pattern_data(owner)
     _store(root, attachments_mod.CHARM_PROP, None)
 
 
@@ -747,13 +1041,14 @@ def attach_stat_trak(session: Session, context: bpy.types.Context, target: bpy.t
     owner = _owner(root)
     _parent_to_bone(module, root, point.parent_bone, matrix)
     _tag_group(objects, STAT_TRAK_ROLE, owner, module)
-    display_slot = _set_display_material(objects)
-    if display_slot is None:
-        raise RuntimeError("The StatTrak module's LED display was not in the game model.")
-    led = _build_led(context, module, display_slot, owner, kills)
-    led[OWNER_PROP] = owner
-    led[ROLE_PROP] = STAT_TRAK_ROLE
-    led[GROUP_ROOT_PROP] = False
+    if not _setup_native_stattrak(session, objects, owner, kills):
+        display_slot = _set_display_material(objects)
+        if display_slot is None:
+            raise RuntimeError("The StatTrak module's LED display was not in the game model.")
+        led = _build_led(context, module, display_slot, owner, kills)
+        led[OWNER_PROP] = owner
+        led[ROLE_PROP] = STAT_TRAK_ROLE
+        led[GROUP_ROOT_PROP] = False
     state = attachments_mod.AttachedStatTrak(kills=kills)
     _store(root, attachments_mod.STAT_TRAK_PROP, attachments_mod.serialize_stattrak(state))
     return state
@@ -777,6 +1072,25 @@ def update_stat_trak_kills(target: bpy.types.Object, kills: int) -> bool:
     kills = attachments_mod.clamp_kills(kills)
     owner = _owner(root)
     updated = False
+    for obj in _owned(STAT_TRAK_ROLE, owner):
+        if obj.type != "MESH" or obj.data is None or STATTRAK_BASE_UV not in obj.data.uv_layers:
+            continue
+        slot_index = obj.get(STATTRAK_DISPLAY_SLOT_PROP)
+        if slot_index is None:
+            slot_index = next(
+                (
+                    idx
+                    for idx, sl in enumerate(obj.material_slots)
+                    if sl.material is not None
+                    and (
+                        sl.material.get(LED_MATERIAL_PROP) == owner
+                        or STAT_TRAK_DISPLAY_MATERIAL in _vmat_name(sl.material)
+                    )
+                ),
+                None,
+            )
+        if slot_index is not None and _apply_native_stattrak_uvs(obj, int(slot_index), kills):
+            updated = True
     for image in [i for i in bpy.data.images if i.get(LED_IMAGE_PROP) == owner]:
         image.pixels[:] = _led_pixels(kills)
         image.update()
@@ -784,6 +1098,9 @@ def update_stat_trak_kills(target: bpy.types.Object, kills: int) -> bool:
     if updated:
         _store(root, attachments_mod.STAT_TRAK_PROP, attachments_mod.serialize_stattrak(attachments_mod.AttachedStatTrak(kills=kills)))
     return updated
+
+
+update_stat_trak = update_stat_trak_kills
 
 
 def _format_name_tag(text: str) -> str:

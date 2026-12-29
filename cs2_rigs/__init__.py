@@ -513,6 +513,7 @@ def _sync_attachment_controls(context) -> None:
             wm.cs2rig_charm = _charm_search_name(charm)
             wm.cs2rig_charm_offset_x, wm.cs2rig_charm_offset_y, wm.cs2rig_charm_offset_z = charm.offset
             wm.cs2rig_charm_scale = charm.scale
+            wm.cs2rig_charm_pattern = charm.pattern
             if attachments_core.is_sticker_slab(charm):
                 wm.cs2rig_slab_sticker = _sticker_search_name_by_id(charm.wrapped_sticker)
             else:
@@ -556,6 +557,19 @@ def _on_charm_placement_changed(self, context) -> None:
             offset=(self.cs2rig_charm_offset_x, self.cs2rig_charm_offset_y, self.cs2rig_charm_offset_z),
             scale=self.cs2rig_charm_scale,
         )
+    except RuntimeError as exc:
+        self.cs2rig_error = str(exc)
+
+
+def _on_charm_pattern_changed(self, context) -> None:
+    """Recolor an attached charm live when its pattern seed changes."""
+    if _syncing_attachment or context is None:
+        return
+    target = importer.find_weapon_target(context)
+    if target is None or attachment_mod.charm_state(target) is None:
+        return
+    try:
+        attachment_mod.set_charm_pattern(session.get(), target, self.cs2rig_charm_pattern)
     except RuntimeError as exc:
         self.cs2rig_error = str(exc)
 
@@ -2228,6 +2242,7 @@ class CS2RIG_OT_attach_charm(bpy.types.Operator):
             charm,
             offset=(wm.cs2rig_charm_offset_x, wm.cs2rig_charm_offset_y, wm.cs2rig_charm_offset_z),
             scale=wm.cs2rig_charm_scale,
+            pattern=wm.cs2rig_charm_pattern,
         )
         _sync_attachment_controls(context)
         self.report({"INFO"}, f"Attached {charm.label}.")
@@ -4438,6 +4453,7 @@ def _draw_attachments(
                 row.operator("cs2rig.clear_slab_sticker", text="", icon="X")
                 if charm.wrapped_sticker > 0:
                     body.label(text=f"Slab: {_sticker_label_by_id(charm.wrapped_sticker)}", icon="CHECKMARK")
+            body.prop(wm, "cs2rig_charm_pattern")
             body.prop(wm, "cs2rig_charm_offset_x")
             body.prop(wm, "cs2rig_charm_offset_y")
             body.prop(wm, "cs2rig_charm_offset_z")
@@ -5206,6 +5222,14 @@ def register():
         precision=2,
         update=_on_charm_placement_changed,
     )
+    wm.cs2rig_charm_pattern = IntProperty(
+        name="Pattern",
+        description="Charm pattern seed (0 to 100000). Updates live for pattern-sensitive charms",
+        min=0,
+        max=attachments_core.CHARM_PATTERN_MAX,
+        default=0,
+        update=_on_charm_pattern_changed,
+    )
     wm.cs2rig_slab_sticker = StringProperty(
         name="Slab Sticker",
         description="Search and choose a CS2 sticker to display inside an attached Sticker Slab charm",
@@ -5711,6 +5735,7 @@ def unregister():
         "cs2rig_nametag_text",
         "cs2rig_stattrak_kills",
         "cs2rig_slab_sticker",
+        "cs2rig_charm_pattern",
         "cs2rig_charm_scale",
         "cs2rig_charm_offset_z",
         "cs2rig_charm_offset_y",

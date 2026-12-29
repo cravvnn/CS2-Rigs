@@ -8,12 +8,16 @@ rotations, relative to the attachment's parent bone.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
+import math
 import re
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+import numpy as np
 
 from . import proc
 from . import skins as skins_mod
@@ -23,6 +27,33 @@ CATALOGUE_VERSION = 1
 ATTACHMENT_CACHE_VERSION = 1
 MAX_KILLS = 999999
 CHARM_SLOT = 0
+CHARM_PATTERN_MAX = 100000
+STATTRAK_DIGIT_CELL = 0.0625
+STATTRAK_DIGITS = 6
+
+_CHARM_LUMINANCE = np.array([0.2125, 0.7154, 0.0721], dtype=np.float32)
+_EXPR_FUNCTIONS = {
+    "lerp": lambda a, b, t: a + (b - a) * t,
+    "clamp": lambda x, low, high: min(max(x, low), high),
+    "frac": lambda x: x - math.floor(x),
+    "pow": math.pow,
+    "sin": math.sin,
+    "cos": math.cos,
+    "abs": abs,
+}
+_EXPR_VECTORS = {"float2", "float3", "float4"}
+_EXPR_OPERATORS = {
+    ast.Add: lambda a, b: a + b,
+    ast.Sub: lambda a, b: a - b,
+    ast.Mult: lambda a, b: a * b,
+    ast.Div: lambda a, b: a / b if b else 0.0,
+}
+_EXPR_COMPARISONS = {
+    ast.Lt: lambda a, b: a < b,
+    ast.LtE: lambda a, b: a <= b,
+    ast.Gt: lambda a, b: a > b,
+    ast.GtE: lambda a, b: a >= b,
+}
 
 CHARM_PROP = "cs2rig_charm"
 STAT_TRAK_PROP = "cs2rig_stattrak"
@@ -478,6 +509,142 @@ def format_kills(value: int) -> str:
     return f"{clamp_kills(value):06d}"
 
 
+def stattrak_cell(value: int, position: int) -> int:
+    """The atlas cell shown by one of the six digits, the leftmost being position 0."""
+    clamped = clamp_kills(value)
+    above = clamped // 10 ** (STATTRAK_DIGITS - 1 - position)
+    return int(above != 0 or position == STATTRAK_DIGITS - 1) + above % 10
+
+
+def stattrak_u(base_u: float, value: int) -> float:
+    """The U a digit vertex samples. Its whole part says which digit the vertex belongs to."""
+    whole = math.floor(base_u) - 1.0
+    position = min(max(int(whole), 0), STATTRAK_DIGITS - 1)
+    return base_u - whole * STATTRAK_DIGIT_CELL + stattrak_cell(value, position) * STATTRAK_DIGIT_CELL
+
+
+def clamp_pattern(pattern: int) -> int:
+    return max(0, min(CHARM_PATTERN_MAX, int(pattern)))
+
+
+def keychain_seed(seed: int) -> float:
+    """The client's $KeychainSeed: the recorded pattern number over 100000."""
+    return min(max(float(seed) / float(CHARM_PATTERN_MAX), 0.0), 1.0)
+
+
+def dynamic_expressions(vmat_text: str) -> dict[str, str]:
+    """The expressions of a decompiled material's DynamicParams block, by parameter name."""
+    if not vmat_text:
+        return {}
+    block = re.search(r'"DynamicParams"\s*\{(.*?)\n[ \t]*\}', vmat_text.replace("\r\n", "\n"), re.S)
+    if not block:
+        return {}
+    return dict(re.findall(r'^\s*"([^"]+)"\s+"(.*?)"\s*$', block.group(1), re.M | re.S))
+
+
+def evaluate_expression(source: str, variables: dict[str, float]) -> float | tuple[float, ...] | None:
+    """Evaluate a material's dynamic expression safely, or return None if unsupported."""
+    values = {name.lstrip("$"): float(value) for name, value in variables.items()}
+
+    def walk(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return float(node.value)
+        if isinstance(node, ast.Name):
+            return values[node.id]
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            return -walk(node.operand)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+            return +walk(node.operand)
+        if isinstance(node, ast.BinOp) and type(node.op) in _EXPR_OPERATORS:
+            return _EXPR_OPERATORS[type(node.op)](walk(node.left), walk(node.right))
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in _EXPR_COMPARISONS:
+            return float(_EXPR_COMPARISONS[type(node.ops[0])](walk(node.left), walk(node.comparators[0])))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
+            arguments = [walk(argument) for argument in node.args]
+            if node.func.id in _EXPR_VECTORS:
+                return tuple(arguments)
+            return _EXPR_FUNCTIONS[node.func.id](*arguments)
+        raise KeyError(ast.dump(node))
+
+    try:
+        for statement in source.replace("\\n", "\n").replace("$", "").split(";"):
+            statement = statement.strip()
+            if not statement:
+                continue
+            returns = statement.startswith("return ")
+            name, separator, body = (None, True, statement[7:]) if returns else statement.partition("=")
+            if not separator:
+                return None
+            result = walk(ast.parse(body.strip(), mode="eval").body)
+            if returns:
+                return result
+            values[name.strip()] = result
+    except (KeyError, SyntaxError, ValueError, TypeError, OverflowError):
+        return None
+    return None
+
+
+def adjust_charm_color(
+    color,
+    mask,
+    brightness: float = 1.0,
+    contrast: float = 1.0,
+    saturation: float = 1.0,
+    hue: float = 0.0,
+):
+    """Source 2 AdjustCharacterColor on linear RGB: contrast, brightness, hue turn, saturation, masked."""
+    color = np.asarray(color, dtype=np.float32)
+    adjusted = np.clip((0.5 + (color - 0.5) * float(contrast)) * float(brightness), 0.0, 1.0)
+    angle = math.radians(float(hue))
+    axis = np.full(3, 1.0 / math.sqrt(3.0), dtype=np.float32)
+    cos_a = math.cos(angle)
+    sin_a = math.sin(angle)
+    turned = (
+        adjusted * cos_a
+        + np.cross(np.broadcast_to(axis, adjusted.shape), adjusted) * sin_a
+        + axis * (adjusted @ axis)[..., None] * (1.0 - cos_a)
+    )
+    high, low = adjusted.max(axis=-1), adjusted.min(axis=-1)
+    colorfulness = np.divide(high - low, high, out=np.zeros_like(high), where=high > 0.0)
+    gray = (adjusted @ _CHARM_LUMINANCE)[..., None]
+    turned = gray + (turned - gray) * (colorfulness ** 0.125)[..., None]
+    gray = (turned @ _CHARM_LUMINANCE)[..., None]
+    result = np.clip(gray + (turned - gray) * float(saturation), 0.0, 1.0)
+    weight = np.asarray(mask, dtype=np.float32)[..., None]
+    return color + (result - color) * weight
+
+
+def resolve_charm_adjustments(values: dict, vmat_text: str, pattern: int) -> dict | None:
+    """Resolve charm color adjustment parameters for a material and pattern seed, or None if unchanged."""
+    if not values or not values.get("F_ENABLE_ADJUSTMENTS"):
+        return None
+    resolved = dict(values)
+    variables = {"$KeychainSeed": keychain_seed(clamp_pattern(pattern))}
+    for parameter, source in dynamic_expressions(vmat_text).items():
+        result = evaluate_expression(source, variables)
+        if result is not None:
+            resolved[parameter] = result
+    brightness = float(resolved.get("g_fBrightness", 1.0))
+    contrast = float(resolved.get("g_fContrast", 1.0))
+    saturation = float(resolved.get("g_fSaturation", 1.0))
+    hue = float(resolved.get("g_fHueShift", 0.0))
+    tint_mask = str(resolved.get("g_tTintMask", "")) if resolved.get("F_TINT_MASK") else ""
+    if (
+        abs(brightness - 1.0) < 1e-6
+        and abs(contrast - 1.0) < 1e-6
+        and abs(saturation - 1.0) < 1e-6
+        and abs(hue) < 1e-6
+    ):
+        return None
+    return {
+        "brightness": brightness,
+        "contrast": contrast,
+        "saturation": saturation,
+        "hue": hue,
+        "tint_mask": tint_mask,
+    }
+
+
 def holster_slot_for_kind(kind: str) -> str:
     if kind == "pist":
         return "pistol"
@@ -495,7 +662,7 @@ def serialize_charm(charm: AttachedCharm) -> str:
             "slot": int(charm.slot),
             "offset": [round(float(value), 4) for value in charm.offset],
             "scale": round(float(charm.scale), 4),
-            "pattern": int(charm.pattern),
+            "pattern": clamp_pattern(charm.pattern),
             "wrapped_sticker": int(charm.wrapped_sticker),
         }
     )
@@ -516,7 +683,7 @@ def deserialize_charm(raw: str) -> AttachedCharm | None:
             slot=int(row.get("slot", CHARM_SLOT)),
             offset=(float(offset[0]), float(offset[1]), float(offset[2])),
             scale=float(row.get("scale", 1.0)),
-            pattern=int(row.get("pattern", 0) or 0),
+            pattern=clamp_pattern(int(row.get("pattern", 0) or 0)),
             wrapped_sticker=int(row.get("wrapped_sticker", 0) or 0),
         )
     except (TypeError, ValueError, IndexError, KeyError):

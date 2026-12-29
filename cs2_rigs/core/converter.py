@@ -213,6 +213,13 @@ class Converter:
         """One named block (such as DATA) of a compiled resource, as text."""
         return self._run(["-i", str(package), "-f", path, "-b", block], timeout=300)
 
+    def decompile_file(self, package: Path, rel_path: str, out_dir: Path) -> Path:
+        """Decompile one compiled resource (such as a .vmat_c) to text in `out_dir`, reusing cached output."""
+        norm = rel_path.replace("\\", "/")
+        compiled = norm if norm.endswith("_c") else norm + "_c"
+        suffix = Path(compiled.removesuffix("_c")).suffix
+        return self._convert(package, compiled, Path(out_dir), suffix, [])
+
     def stream(self, args: list[str], timeout: float):
         """Run the converter and yield its output line by line, for dumps too large to hold."""
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0

@@ -51,6 +51,7 @@ class Session:
     _patches: list | None = None
     _finishes: dict | None = None
     _materials: dict = field(default_factory=dict)
+    _material_texts: dict = field(default_factory=dict)
     _sticker_markup: dict = field(default_factory=dict)
     _attachments: dict = field(default_factory=dict)
     _defindexes: object | None = None
@@ -312,6 +313,19 @@ class Session:
                     pass  # the cache only makes later sessions faster
             self._materials[path] = values
         return self._materials[path]
+
+    def material_text(self, material_path: str) -> str:
+        """The decompiled text of one material (for DynamicParams expressions), cached in memory and on disk."""
+        path = material_path.replace("\\", "/").removesuffix("_c")
+        if path not in self._material_texts:
+            out_dir = self.cache.version_dir / "material_text"
+            try:
+                decompiled = self.converter.decompile_file(self.install.main_package, path + "_c", out_dir)
+                text = decompiled.read_text(encoding="utf-8-sig", errors="replace")
+            except (RuntimeError, OSError):
+                text = ""
+            self._material_texts[path] = text
+        return self._material_texts[path]
 
     def finish_values(self, kit: skins_mod.PaintKit, body_material: str, seed: int, wear: float) -> dict:
         """The shader values for a finish on the weapon body that uses `body_material`."""

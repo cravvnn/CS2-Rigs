@@ -327,3 +327,104 @@ def test_is_sticker_slab_detects_charm_and_attached_state():
     )
     assert at.is_sticker_slab(attached)
     assert at.deserialize_charm(at.serialize_charm(attached)) == attached
+
+
+SAMPLE_BANANA_VMAT = """"Layer0"
+{
+\t"shader"\t"csgo_weapon.vfx"
+\t"F_ENABLE_ADJUSTMENTS"\t"1"
+\t"F_TINT_MASK"\t"1"
+\t"DynamicParams"
+\t{
+\t\t"g_fBrightness"\t"v0 = pow(sin($KeychainSeed*3.14159),.5)*.5;\\nv1 = v0*($KeychainSeed<=.5)+.5*($KeychainSeed>.5);\\nv2 = .5+(.5-v0)*($KeychainSeed>.5);\\nreturn lerp(lerp(.5,2,v1),1.2,v2);"
+\t\t"g_fContrast"\t"v0 = pow(sin($KeychainSeed*3.14159),.5)*.5;\\nv1 = v0*($KeychainSeed<=.5)+.5*($KeychainSeed>.5);\\nv2 = .5+(.5-v0)*($KeychainSeed>.5);\\nreturn lerp(lerp(1.3,1,v1),.85,v2);"
+\t\t"g_fHueShift"\t"v0 = pow(sin($KeychainSeed*3.14159),.5)*.5;\\nv1 = v0*($KeychainSeed<=.5)+.5*($KeychainSeed>.5);\\nv2 = .5+(.5-v0)*($KeychainSeed>.5);\\nreturn lerp(lerp(-90,0,v1),50,v2);"
+\t\t"g_fSaturation"\t"v0 = pow(sin($KeychainSeed*3.14159),.5)*.5;\\nv1 = v0*($KeychainSeed<=.5)+.5*($KeychainSeed>.5);\\nv2 = .5+(.5-v0)*($KeychainSeed>.5);\\nreturn lerp(lerp(.2,1.8,v1),1.15,v2);"
+\t}
+}
+"""
+
+
+def test_keychain_seed_and_pattern_clamping():
+    assert at.clamp_pattern(-10) == 0
+    assert at.clamp_pattern(50000) == 50000
+    assert at.clamp_pattern(999999) == at.CHARM_PATTERN_MAX
+    assert at.keychain_seed(0) == pytest.approx(0.0)
+    assert at.keychain_seed(50000) == pytest.approx(0.5)
+    assert at.keychain_seed(100000) == pytest.approx(1.0)
+    assert at.keychain_seed(-100) == pytest.approx(0.0)
+    assert at.keychain_seed(250000) == pytest.approx(1.0)
+
+
+def test_dynamic_expressions_parses_vmat_block():
+    exprs = at.dynamic_expressions(SAMPLE_BANANA_VMAT)
+    assert set(exprs) == {"g_fBrightness", "g_fContrast", "g_fHueShift", "g_fSaturation"}
+    assert "$KeychainSeed" in exprs["g_fHueShift"]
+    assert at.dynamic_expressions("") == {}
+    assert at.dynamic_expressions("Layer0 { shader \"csgo_character.vfx\" }") == {}
+
+
+def test_evaluate_expression_handles_real_banana_charm_and_safety():
+    exprs = at.dynamic_expressions(SAMPLE_BANANA_VMAT)
+    # Seed 0 -> v0=0, v1=0, v2=0.5 -> hue lerp(-90, 50, 0.5) = -20
+    assert at.evaluate_expression(exprs["g_fHueShift"], {"$KeychainSeed": 0.0}) == pytest.approx(-20.0)
+    # Seed 0.5 -> v0=0.5, v1=0.5, v2=0.5 -> hue lerp(lerp(-90, 0, 0.5), 50, 0.5) = 2.5
+    assert at.evaluate_expression(exprs["g_fHueShift"], {"$KeychainSeed": 0.5}) == pytest.approx(2.5, abs=1e-3)
+    # Seed 1.0 -> v0~0, v1=0.5, v2~1.0 -> hue ~50
+    assert at.evaluate_expression(exprs["g_fHueShift"], {"$KeychainSeed": 1.0}) == pytest.approx(50.0, abs=0.2)
+    assert at.evaluate_expression("return lerp(0.9, 1.3, frac($KeychainSeed * 2.0));", {"$KeychainSeed": 0.75}) == pytest.approx(1.1)
+    assert at.evaluate_expression("return float3(1.0, abs(-2.0), pow(2.0, 3.0));", {}) == pytest.approx((1.0, 2.0, 8.0))
+    assert at.evaluate_expression("return 10.0 / 0.0;", {}) == pytest.approx(0.0)
+    assert at.evaluate_expression("return $UnknownVar + 1.0;", {"$KeychainSeed": 0.5}) is None
+    assert at.evaluate_expression("return __import__('os').system('echo nope');", {}) is None
+
+
+def test_adjust_charm_color_identity_mask_and_hue_shift():
+    import numpy as np
+
+    rgb = np.array([[[0.8, 0.0, 0.0], [0.5, 0.5, 0.5]]], dtype=np.float32)
+    full_mask = np.ones((1, 2), dtype=np.float32)
+    zero_mask = np.zeros((1, 2), dtype=np.float32)
+
+    same = at.adjust_charm_color(rgb, full_mask)
+    assert np.allclose(same, rgb, atol=1e-5)
+
+    shifted = at.adjust_charm_color(rgb, full_mask, hue=120.0)
+    # Neutral gray stays neutral under hue rotation; saturated pixel rotates significantly.
+    assert np.allclose(shifted[0, 1], rgb[0, 1], atol=1e-5)
+    assert float(np.abs(shifted[0, 0] - rgb[0, 0]).max()) > 0.3
+
+    masked_out = at.adjust_charm_color(rgb, zero_mask, brightness=1.5, saturation=0.0, hue=180.0)
+    assert np.allclose(masked_out, rgb, atol=1e-6)
+
+
+def test_resolve_charm_adjustments_respects_enable_flag_and_expressions():
+    values_off = {"F_ENABLE_ADJUSTMENTS": 0}
+    assert at.resolve_charm_adjustments(values_off, SAMPLE_BANANA_VMAT, 50000) is None
+
+    values_on = {
+        "F_ENABLE_ADJUSTMENTS": 1,
+        "F_TINT_MASK": 1,
+        "g_tTintMask": "weapons/keychains/missinglink/textures/tintmask.vtex",
+    }
+    adj = at.resolve_charm_adjustments(values_on, SAMPLE_BANANA_VMAT, 50000)
+    assert adj is not None
+    assert adj["hue"] == pytest.approx(2.5, abs=1e-3)
+    assert adj["tint_mask"] == "weapons/keychains/missinglink/textures/tintmask.vtex"
+
+    # When enabled but all adjustments are identity, returns None.
+    assert at.resolve_charm_adjustments({"F_ENABLE_ADJUSTMENTS": 1}, "", 0) is None
+
+
+def test_stattrak_cell_and_u_exact_digits():
+    assert [at.stattrak_cell(0, pos) for pos in range(6)] == [0, 0, 0, 0, 0, 1]
+    assert [at.stattrak_cell(7, pos) for pos in range(6)] == [0, 0, 0, 0, 0, 8]
+    assert [at.stattrak_cell(1337, pos) for pos in range(6)] == [0, 0, 2, 4, 4, 8]
+    assert [at.stattrak_cell(999999, pos) for pos in range(6)] == [10, 10, 10, 10, 10, 10]
+
+    # Position 0 has base_u in [1.0, 2.0), position 5 has base_u in [6.0, 7.0).
+    assert at.stattrak_u(1.01, 0) == pytest.approx(1.01)
+    assert at.stattrak_u(6.01, 0) == pytest.approx(6.01 - 5 * at.STATTRAK_DIGIT_CELL + 1 * at.STATTRAK_DIGIT_CELL)
+    assert at.stattrak_u(3.02, 1337) == pytest.approx(3.02 - 2 * at.STATTRAK_DIGIT_CELL + 2 * at.STATTRAK_DIGIT_CELL)
+    assert at.stattrak_u(6.02, 1337) == pytest.approx(6.02 - 5 * at.STATTRAK_DIGIT_CELL + 8 * at.STATTRAK_DIGIT_CELL)
+    assert at.stattrak_u(6.02, 999999) == pytest.approx(6.02 - 5 * at.STATTRAK_DIGIT_CELL + 10 * at.STATTRAK_DIGIT_CELL)
