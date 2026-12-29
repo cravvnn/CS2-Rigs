@@ -346,3 +346,192 @@ def test_the_real_game_lists_its_skies_and_names_them():
     assert skies["cache"].material == "materials/de_cache/sky/de_cache_sky_001.vmat"
     assert skies["nuke"].label == "Nuke"
     assert "sky_black" not in skies
+    # Direct equirectangular EXRs in pak01_dir.vpk should also be discovered.
+    assert {entry[0] for entry in hdri.DIRECT_HDRIS} <= set(skies)
+
+
+def hdr_bytes(width: int = 2048, height: int = 1024, orientation: str = "-Y {h} +X {w}") -> bytes:
+    """Minimal valid Radiance .hdr header for testing `hdri.hdr_size`."""
+    res = orientation.format(w=width, h=height).encode("ascii")
+    return b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n" + res + b"\n\x00\x00\x00\x00"
+
+
+def test_cache_exposes_studio_and_hdri_paths(tmp_path):
+    c = cache.Cache(tmp_path, "1.42.0.1", "abc12345")
+    assert c.studio_presets_file == tmp_path / "studio_presets.json"
+    assert c.user_hdri_dir == tmp_path / "hdri"
+    assert c.hdri_thumb_dir == c.version_dir / "hdri_thumbs"
+
+
+def test_all_named_skies_have_valid_categories():
+    skies = hdri.catalogue(REAL_SKYBOX + ["materials/de_cache/sky/de_cache_sky_001.vmat_c"])
+    by_key = {sky.key: sky for sky in skies}
+    assert len(by_key) == 21
+    for key, sky in by_key.items():
+        assert sky.category in hdri.HDRI_CATEGORIES
+        assert sky.category != "all"
+        assert sky.source_kind == "material"
+    assert by_key["dust2"].category == "competitive"
+    assert by_key["cobblestone"].category == "sunset"
+    assert by_key["train"].category == "overcast"
+    assert by_key["rain_night"].category == "night"
+
+
+def test_catalogue_discovers_direct_hdris_and_map_vpk_skies(tmp_path):
+    direct_paths = [entry[2] for entry in hdri.DIRECT_HDRIS]
+    maps_dir = tmp_path / "maps"
+    maps_dir.mkdir()
+    (maps_dir / "ar_pool_day.vpk").write_bytes(b"")
+
+    skies = hdri.catalogue(REAL_SKYBOX + direct_paths, maps_dir=maps_dir)
+    by_key = {sky.key: sky for sky in skies}
+
+    for key, label, tex_path, category, _bias in hdri.DIRECT_HDRIS:
+        assert key in by_key
+        item = by_key[key]
+        assert item.label == label
+        assert item.source_kind == "texture"
+        assert item.texture == tex_path
+        assert item.material == ""
+        assert item.category == category
+
+    assert "pool_day" in by_key
+    assert by_key["pool_day"].package == "maps/ar_pool_day.vpk"
+    assert by_key["pool_day"].source_kind == "material"
+    assert by_key["pool_day"].map == "ar_pool_day"
+
+
+def test_scan_custom_hdris_finds_exr_and_hdr_files_and_deduplicates_keys(tmp_path):
+    assert hdri.scan_custom_hdris(None) == []
+    assert hdri.scan_custom_hdris(tmp_path / "missing") == []
+
+    folder = tmp_path / "user_hdri"
+    folder.mkdir()
+    (folder / "Studio Soft.EXR").write_bytes(exr_header(1024, 512))
+    (folder / "studio_soft.hdr").write_bytes(hdr_bytes(2048, 1024))
+    (folder / "notes.txt").write_text("ignored", encoding="utf-8")
+    (folder / "subdir.exr").mkdir()
+
+    found = hdri.scan_custom_hdris(folder)
+    assert len(found) == 2
+    assert all(item.category == "custom" and item.source_kind == "file" for item in found)
+    assert len({item.key for item in found}) == 2
+    assert found[0].key == "custom_studio_soft"
+    assert found[1].key == "custom_studio_soft_2"
+
+
+def test_hdr_size_and_image_size_parse_radiance_and_exr(tmp_path):
+    hdr_path = tmp_path / "test.hdr"
+    hdr_path.write_bytes(hdr_bytes(2048, 1024))
+    assert hdri.hdr_size(hdr_path) == (2048, 1024)
+    assert hdri.image_size(hdr_path) == (2048, 1024)
+
+    hdr_xy = tmp_path / "xy.hdr"
+    hdr_xy.write_bytes(hdr_bytes(1024, 512, orientation="+X {w} -Y {h}"))
+    assert hdri.hdr_size(hdr_xy) == (1024, 512)
+
+    exr_path = tmp_path / "test.exr"
+    exr_path.write_bytes(exr_header(4096, 2048))
+    assert hdri.image_size(exr_path) == (4096, 2048)
+
+    bad = tmp_path / "bad.hdr"
+    bad.write_bytes(b"#?RADIANCE\n\nnot a resolution\n")
+    assert hdri.hdr_size(bad) is None
+    assert hdri.image_size(bad) is None
+    assert hdri.hdr_size(tmp_path / "missing.hdr") is None
+
+
+def test_temperature_tint_is_exact_at_6500k_and_shifts_warm_cool():
+    assert hdri.temperature_tint(6500.0) == (1.0, 1.0, 1.0)
+    assert hdri.temperature_tint(float("nan")) == (1.0, 1.0, 1.0)
+    assert hdri.temperature_tint(float("inf")) == (1.0, 1.0, 1.0)
+
+    warm = hdri.temperature_tint(3200.0)
+    cool = hdri.temperature_tint(10000.0)
+    assert warm[0] > warm[2]
+    assert cool[2] > cool[0]
+    assert all(c > 0.0 for c in warm + cool)
+    # Clamping beyond range matches endpoints.
+    assert hdri.temperature_tint(500.0) == hdri.temperature_tint(hdri.MIN_TEMPERATURE)
+    assert hdri.temperature_tint(50000.0) == hdri.temperature_tint(hdri.MAX_TEMPERATURE)
+
+
+def test_extract_direct_texture_hdri_and_cache(tmp_path):
+    tex_path = hdri.DIRECT_HDRIS[0][2]
+    skies = hdri.catalogue([tex_path])
+    assert len(skies) == 1
+    skybox = skies[0]
+
+    converter = FakeConverter(width=2048, height=1024)
+    folder = tmp_path / "hdri" / skybox.key
+    sky = hdri.extract(converter, Path("pak01_dir.vpk"), skybox, folder)
+    assert converter.dumps == 0
+    assert converter.exports == 1
+    assert sky.source_kind == "texture"
+    assert sky.texture == tex_path
+    assert sky.category == "inspect"
+    assert sky.is_equirectangular
+
+    lazy = FakeConverter()
+    lazy.export_texture = lambda *a, **kw: pytest.fail("should read cached direct texture")
+    assert hdri.extract(lazy, Path("pak01_dir.vpk"), skybox, folder) == sky
+
+
+def test_extract_custom_file_hdri_and_errors(tmp_path):
+    hdr_path = tmp_path / "custom.hdr"
+    hdr_path.write_bytes(hdr_bytes(1024, 512))
+    skybox = hdri.Skybox(
+        key="custom_test",
+        label="Custom Test",
+        category="custom",
+        source_kind="file",
+        file_path=str(hdr_path),
+    )
+    sky = hdri.extract(FakeConverter(), Path("pak01_dir.vpk"), skybox, tmp_path / "unused")
+    assert sky.source_kind == "file"
+    assert sky.width == 1024 and sky.height == 512
+    assert sky.rotation == 0.0 and sky.strength == 1.0
+    assert not (tmp_path / "unused" / hdri.MANIFEST_NAME).exists()
+
+    missing = hdri.Skybox(key="custom_missing", label="Missing", category="custom", source_kind="file", file_path=str(tmp_path / "nope.exr"))
+    with pytest.raises(hdri.SkyError, match="not found"):
+        hdri.extract(FakeConverter(), Path("pak01_dir.vpk"), missing, tmp_path / "unused")
+
+    bad_path = tmp_path / "corrupt.exr"
+    bad_path.write_bytes(b"garbage")
+    bad = hdri.Skybox(key="custom_bad", label="Bad", category="custom", source_kind="file", file_path=str(bad_path))
+    with pytest.raises(hdri.SkyError, match="readable"):
+        hdri.extract(FakeConverter(), Path("pak01_dir.vpk"), bad, tmp_path / "unused")
+
+
+def test_extract_map_vpk_sky_uses_game_csgo_dir(tmp_path):
+    seen_packages = []
+
+    class RecordingConverter(FakeConverter):
+        def dump(self, package, path):
+            seen_packages.append(Path(package))
+            return super().dump(package, path)
+
+        def export_texture(self, package, path, out_dir, suffix=".png", raw=False):
+            seen_packages.append(Path(package))
+            return super().export_texture(package, path, out_dir, suffix=suffix, raw=raw)
+
+    skybox = hdri.Skybox(
+        key="pool_day",
+        label="Pool Day",
+        material="materials/skybox/poolday_skybox.vmat",
+        map="ar_pool_day",
+        category="competitive",
+        source_kind="material",
+        package="maps/ar_pool_day.vpk",
+    )
+    csgo_dir = tmp_path / "game" / "csgo"
+    sky = hdri.extract(
+        RecordingConverter(),
+        csgo_dir / "pak01_dir.vpk",
+        skybox,
+        tmp_path / "cache" / "pool_day",
+        game_csgo_dir=csgo_dir,
+    )
+    assert sky.key == "pool_day"
+    assert seen_packages == [csgo_dir / "maps" / "ar_pool_day.vpk", csgo_dir / "maps" / "ar_pool_day.vpk"]

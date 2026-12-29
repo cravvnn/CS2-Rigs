@@ -119,6 +119,21 @@ class Cache:
         """Extracted sky HDRIs: one folder per sky, beside the sky catalogue."""
         return self.version_dir / "hdri"
 
+    @property
+    def hdri_thumb_dir(self) -> Path:
+        """Cached 256x128 PNG previews for the Studio & HDRI Look Browser."""
+        return self.version_dir / "hdri_thumbs"
+
+    @property
+    def studio_presets_file(self) -> Path:
+        """User-saved Studio & HDRI presets, kept beside loadout presets across game updates."""
+        return self.root / "studio_presets.json"
+
+    @property
+    def user_hdri_dir(self) -> Path:
+        """Persistent user folder for custom .exr and .hdr environment maps."""
+        return self.root / "hdri"
+
     def texture_dir(self, path: str, raw: bool = False) -> Path:
         key = f"{path}|raw" if raw else path
         digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]

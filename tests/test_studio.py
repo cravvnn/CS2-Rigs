@@ -176,3 +176,190 @@ def test_turntable_keyframes_and_angles():
     # Clockwise flips sign.
     cw = studio.turntable_keyframes(1, 100, clockwise=True)
     assert cw[1][1] == pytest.approx(-2.0 * math.pi)
+
+
+def test_nine_curated_presets_exist_with_expected_defaults():
+    expected = ("studio", "dark", "rim", "inspect", "showcase", "esports", "noir", "clean_white", "golden")
+    assert studio.PRESET_ORDER == expected
+    for key in expected:
+        preset = studio.get_preset(key)
+        assert preset.default_backdrop_mode in studio.BACKDROP_MODES
+        assert len(preset.swatches) == 3
+    assert studio.get_preset("showcase").default_backdrop_mode == "reflective"
+    assert studio.get_preset("esports").default_backdrop_mode == "reflective"
+    assert studio.get_preset("inspect").recommended_hdri == "inspect_agents"
+    assert studio.get_preset("golden").recommended_hdri == "golden_sunset"
+
+
+def test_normalize_backdrop_mode():
+    assert studio.normalize_backdrop_mode(True) == "bowl"
+    assert studio.normalize_backdrop_mode(False) == "off"
+    assert studio.normalize_backdrop_mode(None) == "bowl"
+    for mode in studio.BACKDROP_MODES:
+        assert studio.normalize_backdrop_mode(mode) == mode
+        assert studio.normalize_backdrop_mode(mode.upper()) == mode
+    assert studio.normalize_backdrop_mode("invalid") == "bowl"
+
+
+def test_framing_presets_and_crop_bounds():
+    assert studio.FRAMING_ORDER == ("full", "portrait", "hero", "weapon", "gloves")
+    bounds = studio.DEFAULT_BOUNDS
+    full_cam = studio.frame_camera_preset(bounds, framing_key="full")
+    portrait_cam = studio.frame_camera_preset(bounds, framing_key="portrait")
+    hero_cam = studio.frame_camera_preset(bounds, framing_key="hero")
+
+    assert portrait_cam.target[2] > full_cam.target[2]
+    assert portrait_cam.focal_length_mm == pytest.approx(85.0)
+    assert hero_cam.focal_length_mm == pytest.approx(50.0)
+    assert hero_cam.location[2] < hero_cam.target[2]
+
+    custom_lens = studio.frame_camera_preset(bounds, framing_key="weapon", focal_mm=105.0)
+    assert custom_lens.focal_length_mm == pytest.approx(105.0)
+    assert studio.get_framing("nonexistent").key == "full"
+
+    # Degenerate crop returns original bounds.
+    assert studio.crop_bounds_z(bounds, 0.8, 0.2) == bounds
+
+
+def test_place_lights_rotation_exposure_and_per_light_scales():
+    preset = studio.get_preset("studio")
+    bounds = studio.DEFAULT_BOUNDS
+    base = studio.place_lights(preset, bounds)
+    scaled = studio.place_lights(
+        preset,
+        bounds,
+        rig_rotation_deg=90.0,
+        exposure=2.0,
+        key_scale=1.5,
+        fill_scale=0.5,
+        rim_scale=0.0,
+    )
+    by_role_base = {light.role: light for light in base}
+    by_role_scaled = {light.role: light for light in scaled}
+
+    assert by_role_scaled["key_light"].energy == pytest.approx(by_role_base["key_light"].energy * 3.0)
+    assert by_role_scaled["fill_light"].energy == pytest.approx(by_role_base["fill_light"].energy * 1.0)
+    assert by_role_scaled["rim_light"].energy == pytest.approx(0.0)
+
+    # 90 degree Z rotation changes horizontal position around subject target.
+    target = studio.subject_target(bounds)
+    dx0 = by_role_base["key_light"].location[0] - target[0]
+    dy0 = by_role_base["key_light"].location[1] - target[1]
+    dx1 = by_role_scaled["key_light"].location[0] - target[0]
+    dy1 = by_role_scaled["key_light"].location[1] - target[1]
+    assert dx1 == pytest.approx(-dy0, abs=1e-5)
+    assert dy1 == pytest.approx(dx0, abs=1e-5)
+
+    # NaN/negative inputs clamp safely without crashing.
+    safe = studio.place_lights(preset, bounds, rig_rotation_deg=float("nan"), exposure=-5.0, key_scale=float("inf"))
+    assert all(math.isfinite(light.energy) and light.energy >= 0.0 for light in safe)
+
+
+def test_flat_floor_mesh_data_normals_point_up():
+    verts, faces = studio.flat_floor_mesh_data(4.5, segments=32)
+    assert len(verts) == 33
+    assert len(faces) == 32
+    assert verts[0] == (0.0, 0.0, 0.0)
+    for v in verts[1:]:
+        assert v[2] == 0.0
+        assert math.hypot(v[0], v[1]) == pytest.approx(4.5)
+    for face in faces:
+        v0, v1, v2 = verts[face[0]], verts[face[1]], verts[face[2]]
+        normal = _cross(_sub(v1, v0), _sub(v2, v0))
+        assert normal[2] > 0.0
+
+
+def test_studio_preset_roundtrip_and_clamping():
+    preset = studio.StudioPreset(
+        name="  My Esports Look  ",
+        lighting_preset="esports",
+        backdrop_mode="reflective",
+        backdrop_color=(0.1, 0.2, 0.3),
+        floor_roughness=0.12,
+        exposure=1.4,
+        rig_rotation=45.0,
+        key_scale=1.2,
+        fill_scale=0.8,
+        rim_scale=1.5,
+        framing="hero",
+        focal_length=50.0,
+        dof_enabled=True,
+        dof_fstop=2.0,
+        hdri_key="nuke_softbox",
+        hdri_strength=1.3,
+        hdri_rotation=-30.0,
+        hdri_temperature=5200.0,
+        bg_mode="blurred",
+        bg_blur=0.6,
+        bg_color=(0.05, 0.06, 0.08),
+        turntable=True,
+        turntable_mode="lights",
+        turntable_clockwise=True,
+    )
+    assert preset.name == "My Esports Look"
+    rebuilt = studio.StudioPreset.from_dict(preset.name, preset.to_dict())
+    assert rebuilt == preset
+
+    # Out-of-range and NaN values clamp safely.
+    clamped = studio.StudioPreset.from_dict(
+        "Clamped",
+        {
+            "lighting_preset": "unknown",
+            "backdrop_mode": False,
+            "backdrop_color": [2.0, -1.0, 0.5],
+            "floor_roughness": 5.0,
+            "exposure": float("nan"),
+            "key_scale": -2.0,
+            "framing": "unknown",
+            "focal_length": 9999.0,
+            "dof_fstop": 0.1,
+            "hdri_temperature": 99999.0,
+            "bg_mode": "invalid",
+            "bg_blur": -0.5,
+            "turntable_mode": "invalid",
+        },
+    )
+    assert clamped.lighting_preset == "studio"
+    assert clamped.backdrop_mode == "off"
+    assert clamped.backdrop_color == (1.0, 0.0, 0.5)
+    assert clamped.floor_roughness == 1.0
+    assert clamped.exposure == 1.0
+    assert clamped.key_scale == 0.0
+    assert clamped.framing == "full"
+    assert clamped.focal_length == 300.0
+    assert clamped.dof_fstop == 0.7
+    assert clamped.hdri_temperature == 12000.0
+    assert clamped.bg_mode == "hdri"
+    assert clamped.bg_blur == 0.0
+    assert clamped.turntable_mode == "camera"
+
+    with pytest.raises(studio.StudioPresetError):
+        studio.StudioPreset(name="   ")
+    with pytest.raises(studio.StudioPresetError):
+        studio.StudioPreset(name="NONE")
+    with pytest.raises(studio.StudioPresetError):
+        studio.StudioPreset(name="bad\nname")
+
+
+def test_studio_preset_store_atomic_persistence_and_corrupt_recovery(tmp_path):
+    path = studio.default_studio_presets_path(tmp_path)
+    assert path == tmp_path / "studio_presets.json"
+    store = studio.StudioPresetStore(path)
+    assert store.load() == {}
+    assert store.names() == []
+
+    p1 = studio.StudioPreset(name="Zeta", lighting_preset="noir")
+    p2 = studio.StudioPreset(name="alpha", lighting_preset="golden", hdri_key="golden_sunset")
+    store.save(p1)
+    store.save(p2)
+
+    assert store.names() == ["alpha", "Zeta"]
+    assert store.get("alpha") == p2
+    assert store.get("Zeta") == p1
+    assert store.delete("Zeta") is True
+    assert store.delete("Zeta") is False
+    assert store.names() == ["alpha"]
+
+    # Corrupt JSON returns empty dict cleanly without raising.
+    path.write_text("{not valid json", encoding="utf-8")
+    assert store.load() == {}
