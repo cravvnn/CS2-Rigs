@@ -15,7 +15,9 @@ reopening the file.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from math import cos, sin
+from pathlib import Path
 
 import bpy
 
@@ -129,11 +131,47 @@ def _store_applied(agent: bpy.types.Object, items: list[AppliedPatch]) -> None:
         del agent[patches_mod.PATCH_PROP]
 
 
-def _load_texture(session: Session, path: str, colorspace: str, channel_packed: bool = False) -> bpy.types.Image | None:
+def _export_textures_parallel(session: Session, paths: list[str]) -> dict[str, Path | None]:
+    unique = list(dict.fromkeys(p for p in paths if p))
+    if not unique:
+        return {}
+    if hasattr(session, "textures_batch"):
+        try:
+            batch = session.textures_batch(unique, raw=False)
+            return {p: batch.get(p) for p in unique}
+        except (RuntimeError, OSError, SetupError):
+            pass
+
+    def _safe_export(path: str) -> Path | None:
+        try:
+            return session.texture(path)
+        except (RuntimeError, OSError, SetupError):
+            return None
+
+    if len(unique) == 1:
+        return {unique[0]: _safe_export(unique[0])}
+    results: dict[str, Path | None] = {}
+    with ThreadPoolExecutor(max_workers=min(4, len(unique))) as pool:
+        futures = {pool.submit(_safe_export, p): p for p in unique}
+        for future, p in futures.items():
+            results[p] = future.result()
+    return results
+
+
+def _load_texture(
+    session: Session,
+    path: str,
+    colorspace: str,
+    channel_packed: bool = False,
+    exported: dict[str, Path | None] | None = None,
+) -> bpy.types.Image | None:
     if not path:
         return None
     try:
-        image = bpy.data.images.load(str(session.texture(path)), check_existing=True)
+        file_path = exported.get(path) if exported is not None else session.texture(path)
+        if file_path is None:
+            return None
+        image = bpy.data.images.load(str(file_path), check_existing=True)
     except (RuntimeError, OSError, SetupError):
         return None
     image.colorspace_settings.name = colorspace
@@ -343,6 +381,7 @@ def _build_patch_layer(
 def _strip_patch_materials(agent: bpy.types.Object) -> None:
     """Unwrap every patch-layered material on this agent and remove the layers' data."""
     removed_groups: list[bpy.types.NodeTree] = []
+    seen_groups: set[int] = set()
     for mesh in _agent_meshes(agent):
         for material_slot in mesh.material_slots:
             material = material_slot.material
@@ -356,7 +395,10 @@ def _strip_patch_materials(agent: bpy.types.Object) -> None:
                         and node.node_tree is not None
                         and node.node_tree.name.startswith(PATCH_GROUP_PREFIX)
                     ):
-                        removed_groups.append(node.node_tree)
+                        ptr = node.node_tree.as_pointer()
+                        if ptr not in seen_groups:
+                            seen_groups.add(ptr)
+                            removed_groups.append(node.node_tree)
             material_slot.material = base
             if material.users == 0:
                 bpy.data.materials.remove(material)
@@ -381,21 +423,25 @@ def _chain_layer(
     slot: PatchSlot,
     patch: PatchKit,
     uv_name: str,
+    *,
+    textures=None,
+    exported: dict[str, Path | None] | None = None,
 ) -> None:
     """Add one patch layer on top of the material's current surface."""
     tree = material.node_tree
     bsdf = _principled(material)
     if tree is None or bsdf is None:
         raise RuntimeError(f"{material.name} has no surface to put a patch on.")
-    values = session.material(patch.vmat_path)
-    textures = patches_mod.parse_patch_textures(values)
+    if textures is None:
+        values = session.material(patch.vmat_path)
+        textures = patches_mod.parse_patch_textures(values)
     if not textures.color:
         raise RuntimeError(f"{patch.label} has no patch art in the game files.")
-    art = _load_texture(session, textures.color, "sRGB")
+    art = _load_texture(session, textures.color, "sRGB", exported=exported)
     if art is None:
         raise RuntimeError(f"{patch.label}'s patch art could not be read from the game files.")
-    normal = _load_texture(session, textures.normal, "Non-Color", channel_packed=True)
-    backing = _load_texture(session, textures.backing or slot.backing, "sRGB")
+    normal = _load_texture(session, textures.normal, "Non-Color", channel_packed=True, exported=exported)
+    backing = _load_texture(session, textures.backing or slot.backing, "sRGB", exported=exported)
 
     group = _build_patch_layer(
         _slot_group_name(patch.vmat_path, slot.index),
@@ -449,6 +495,9 @@ def _rebuild(session: Session, agent: bpy.types.Object, items: list[AppliedPatch
     for item in items:
         by_material.setdefault(item.material, []).append(item)
 
+    patch_kits = {kit.name: kit for kit in session.patches()}
+    material_plans: list[tuple[str, PatchSlots, list[tuple[PatchSlot, PatchKit, object]]]] = []
+    tex_paths: list[str] = []
     for path, wanted in by_material.items():
         try:
             values = session.material(path)
@@ -457,7 +506,27 @@ def _rebuild(session: Session, agent: bpy.types.Object, items: list[AppliedPatch
         slots = patches_mod.parse_patch_slots(values)
         if slots is None:
             continue
-        patch_kits = {kit.name: kit for kit in session.patches()}
+        entries: list[tuple[PatchSlot, PatchKit, object]] = []
+        for item in sorted(wanted, key=lambda row: row.slot):
+            slot = slots.get(item.slot)
+            patch = patch_kits.get(item.name)
+            if slot is None or patch is None:
+                continue
+            textures = patches_mod.parse_patch_textures(session.material(patch.vmat_path))
+            if textures.color:
+                tex_paths.append(textures.color)
+            if textures.normal:
+                tex_paths.append(textures.normal)
+            backing_path = textures.backing or slot.backing
+            if backing_path:
+                tex_paths.append(backing_path)
+            entries.append((slot, patch, textures))
+        if entries:
+            material_plans.append((path, slots, entries))
+
+    exported = _export_textures_parallel(session, tex_paths)
+
+    for path, _slots, entries in material_plans:
         # One copy per original material datablock, shared by every slot that uses it.
         copies: dict[bpy.types.Material, bpy.types.Material] = {}
         uv_name = "UVMap"
@@ -473,14 +542,52 @@ def _rebuild(session: Session, agent: bpy.types.Object, items: list[AppliedPatch
                     wrapped = _wrap_material(base)
                     copies[base] = wrapped
                 material_slot.material = wrapped
-        for item in sorted(wanted, key=lambda row: row.slot):
-            slot = slots.get(item.slot)
-            patch = patch_kits.get(item.name)
-            if slot is None or patch is None:
-                continue
+        for slot, patch, textures in entries:
             for wrapped in copies.values():
-                _chain_layer(wrapped, session, slot, patch, uv_name)
+                _chain_layer(wrapped, session, slot, patch, uv_name, textures=textures, exported=exported)
     _store_applied(agent, items)
+
+
+def apply_patches_batch(
+    session: Session,
+    context: bpy.types.Context,
+    agent: bpy.types.Object,
+    specs: list[tuple[PatchKit, int, str]],
+    *,
+    replace_all: bool = True,
+) -> list[AppliedPatch]:
+    """Apply multiple agent patches in a single outfit-material rebuild."""
+    if agent is None or agent.type != "ARMATURE" or importer.AGENT_KEY_PROP not in agent.keys():
+        raise RuntimeError("Select a third-person agent first.")
+    if agent.name not in context.view_layer.objects:
+        raise RuntimeError(f"{agent.name} is not in this view layer.")
+    if replace_all and not specs:
+        clear_patches(agent)
+        return []
+    refs = available_slots(session, agent)
+    if not refs:
+        raise RuntimeError(f"{agent.name.removesuffix('.skeleton')}'s outfit has no patch slots.")
+    by_key: dict[tuple[str, int], AppliedPatch] = {}
+    if not replace_all:
+        for existing in applied_patches(agent):
+            by_key[(existing.material, existing.slot)] = existing
+    for patch, slot, material in specs:
+        if material:
+            chosen = next((ref for ref in refs if ref.slot == int(slot) and ref.material == material), None)
+        else:
+            candidates = [ref for ref in refs if ref.slot == int(slot)]
+            chosen = candidates[0] if candidates else None
+        if chosen is None:
+            raise RuntimeError(f"The agent has no patch slot {int(slot) + 1}.")
+        by_key[(chosen.material, chosen.slot)] = AppliedPatch(
+            slot=chosen.slot,
+            name=patch.name,
+            label=patch.label,
+            material=chosen.material,
+        )
+    items = list(by_key.values())
+    _rebuild(session, agent, items)
+    return items
 
 
 def apply_patch(

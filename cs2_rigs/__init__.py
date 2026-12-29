@@ -68,8 +68,16 @@ _hdri_skies: dict[str, hdri_core.Skybox] = {}
 _prop_items: list[tuple[str, str, str]] = []
 _map_job: maps.BuildJob | None = None
 _preview_job: clip_previews.PreviewJob | None = None
+_thumb_count_cache: tuple[float, tuple[int, int] | None] | None = None
+_THUMB_COUNT_TTL = 2.0
 _glove_job: gloves.GloveJob | None = None
 _finish_job: paint.FinishJob | None = None
+
+
+def _job_active(job) -> bool:
+    if job is None:
+        return False
+    return bool(job.active) if hasattr(job, "active") else not bool(job.cancelled)
 _exit_hooked = False
 _syncing_studio = False
 _syncing_pov = False
@@ -350,7 +358,7 @@ def _patch_slots_for(context: bpy.types.Context) -> list[tuple[str, str, str]]:
         agent = importer.find_agent_armature(context)
         if agent is None:
             return []
-        key = (importer.instance_id(agent) or agent.name, _agent_material_signature(agent))
+        key = (importer.peek_instance_id(agent) or agent.name, _agent_material_signature(agent))
         cached = _patch_slot_cache.get(key)
         if cached is None:
             cached = list(patches.slot_items(session.get(), agent))
@@ -877,7 +885,12 @@ def _fill_lists(context: bpy.types.Context, current: session.Session) -> None:
 def _fill_hdri(current: session.Session) -> None:
     """List the game's skies. The catalogue is built once and kept in the cache."""
     try:
-        skies = hdri_core.available(current.cache.hdri_dir, current.converter, current.install.main_package)
+        skies = hdri_core.available(
+            current.cache.hdri_dir,
+            current.converter,
+            current.install.main_package,
+            entries=current.entries,
+        )
     except (RuntimeError, OSError) as exc:  # the rest of the panel still works without skies
         log_mod.logger.warning("listing the CS2 skies failed: %s", exc)
         return
@@ -1027,21 +1040,36 @@ def _sync_to_scene(context: bpy.types.Context) -> None:
 @bpy.app.handlers.persistent
 def _on_file_loaded(*_args) -> None:
     """After a file opens, relink maps and fill the lists from the cache when it is already there."""
+    global _glove_job, _finish_job
     _patch_slot_cache.clear()
     _patch_slot_items.clear()
+    _invalidate_thumbnail_count()
+    maps.invalidate_ui_caches()
+    if _glove_job is not None and _glove_job.cancelled and not _glove_job.busy:
+        _glove_job = None
+    if _finish_job is not None and _finish_job.cancelled and not _finish_job.busy:
+        _finish_job = None
     context = bpy.context
     try:
         relinked = maps.relink_linked_maps(session.cache_root() / "maps")
         if relinked:
             log_mod.logger.info("relinked %d map(s) to the maps folder", relinked)
-        if not _agent_items:
-            if session.setup_problem() is not None:
-                return
+        mapcrop_mod.reconcile_live_state(context.scene)
+        lists_ready = bool(_agent_items)
+        if not lists_ready and session.setup_problem() is None:
             current = session.get()
-            if not current.has_lists():
-                return  # Read Game Files reads them the first time; that takes a while
-            _fill_lists(context, current)
-        _sync_to_scene(context)
+            if current.has_lists():
+                _fill_lists(context, current)
+                lists_ready = True
+        if lists_ready:
+            _sync_to_scene(context)
+        else:
+            armature = importer.find_character_rig(context)
+            if armature is not None:
+                nla.sync_in_place(armature)
+            maplive_mod.validate(context.scene)
+            maplive_mod.sync_lightmaps(context.scene)
+            _sync_live_controls(context)
     except Exception:  # never stop a file from opening
         log_mod.logger.exception("filling the lists after opening a file failed")
 
@@ -1238,10 +1266,10 @@ class CS2RIG_OT_clear_cache(bpy.types.Operator):
         if _preview_job is not None and _preview_job.running:
             _report_error(self, context, "Clip previews are being built. Wait for them to finish.")
             return {"CANCELLED"}
-        if _glove_job is not None and _glove_job.busy:
+        if _glove_job is not None and (_job_active(_glove_job) or _glove_job.busy):
             _report_error(self, context, "Gloves are being made. Wait for them to finish.")
             return {"CANCELLED"}
-        if _finish_job is not None and _finish_job.busy:
+        if _finish_job is not None and (_job_active(_finish_job) or _finish_job.busy):
             _report_error(self, context, "A finish is being made. Wait for it to finish.")
             return {"CANCELLED"}
         cache = session.get().cache
@@ -1260,6 +1288,8 @@ class CS2RIG_OT_clear_cache(bpy.types.Operator):
                 target.unlink(missing_ok=True)
         freed = before - sum(cache_mod.folder_size(target) for target in targets if target.exists())
         session.reset()
+        _invalidate_thumbnail_count()
+        maps.invalidate_ui_caches()
         note = f" Kept {len(kept)} built map(s) that saved files may link to." if kept else ""
         self.report({"INFO"}, f"Freed {freed / 1e9:.1f} GB.{note}")
         return {"FINISHED"}
@@ -1286,6 +1316,8 @@ class CS2RIG_OT_refresh(bpy.types.Operator):
         if session.check_game_version():
             log_mod.logger.info("the game was updated; reading its files again")
         current = session.get()
+        _invalidate_thumbnail_count()
+        maps.invalidate_ui_caches()
         _fill_lists(context, current)
         _sync_to_scene(context)
         log_mod.logger.info("game files %s, %d finishes can be applied", current.cache.version_dir.name, len(_paintable))
@@ -1527,6 +1559,7 @@ class CS2RIG_OT_build_clip_previews(bpy.types.Operator):
     bl_options = {"REGISTER"}
 
     _timer = None
+    _job = None
 
     @classmethod
     def poll(cls, context):
@@ -1538,10 +1571,15 @@ class CS2RIG_OT_build_clip_previews(bpy.types.Operator):
         armature = importer.find_agent_armature(context)
         agent = current.agent(armature[importer.AGENT_KEY_PROP] if armature else _agent_items[0][0])
         _preview_job = clip_previews.PreviewJob(current, agent)
+        _invalidate_thumbnail_count()
         log_mod.logger.info("building clip previews on %s", agent.key)
         return _preview_job
 
     def _finish(self, context, job) -> set[str]:
+        global _preview_job
+        if _preview_job is job:
+            _preview_job = None
+        _invalidate_thumbnail_count()
         if job.cancelled:
             log_mod.logger.info("clip previews cancelled after %d clips", job.done)
             self.report({"INFO"}, "Stopped building clip previews.")
@@ -1564,7 +1602,7 @@ class CS2RIG_OT_build_clip_previews(bpy.types.Operator):
 
     def invoke(self, context, event):
         try:
-            self._start(context)
+            self._job = self._start(context)
         except RuntimeError as exc:
             _report_error(self, context, str(exc))
             return {"CANCELLED"}
@@ -1576,16 +1614,18 @@ class CS2RIG_OT_build_clip_previews(bpy.types.Operator):
     def modal(self, context, event):
         if event.type != "TIMER":
             return {"PASS_THROUGH"}
-        if _preview_job is None:
+        job = self._job
+        if job is None or _preview_job is not job:
             context.window_manager.event_timer_remove(self._timer)
             return {"CANCELLED"}
+        _invalidate_thumbnail_count()
         for area in context.screen.areas if context.screen else ():
             if area.type == "VIEW_3D":
                 area.tag_redraw()
-        if _preview_job.running:
+        if job.running:
             return {"PASS_THROUGH"}
         context.window_manager.event_timer_remove(self._timer)
-        return self._finish(context, _preview_job)
+        return self._finish(context, job)
 
 
 class CS2RIG_OT_cancel_clip_previews(bpy.types.Operator):
@@ -1601,6 +1641,7 @@ class CS2RIG_OT_cancel_clip_previews(bpy.types.Operator):
     def execute(self, context):
         if _preview_job is not None:
             _preview_job.cancel()
+        _invalidate_thumbnail_count()
         self.report({"INFO"}, "Stopping the clip previews.")
         return {"FINISHED"}
 
@@ -1630,7 +1671,7 @@ class CS2RIG_OT_cancel_gloves(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return _glove_job is not None and not _glove_job.cancelled
+        return _job_active(_glove_job)
 
     @_reports_errors
     def execute(self, context):
@@ -1647,7 +1688,7 @@ class CS2RIG_OT_cancel_finish(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return _finish_job is not None and not _finish_job.cancelled
+        return _job_active(_finish_job)
 
     @_reports_errors
     def execute(self, context):
@@ -1742,6 +1783,7 @@ class CS2RIG_OT_apply_skin(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     _timer = None
+    _job = None
 
     @classmethod
     def poll(cls, context):
@@ -1755,7 +1797,7 @@ class CS2RIG_OT_apply_skin(bpy.types.Operator):
             target is not None
             and bool(importer.weapon_key(target))
             and chosen not in ("", "NONE")
-            and (_finish_job is None or not _finish_job.busy)
+            and (_finish_job is None or (not _job_active(_finish_job) and not _finish_job.busy))
         )
 
     def _start(self, context) -> paint.FinishJob | None:
@@ -1765,12 +1807,15 @@ class CS2RIG_OT_apply_skin(bpy.types.Operator):
         if kit is None:
             _report_error(self, context, "Choose a finish first.")
             return None
+        if _finish_job is not None:
+            _finish_job.cancel()
         _finish_job = paint.FinishJob(session.get(), importer.find_weapon_target(context), kit, wm.cs2rig_wear, wm.cs2rig_seed)
         return _finish_job
 
     def _finish(self, context, job: paint.FinishJob) -> set[str]:
         global _finish_job
-        _finish_job = None
+        if _finish_job is job:
+            _finish_job = None
         if job.cancelled:
             return {"CANCELLED"}
         _clear_error(context)
@@ -1804,7 +1849,8 @@ class CS2RIG_OT_apply_skin(bpy.types.Operator):
                 job.wait()
         except BaseException:
             global _finish_job
-            _finish_job = None
+            if _finish_job is job:
+                _finish_job = None
             raise
         return self._finish(context, job)
 
@@ -1817,6 +1863,7 @@ class CS2RIG_OT_apply_skin(bpy.types.Operator):
             return {"CANCELLED"}
         if started is None:
             return {"CANCELLED"}
+        self._job = started
         self._timer = context.window_manager.event_timer_add(0.25, window=context.window)
         context.window_manager.modal_handler_add(self)
         _redraw_panels(context)
@@ -1824,20 +1871,21 @@ class CS2RIG_OT_apply_skin(bpy.types.Operator):
 
     def modal(self, context, event):
         global _finish_job
-        job = _finish_job
+        job = self._job
         if event.type != "TIMER":
             return {"PASS_THROUGH"}
         if job is None or job.cancelled:
             context.window_manager.event_timer_remove(self._timer)
             # Keep the job while its thread lives, so Apply Finish stays disabled.
-            if job is None or not job.busy:
+            if job is not None and _finish_job is job and not job.busy:
                 _finish_job = None
             return {"CANCELLED"}
         try:
             done = self._step(context, job)
         except Exception as exc:
             context.window_manager.event_timer_remove(self._timer)
-            _finish_job = None
+            if _finish_job is job:
+                _finish_job = None
             log_mod.logger.exception("applying a finish failed")
             _report_error(self, context, str(exc))
             _redraw_panels(context)
@@ -2691,6 +2739,7 @@ class CS2RIG_OT_apply_gloves(_CharacterOperator):
     )
 
     _timer = None
+    _job = None
 
     @classmethod
     def poll(cls, context):
@@ -2702,7 +2751,7 @@ class CS2RIG_OT_apply_gloves(_CharacterOperator):
         return (
             super().poll(context)
             and chosen not in ("", "NONE")
-            and (_glove_job is None or not _glove_job.busy)
+            and (_glove_job is None or (not _job_active(_glove_job) and not _glove_job.busy))
         )
 
     def _start(self, context) -> gloves.GloveJob | None:
@@ -2713,12 +2762,15 @@ class CS2RIG_OT_apply_gloves(_CharacterOperator):
             _report_error(self, context, "Choose gloves first.")
             return None
         armature = importer.find_character_rig(context)
+        if _glove_job is not None:
+            _glove_job.cancel()
         _glove_job = gloves.GloveJob(session.get(), armature, kit, wm.cs2rig_glove_wear, wm.cs2rig_glove_seed)
         return _glove_job
 
     def _finish(self, context, job: gloves.GloveJob) -> set[str]:
         global _glove_job
-        _glove_job = None
+        if _glove_job is job:
+            _glove_job = None
         if job.cancelled:
             return {"CANCELLED"}
         _clear_error(context)
@@ -2744,7 +2796,8 @@ class CS2RIG_OT_apply_gloves(_CharacterOperator):
                 job.wait()
         except BaseException:
             global _glove_job
-            _glove_job = None
+            if _glove_job is job:
+                _glove_job = None
             raise
         return self._finish(context, job)
 
@@ -2757,6 +2810,7 @@ class CS2RIG_OT_apply_gloves(_CharacterOperator):
             return {"CANCELLED"}
         if started is None:
             return {"CANCELLED"}
+        self._job = started
         self._timer = context.window_manager.event_timer_add(0.25, window=context.window)
         context.window_manager.modal_handler_add(self)
         _redraw_panels(context)
@@ -2764,20 +2818,21 @@ class CS2RIG_OT_apply_gloves(_CharacterOperator):
 
     def modal(self, context, event):
         global _glove_job
-        job = _glove_job
+        job = self._job
         if event.type != "TIMER":
             return {"PASS_THROUGH"}
         if job is None or job.cancelled:
             context.window_manager.event_timer_remove(self._timer)
             # Keep the job while its thread lives, so Apply Gloves stays disabled.
-            if job is None or not job.busy:
+            if job is not None and _glove_job is job and not job.busy:
                 _glove_job = None
             return {"CANCELLED"}
         try:
             done = self._step(context, job)
         except Exception as exc:
             context.window_manager.event_timer_remove(self._timer)
-            _glove_job = None
+            if _glove_job is job:
+                _glove_job = None
             log_mod.logger.exception("applying gloves failed")
             _report_error(self, context, str(exc))
             _redraw_panels(context)
@@ -2798,15 +2853,23 @@ def _redraw_panels(context) -> None:
 @bpy.app.handlers.persistent
 def _forget_glove_job(*_args) -> None:
     """A file being opened ends a glove job: its agent belongs to the file being closed."""
-    if _glove_job is not None:
-        _glove_job.cancel()
+    global _glove_job
+    job = _glove_job
+    if job is not None:
+        job.cancel()
+        if not job.busy:
+            _glove_job = None
 
 
 @bpy.app.handlers.persistent
 def _forget_finish_job(*_args) -> None:
     """A file being opened ends a finish job: its weapon belongs to the file being closed."""
-    if _finish_job is not None:
-        _finish_job.cancel()
+    global _finish_job
+    job = _finish_job
+    if job is not None:
+        job.cancel()
+        if not job.busy:
+            _finish_job = None
 
 
 @bpy.app.handlers.persistent
@@ -3807,19 +3870,27 @@ def _weapon_target(context) -> bpy.types.Object | None:
     return importer.find_weapon_target(context)
 
 
-def _next_hint(context, armature: bpy.types.Object | None, standalone: bpy.types.Object | None = None) -> str:
+def _next_hint(
+    context,
+    armature: bpy.types.Object | None,
+    standalone: bpy.types.Object | None = None,
+    scene_maps: dict[str, bpy.types.Collection] | None = None,
+    *,
+    wkey: str | None = None,
+) -> str:
     """One line that says what to do next in the state the panel is in."""
     if not _agent_items:
         return "Next: read the game files, then import an agent or weapon."
     if standalone is not None:
         if not paint.worn_skin(standalone):
             return "Next: choose a finish and press Apply Finish."
-        if maps.maps_in_scene(context.scene):
+        if scene_maps if scene_maps is not None else maps.maps_in_scene(context.scene):
             return "Next: adjust finish or import an agent."
         return "Next: add a map or import another weapon."
     if armature is None:
         return "Next: import an agent or a weapon."
-    if not importer.held_weapon_key(armature):
+    has_held = bool(wkey) if wkey is not None else bool(importer.held_weapon_key(armature))
+    if not has_held:
         return "Next: choose a weapon and press Hold Weapon."
     if not nla.has_chain(armature):
         action = armature.animation_data.action if armature.animation_data else None
@@ -3831,7 +3902,7 @@ def _next_hint(context, armature: bpy.types.Object | None, standalone: bpy.types
         return "Next: adjust POV Camera, or add a map."
     if not rig.has_rig(armature):
         return "Next: add pose controls, or add a map."
-    if maps.maps_in_scene(context.scene):
+    if scene_maps if scene_maps is not None else maps.maps_in_scene(context.scene):
         return "Next: browse clips or adjust pose."
     return "Next: add a map or browse clips."
 
@@ -3880,8 +3951,9 @@ def _weapon_header(target: bpy.types.Object | None) -> str:
     return f"{_weapon_title(weapon)} · {kit.label}" if kit is not None else _weapon_title(weapon)
 
 
-def _stickers_header(target: bpy.types.Object | None) -> str:
-    applied = stickers.applied_stickers(target) if target is not None else []
+def _stickers_header(target: bpy.types.Object | None, applied: list | None = None) -> str:
+    if applied is None:
+        applied = stickers.applied_stickers(target) if target is not None else []
     if not applied:
         return "None"
     return "1 sticker" if len(applied) == 1 else f"{len(applied)} stickers"
@@ -3908,9 +3980,13 @@ def _clip_header(armature: bpy.types.Object) -> str:
     return label.rsplit("/", 1)[-1]
 
 
-def _map_header(context: bpy.types.Context) -> str:
-    names = list(maps.maps_in_scene(context.scene))
-    missing = len(maps.missing_maps())
+def _map_header(
+    context: bpy.types.Context,
+    collections: dict[str, bpy.types.Collection] | None = None,
+    missing_dict: dict[str, bpy.types.Library] | None = None,
+) -> str:
+    names = list(collections if collections is not None else maps.maps_in_scene(context.scene))
+    missing = len(missing_dict if missing_dict is not None else maps.missing_maps())
     if missing:
         names.append(f"{missing} missing")
     world = context.scene.world
@@ -3985,6 +4061,8 @@ def _chosen_spot(context: bpy.types.Context):
     if context is None or getattr(context, "scene", None) is None:
         return None
     value = context.window_manager.cs2rig_map_spot
+    if not value or value == "NONE":
+        return None
     chosen = _spot_choices.get(value)
     if chosen is None:
         _spot_items(None, context)
@@ -4006,10 +4084,19 @@ def _newer_build(game_map: catalog_mod.GameMap) -> bool:
         return False
 
 
+def _invalidate_thumbnail_count() -> None:
+    global _thumb_count_cache
+    _thumb_count_cache = None
+
+
 def _thumbnail_count() -> tuple[int, int] | None:
     """How many clip thumbnails are saved, and how many agent clips there are."""
+    global _thumb_count_cache
     if not _clip_labels:
         return None
+    now = time.monotonic()
+    if _thumb_count_cache is not None and (now - _thumb_count_cache[0]) < _THUMB_COUNT_TTL:
+        return _thumb_count_cache[1]
     try:
         current = session.get()
     except RuntimeError:
@@ -4028,7 +4115,9 @@ def _thumbnail_count() -> tuple[int, int] | None:
                     made += 1
             except OSError:
                 continue
-    return made, total
+    result = (made, total)
+    _thumb_count_cache = (now, result)
+    return result
 
 
 def _section(layout, idname: str, title: str, summary: str = "", *, default_closed: bool = False):
@@ -4148,9 +4237,10 @@ def _draw_holster_block(body, context, target: bpy.types.Object | None, agent: b
                 depress=selected,
                 icon="CHECKMARK" if selected else "OBJECT_DATA",
             )
-            op.instance = importer.instance_id(root)
+            root_inst = importer.peek_instance_id(root) or importer.instance_id(root)
+            op.instance = root_inst
             rem = row.operator("cs2rig.remove_holstered", text="", icon="X")
-            rem.instance = importer.instance_id(root)
+            rem.instance = root_inst
         if len(roots) > 1:
             clear = body.operator("cs2rig.remove_holstered", text="Clear All Holstered", icon="TRASH")
             clear.all_slots = True
@@ -4162,8 +4252,12 @@ def _draw_weapon(
     context,
     target: bpy.types.Object | None,
     armature: bpy.types.Object | None = None,
+    *,
+    wkey: str | None = None,
+    wroot: bpy.types.Object | None = None,
 ) -> None:
-    body = _section(layout, "cs2rig_weapon", "Weapon", _weapon_header(target))
+    eff = wroot if wroot is not None else target
+    body = _section(layout, "cs2rig_weapon", "Weapon", _weapon_header(eff))
     if body is None:
         return
     body.use_property_split = True
@@ -4195,7 +4289,9 @@ def _draw_weapon(
         else:
             row.operator("cs2rig.import_weapon", icon="IMPORT")
             row.operator("cs2rig.remove_weapon", text="", icon="X")
-    if target is None or not importer.weapon_key(target):
+    if wkey is None:
+        wkey = importer.weapon_key(eff) if eff is not None else ""
+    if target is None or not wkey:
         if acting_on_rig:
             body.label(text="No weapon held.", icon="INFO")
         elif any(importer.is_standalone_weapon(obj) for obj in context.scene.objects):
@@ -4208,19 +4304,19 @@ def _draw_weapon(
     body.prop(wm, "cs2rig_wear", slider=True)
     body.prop(wm, "cs2rig_seed")
     row = body.row(align=True)
-    if _finish_job is not None and not _finish_job.cancelled:
+    if _job_active(_finish_job):
         row.label(text=f"{_finish_job.stage}...", icon="TIME")
         row.operator("cs2rig.cancel_finish", text="Cancel", icon="X")
     else:
         row.operator("cs2rig.apply_skin", icon="BRUSH_DATA")
         row.operator("cs2rig.remove_skin", text="", icon="X")
-    applied = _applied_line(target)
+    applied = _applied_line(eff)
     if applied:
         body.label(text=applied, icon="CHECKMARK")
-    if props_mod.is_c4(target):
+    if props_mod.is_c4(eff):
         body.prop(wm, "cs2rig_c4_code")
         body.label(text="The LED shows this code live on the C4's screen.", icon="LIGHT")
-    _draw_parts(body, context, target)
+    _draw_parts(body, context, eff)
     _draw_holster_block(body, context, target, armature)
 
 
@@ -4255,7 +4351,8 @@ def _draw_loadouts(layout, context) -> None:
 
 
 def _draw_stickers(layout, context, target: bpy.types.Object) -> None:
-    body = _section(layout, "cs2rig_stickers", "Stickers", _stickers_header(target), default_closed=True)
+    applied = stickers.applied_stickers(target)
+    body = _section(layout, "cs2rig_stickers", "Stickers", _stickers_header(target, applied), default_closed=True)
     if body is None:
         return
     body.use_property_split = True
@@ -4266,7 +4363,7 @@ def _draw_stickers(layout, context, target: bpy.types.Object) -> None:
     row.operator("cs2rig.apply_sticker", icon="ADD")
     row.operator("cs2rig.remove_sticker", text="", icon="X")
     slot = int(wm.cs2rig_sticker_slot)
-    active = stickers.slot_sticker(target, slot)
+    active = next((s for s in applied if s.slot == slot), None)
     if active is not None:
         body.label(text=f"Slot {slot + 1}: {active.label or active.material}", icon="CHECKMARK")
         body.prop(wm, "cs2rig_sticker_wear", slider=True)
@@ -4275,11 +4372,16 @@ def _draw_stickers(layout, context, target: bpy.types.Object) -> None:
         body.prop(wm, "cs2rig_sticker_scale")
         body.prop(wm, "cs2rig_sticker_rotation")
         body.operator("cs2rig.reset_sticker_transform", icon="LOOP_BACK")
-    if stickers.applied_stickers(target):
+    if applied:
         body.operator("cs2rig.clear_stickers", icon="TRASH")
 
 
-def _attachments_header(target: bpy.types.Object | None, armature: bpy.types.Object | None) -> str:
+def _attachments_header(
+    target: bpy.types.Object | None,
+    armature: bpy.types.Object | None,
+    *,
+    applied_patches: list | None = None,
+) -> str:
     parts = []
     charm = attachment_mod.charm_state(target)
     if charm is not None:
@@ -4290,19 +4392,35 @@ def _attachments_header(target: bpy.types.Object | None, armature: bpy.types.Obj
     if attachment_mod.name_tag_state(target) is not None:
         parts.append("Name Tag")
     if armature is not None and not importer.is_viewmodel_arms(armature):
-        applied = patches.applied_patches(armature)
+        applied = applied_patches if applied_patches is not None else patches.applied_patches(armature)
         if applied:
             parts.append("1 patch" if len(applied) == 1 else f"{len(applied)} patches")
     return " · ".join(parts) or "None"
 
 
-def _draw_attachments(layout, context, target: bpy.types.Object | None, armature: bpy.types.Object | None) -> None:
-    body = _section(layout, "cs2rig_attachments", "Attachments", _attachments_header(target, armature), default_closed=True)
+def _draw_attachments(
+    layout,
+    context,
+    target: bpy.types.Object | None,
+    armature: bpy.types.Object | None,
+    *,
+    has_weapon: bool | None = None,
+    applied_patches: list | None = None,
+    patch_slots: list[tuple[str, str, str]] | None = None,
+) -> None:
+    body = _section(
+        layout,
+        "cs2rig_attachments",
+        "Attachments",
+        _attachments_header(target, armature, applied_patches=applied_patches),
+        default_closed=True,
+    )
     if body is None:
         return
     body.use_property_split = True
     wm = context.window_manager
-    has_weapon = target is not None and bool(importer.weapon_key(target))
+    if has_weapon is None:
+        has_weapon = target is not None and bool(importer.weapon_key(target))
 
     if has_weapon:
         body.label(text="Charm", icon="BOOKMARKS")
@@ -4340,7 +4458,7 @@ def _draw_attachments(layout, context, target: bpy.types.Object | None, armature
 
     if armature is not None and not importer.is_viewmodel_arms(armature):
         body.label(text="Agent Patch", icon="MOD_CLOTH")
-        slot_items = _patch_slots_for(context)
+        slot_items = patch_slots if patch_slots is not None else _patch_slots_for(context)
         if not any(item[0] != "NONE" for item in slot_items):
             body.label(text="This agent's outfit has no patch slots.", icon="INFO")
         else:
@@ -4349,7 +4467,7 @@ def _draw_attachments(layout, context, target: bpy.types.Object | None, armature
             row = body.row(align=True)
             row.operator("cs2rig.apply_patch", icon="ADD")
             row.operator("cs2rig.remove_patch", text="", icon="X")
-            for applied in patches.applied_patches(armature):
+            for applied in (applied_patches if applied_patches is not None else patches.applied_patches(armature)):
                 body.label(text=f"Slot {applied.slot + 1}: {applied.label or applied.name}", icon="CHECKMARK")
 
 
@@ -4363,7 +4481,7 @@ def _draw_gloves(layout, context, armature: bpy.types.Object) -> None:
     body.prop(wm, "cs2rig_glove_wear", slider=True)
     body.prop(wm, "cs2rig_glove_seed")
     row = body.row(align=True)
-    if _glove_job is not None and not _glove_job.cancelled:
+    if _job_active(_glove_job):
         row.label(text=f"{_glove_job.stage}...", icon="TIME")
         row.operator("cs2rig.cancel_gloves", text="Cancel", icon="X")
     else:
@@ -4374,12 +4492,18 @@ def _draw_gloves(layout, context, armature: bpy.types.Object) -> None:
         body.label(text=wearing, icon="CHECKMARK")
 
 
-def _draw_animation(layout, context, armature: bpy.types.Object) -> None:
+def _draw_animation(
+    layout,
+    context,
+    armature: bpy.types.Object,
+    *,
+    held_wkey: str | None = None,
+) -> None:
     body = _section(layout, "cs2rig_animation", "Animation", _clip_header(armature))
     if body is None:
         return
     wm = context.window_manager
-    weapon = _held_weapon(armature)
+    weapon = _weapons.get(held_wkey) if held_wkey is not None else _held_weapon(armature)
     body.prop(wm, "cs2rig_match_clips", text=f"Only clips for {_weapon_title(weapon)}")
     body.prop_search(wm, "cs2rig_clip", wm, "cs2rig_clips", text="Clip", icon="ACTION")
     row = body.row(align=True)
@@ -4471,8 +4595,9 @@ def _draw_pose(layout, context, armature: bpy.types.Object) -> None:
     body.operator("cs2rig.remove_rig", icon="X")
 
 
-def _props_header(context) -> str:
-    root = props_mod.find_prop(context)
+def _props_header(context, root: bpy.types.Object | None = None) -> str:
+    if root is None:
+        root = props_mod.find_prop(context)
     if root is None:
         return "None"
     label = props_mod.prop_label(root)
@@ -4518,7 +4643,7 @@ def _draw_props(layout, context) -> None:
     root = props_mod.find_prop(context)
     if root is None and not _prop_items:
         return
-    body = _section(layout, "cs2rig_props", "Props", _props_header(context), default_closed=True)
+    body = _section(layout, "cs2rig_props", "Props", _props_header(context, root), default_closed=True)
     if body is None:
         return
     body.use_property_split = True
@@ -4539,8 +4664,15 @@ def _draw_props(layout, context) -> None:
         body.label(text=f"{props_mod.prop_label(root)} is in the scene.", icon="OBJECT_DATA")
 
 
-def _draw_map(layout, context) -> None:
-    body = _section(layout, "cs2rig_map", "Map", _map_header(context), default_closed=True)
+def _draw_map(
+    layout,
+    context,
+    collections: dict[str, bpy.types.Collection] | None = None,
+) -> None:
+    if collections is None:
+        collections = maps.maps_in_scene(context.scene)
+    missing_dict = maps.missing_maps()
+    body = _section(layout, "cs2rig_map", "Map", _map_header(context, collections, missing_dict), default_closed=True)
     if body is None:
         return
     body.use_property_split = True
@@ -4549,7 +4681,6 @@ def _draw_map(layout, context) -> None:
     body.prop(wm, "cs2rig_map_link")
     body.prop(wm, "cs2rig_map_sky")
     body.prop(wm, "cs2rig_lightmap_8k")
-    collections = maps.maps_in_scene(context.scene)
     if any(maps.probe_worlds(collection) for collection in collections.values()):
         body.prop(wm, "cs2rig_map_probe")
     job = _building()
@@ -4575,7 +4706,8 @@ def _draw_map(layout, context) -> None:
         if game_map is not None and _newer_build(game_map):
             op = body.operator("cs2rig.add_map", text=f"Rebuild {name}", icon="FILE_REFRESH")
             op.name, op.rebuild = name, True
-    if mapnav.spots_in_scene(context):
+    scene_spots = mapnav.spots_in_scene(context)
+    if scene_spots:
         body.prop(wm, "cs2rig_map_spot")
         row = body.row(align=True)
         row.operator("cs2rig.teleport_to_spot", icon="ORIENTATION_GLOBAL")
@@ -4595,7 +4727,7 @@ def _draw_map(layout, context) -> None:
         )
         cropped = _crop_map_name(context)
         state = mapcrop_mod.crop_state(context, cropped) if cropped else None
-        has_spots = bool(mapnav.spots_in_scene(context))
+        has_spots = bool(scene_spots)
         if has_spots or state is not None:
             row = body.row(align=True)
             if has_spots:
@@ -4662,7 +4794,7 @@ def _draw_map(layout, context) -> None:
                 elif not maplive_mod.has_wetness(target_collection):
                     live_col.label(text="Rebuild map to enable animated props", icon="INFO")
     body.operator("cs2rig.import_campath", icon="IMPORT")
-    for name in maps.missing_maps():
+    for name in missing_dict:
         row = body.row(align=True)
         row.alert = True
         row.label(text=f"{name}: file missing", icon="ERROR")
@@ -4761,7 +4893,11 @@ class CS2RIG_PT_main(bpy.types.Panel):
             layout.label(text=f"Acting on First-Person · {_agent_title(armature)}", icon="VIEW_CAMERA")
         elif armature is not None:
             layout.label(text=f"Acting on {_agent_title(armature)}", icon="ARMATURE_DATA")
-        layout.label(text=_next_hint(context, armature, standalone), icon="INFO")
+        scene_maps = maps.maps_in_scene(context.scene)
+        wroot = importer.weapon_root(weapon_target) if weapon_target is not None else None
+        wkey = importer.weapon_key(wroot) if wroot is not None else ""
+        held_wkey = wkey if (armature is not None and weapon_target is armature) else None
+        layout.label(text=_next_hint(context, armature, standalone, scene_maps, wkey=held_wkey), icon="INFO")
         if armature is not None and _pose_rig(armature).has_rig(armature) and _pose_rig(armature).clip_mode(armature):
             box = layout.box()
             box.label(text="Clip Mode: playing game animation.", icon="ACTION")
@@ -4775,31 +4911,42 @@ class CS2RIG_PT_main(bpy.types.Panel):
         if not _agent_items:
             return
         _draw_agent(layout, context, armature)
-        _draw_weapon(layout, context, weapon_target, armature)
+        has_weapon = bool(wkey)
+        _draw_weapon(layout, context, weapon_target, armature, wkey=wkey, wroot=wroot)
         _draw_loadouts(layout, context)
-        has_weapon = weapon_target is not None and bool(importer.weapon_key(weapon_target))
+        eff_weapon = wroot if wroot is not None else weapon_target
         if has_weapon:
-            _draw_stickers(layout, context, weapon_target)
+            _draw_stickers(layout, context, eff_weapon)
+        applied_patches = patches.applied_patches(armature) if (armature is not None and not is_fp) else []
+        patch_slots = _patch_slots_for(context) if (armature is not None and not is_fp) else None
         patch_agent = (
             armature is not None
             and not is_fp
             and (
-                bool(patches.applied_patches(armature))
-                or any(item[0] != "NONE" for item in _patch_slots_for(context))
+                bool(applied_patches)
+                or (patch_slots is not None and any(item[0] != "NONE" for item in patch_slots))
             )
         )
         if has_weapon or patch_agent:
-            _draw_attachments(layout, context, weapon_target, armature)
+            _draw_attachments(
+                layout,
+                context,
+                eff_weapon,
+                armature,
+                has_weapon=has_weapon,
+                applied_patches=applied_patches,
+                patch_slots=patch_slots,
+            )
         if armature is not None:
             _draw_gloves(layout, context, armature)
-            _draw_animation(layout, context, armature)
+            _draw_animation(layout, context, armature, held_wkey=held_wkey)
             if is_fp:
                 _draw_pov(layout, context, armature)
                 _draw_pose(layout, context, armature)
             else:
                 _draw_pose(layout, context, armature)
         _draw_props(layout, context)
-        _draw_map(layout, context)
+        _draw_map(layout, context, scene_maps)
         _draw_studio(layout, context)
         _draw_tools(layout, context)
 

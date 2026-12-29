@@ -192,8 +192,13 @@ def _texture_jobs(values: dict) -> dict[str, str]:
 
 
 def _export_textures(session: Session, paths: list[str]) -> dict[str, Path]:
-    """Convert a finish's textures a few at a time; returns each shader value's file."""
+    """Convert a finish's textures in a single batched converter run; returns each shader value's file."""
     unique = list(dict.fromkeys(str(path) for path in paths))
+    if not unique:
+        return {}
+    batch = getattr(session, "textures_batch", None)
+    if callable(batch):
+        return batch(unique)
     with ThreadPoolExecutor(max_workers=EXPORT_WORKERS, thread_name_prefix="cs2rig-texture") as pool:
         return dict(zip(unique, pool.map(proc.carry(session.texture), unique)))
 
@@ -649,24 +654,34 @@ class FinishJob:
     def busy(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    @property
+    def active(self) -> bool:
+        return not self.cancelled and self._phase != "done"
+
     def wait(self) -> None:
         if self._thread is not None:
             self._thread.join()
 
     def _prepare(self) -> None:
-        values = self.session.finish_values(self.kit, self.body_material, self.seed, self.paint_wear)
-        self.missing = finish_mod.not_shown(values)
-        _store_missing(self.out_dir, self.missing)
-        jobs = _texture_jobs(values)
-        normal_path = values.get("g_tNormal")
-        spec = shaders.pearlescent(values)
-        pearl_mask_path = spec.mask if spec.enabled and spec.masked and spec.mask else ""
-        extra = ([normal_path] if normal_path else []) + ([pearl_mask_path] if pearl_mask_path else [])
-        exported = _export_textures(self.session, [values[shader] for shader in jobs.values()] + extra)
-        self._values = values
-        self._paths = {name: exported[values[shader]] for name, shader in jobs.items()}
-        self._normal = exported[str(normal_path)] if normal_path else None
-        self._pearl_mask = exported[str(pearl_mask_path)] if pearl_mask_path else None
+        try:
+            values = self.session.finish_values(self.kit, self.body_material, self.seed, self.paint_wear)
+            if self.cancelled:
+                return
+            self.missing = finish_mod.not_shown(values)
+            _store_missing(self.out_dir, self.missing)
+            jobs = _texture_jobs(values)
+            normal_path = values.get("g_tNormal")
+            spec = shaders.pearlescent(values)
+            pearl_mask_path = spec.mask if spec.enabled and spec.masked and spec.mask else ""
+            extra = ([normal_path] if normal_path else []) + ([pearl_mask_path] if pearl_mask_path else [])
+            exported = _export_textures(self.session, [values[shader] for shader in jobs.values()] + extra)
+            self._values = values
+            self._paths = {name: exported[values[shader]] for name, shader in jobs.items()}
+            self._normal = exported[str(normal_path)] if normal_path else None
+            self._pearl_mask = exported[str(pearl_mask_path)] if pearl_mask_path else None
+        finally:
+            if self.cancelled and self._files is None:
+                shutil.rmtree(self.out_dir, ignore_errors=True)
 
     def _prepare_pearl(self) -> None:
         """Resolve shader values and any pearlescence mask off the main thread for a cached finish."""
@@ -681,11 +696,15 @@ class FinishJob:
 
     def _compose(self) -> None:
         if self.cancelled:
-            return
-        self._files = _compose_values(self.kit, self._values, self._textures, self.paint_wear, self.out_dir, self._normal)
-        self._textures = {}
-        if self.cancelled:  # cancelled while composing: drop what was written
             shutil.rmtree(self.out_dir, ignore_errors=True)
+            return
+        try:
+            self._files = _compose_values(self.kit, self._values, self._textures, self.paint_wear, self.out_dir, self._normal)
+        finally:
+            self._textures = {}
+            if self.cancelled:  # cancelled while composing: drop what was written
+                self._files = None
+                shutil.rmtree(self.out_dir, ignore_errors=True)
 
     def _apply(self) -> None:
         target = self.target()
@@ -729,10 +748,10 @@ class FinishJob:
         """Move the job on from the main thread. True once the finish is on the weapon."""
         if self.busy:
             return False
-        if self._error is not None:
-            raise self._error
         if self.cancelled:
             return True
+        if self._error is not None:
+            raise self._error
         if self._phase == "prepare":
             self._read_textures()
             self._phase, self.stage = "compose", "Composing the finish"

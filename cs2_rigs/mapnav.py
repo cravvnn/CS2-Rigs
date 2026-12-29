@@ -26,6 +26,8 @@ EYE_HEIGHT = 1.65  # metres, for a plain camera teleported to a spawn or callout
 FLOOR_ABOVE = 0.25  # start the ray this far above the authored point
 FLOOR_BELOW = 50.0  # and look this far down for the floor
 
+_spots_cache: dict[str, tuple[tuple[int, int], list[nav_core.Spot]]] = {}
+
 
 def map_collections(scene: bpy.types.Scene) -> dict[str, bpy.types.Collection]:
     return {collection[MAP_NAME_PROP]: collection for collection in scene.collection.children_recursive if MAP_NAME_PROP in collection.keys()}
@@ -57,8 +59,18 @@ def spots_path(context: bpy.types.Context, name: str, collection: bpy.types.Coll
 def cached_spots(context: bpy.types.Context, name: str, collection: bpy.types.Collection | None = None) -> list[nav_core.Spot]:
     """The spots already read for a map in this scene. Never runs the converter."""
     for path in _cache_paths(context, name, collection):
-        if path.is_file():
-            return nav_core.load_spots(path)
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        key = str(path)
+        sig = (st.st_mtime_ns, st.st_size)
+        entry = _spots_cache.get(key)
+        if entry is not None and entry[0] == sig:
+            return entry[1]
+        spots = nav_core.load_spots(path)
+        _spots_cache[key] = (sig, spots)
+        return spots
     return []
 
 
@@ -87,6 +99,7 @@ def ensure_spots(session, name: str, collection: bpy.types.Collection | None = N
         return nav_core.load_spots(target) if target.is_file() else []
     try:
         nav_core.write_cache(target, spots, package, session.cache.game_version)
+        _spots_cache.pop(str(target), None)
     except OSError as exc:
         log_mod.logger.warning("could not store the map locations of %s: %s", name, exc)
     return spots

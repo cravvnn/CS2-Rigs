@@ -334,12 +334,31 @@ def _game_rest_matrix(glb_path: Path, node: str) -> Matrix:
     return to_blender @ game @ to_blender.inverted()
 
 
+_instance_owners: dict[str, int] = {}
+_instance_scan_len: int = -1
+
+
+def peek_instance_id(obj: bpy.types.Object | None) -> str:
+    """Read an imported object's id in O(1) without scanning bpy.data.objects."""
+    return str(obj.get(INSTANCE_PROP, "")) if obj is not None else ""
+
+
 def instance_id(obj: bpy.types.Object) -> str:
     """An imported object's id, made unique first: Shift+D copies it to the duplicate."""
-    value = obj.get(INSTANCE_PROP, "")
-    if not value or any(other is not obj and other.get(INSTANCE_PROP) == value for other in bpy.data.objects):
+    global _instance_scan_len
+    value = str(obj.get(INSTANCE_PROP, "") or "")
+    ptr = obj.as_pointer()
+    obj_count = len(bpy.data.objects)
+    if value and _instance_owners.get(value) == ptr and _instance_scan_len == obj_count:
+        return value
+    if not value or any(
+        other.library is None and other is not obj and other.get(INSTANCE_PROP) == value
+        for other in bpy.data.objects
+    ):
         value = uuid.uuid4().hex
         obj[INSTANCE_PROP] = value
+    _instance_owners[value] = ptr
+    _instance_scan_len = obj_count
     return value
 
 
@@ -364,14 +383,28 @@ def remove_weapon(target: bpy.types.Object) -> None:
     attachments_mod.remove_stat_trak(target)
     attachments_mod.remove_name_tag(target)
     key = root.get(WEAPON_KEY_PROP, "")
+    c4_owner = ""
     if key == "c4":
         from . import props as props_mod
 
+        c4_owner = peek_instance_id(root) or instance_id(root)
         props_mod.release_c4_targets(root)
-        props_mod.cleanup_c4_led(root)
+    group = [root, *root.children_recursive]
     collections = list(root.users_collection) if is_standalone_weapon(root) else []
-    for obj in [root, *root.children_recursive]:
+    meshes = {obj.data for obj in group if obj.type == "MESH" and obj.data is not None}
+    armatures = {obj.data for obj in group if obj.type == "ARMATURE" and obj.data is not None}
+    for obj in group:
         bpy.data.objects.remove(obj, do_unlink=True)
+    for mesh in meshes:
+        if mesh.users == 0:
+            bpy.data.meshes.remove(mesh)
+    for armature in armatures:
+        if armature.users == 0:
+            bpy.data.armatures.remove(armature)
+    if c4_owner:
+        from . import props as props_mod
+
+        props_mod.cleanup_c4_led(c4_owner)
     scene_roots = {scene.collection for scene in bpy.data.scenes}
     for collection in collections:
         if collection not in scene_roots and not collection.objects and not collection.children:

@@ -17,7 +17,7 @@ import math
 
 import bpy
 
-from . import importer
+from . import importer, weapon_rig
 from .core import clipdata
 from .core import nla as nla_core
 from .core.targets import held_weapon_root, is_viewmodel_arms
@@ -256,6 +256,7 @@ def clear(armature: bpy.types.Object, scene: bpy.types.Scene | None = None) -> i
             removed += 1
 
     scene = scene or bpy.context.scene
+    weapon_action = None
     if first_action is not None:
         anim = armature.animation_data or armature.animation_data_create()
         anim.action = first_action
@@ -283,6 +284,13 @@ def clear(armature: bpy.types.Object, scene: bpy.types.Scene | None = None) -> i
                 wanim.action_slot = chosen
         else:
             _rest_pose(weapon)
+    if weapon is not None and weapon_rig.has_rig(weapon):
+        has_weapon_clip = (
+            weapon_action is not None
+            if first_action is not None
+            else bool(weapon.animation_data and weapon.animation_data.action is not None)
+        )
+        weapon_rig.set_clip_mode(weapon, has_weapon_clip)
     return removed
 
 

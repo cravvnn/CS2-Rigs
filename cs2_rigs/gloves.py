@@ -187,10 +187,22 @@ def _belongs_to_weapon(obj, armature: bpy.types.Object) -> bool:
     return False
 
 
+def _mesh_coords_in_space(mesh: bpy.types.Mesh, matrix) -> np.ndarray:
+    """All vertex positions of `mesh` transformed by 4x4 `matrix`, as `(N, 3)` float64."""
+    count = len(mesh.vertices)
+    if count == 0:
+        return np.empty((0, 3), dtype=np.float64)
+    buf = np.empty(count * 3, dtype=np.float64)
+    mesh.vertices.foreach_get("co", buf)
+    coords = buf.reshape(count, 3)
+    mat = np.asarray(matrix, dtype=np.float64)
+    return coords @ mat[:3, :3].T + mat[:3, 3]
+
+
 def _body_arm_vertices(armature, glove, default):
-    """Rest-space points of the agent's visible arm meshes, with their mesh vertex."""
+    """Rest-space vertex arrays of the agent's visible arm meshes, paired with their object."""
     arm_inv = armature.matrix_world.inverted()
-    samples = []
+    meshes = []
     for obj in armature.children_recursive:
         if obj.type != "MESH" or obj is glove or obj is default:
             continue
@@ -199,10 +211,10 @@ def _body_arm_vertices(armature, glove, default):
         name = obj.name.lower()
         if "firstperson" in name or "defusekit" in name or _belongs_to_weapon(obj, armature):
             continue
-        to_arm = arm_inv @ obj.matrix_world
-        for vertex in obj.data.vertices:
-            samples.append((to_arm @ vertex.co, obj, vertex.index))
-    return samples
+        pts = _mesh_coords_in_space(obj.data, arm_inv @ obj.matrix_world)
+        if len(pts):
+            meshes.append((pts, obj))
+    return meshes
 
 
 def _vertex_weights(obj: bpy.types.Object, index: int) -> dict[str, float]:
@@ -265,60 +277,74 @@ def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dic
     if importer.is_viewmodel_arms(armature) or glove.type != "MESH":
         return {}
     default = _default_gloves(armature)
-    samples = _body_arm_vertices(armature, glove, default)
-    if len(samples) < 8:
+    body_meshes = _body_arm_vertices(armature, glove, default)
+    if sum(len(pts) for pts, _obj in body_meshes) < 8:
         return {}
     glove_to_arm = armature.matrix_world.inverted() @ glove.matrix_world
     arm_to_glove = glove.matrix_world.inverted() @ armature.matrix_world
     mesh = glove.data
+    glove_coords = _mesh_coords_in_space(mesh, glove_to_arm)
+    if len(glove_coords) < 20:
+        return {}
     result = {}
     for side in ("L", "R"):
         frame = _arm_frame(armature, side)
         if frame is None:
             continue
         elbow, axis, length, u, v = frame
+        elbow_np = np.asarray(elbow, dtype=np.float64)
+        axis_np = np.asarray(axis, dtype=np.float64)
+        u_np = np.asarray(u, dtype=np.float64)
+        v_np = np.asarray(v, dtype=np.float64)
         sign = 1.0 if side == "L" else -1.0
-        glove_side = []
-        for vertex in mesh.vertices:
-            co = glove_to_arm @ vertex.co
-            if co.x * sign < 0.05:
-                continue
-            rel = co - elbow
-            t = rel.dot(axis) / length
-            if t < 0.70 or t > 1.25:
-                continue
-            radial = rel - axis * rel.dot(axis)
-            a, b = radial.dot(u), radial.dot(v)
-            if math.hypot(a, b) > 0.12:
-                continue
-            glove_side.append((vertex.index, t, a, b))
-        if len(glove_side) < 20:
+
+        rel_g = glove_coords - elbow_np
+        proj_g = rel_g @ axis_np
+        t_g = proj_g / length
+        radial_g = rel_g - proj_g[:, None] * axis_np[None, :]
+        a_g = radial_g @ u_np
+        b_g = radial_g @ v_np
+        r_g = np.hypot(a_g, b_g)
+        g_mask = (glove_coords[:, 0] * sign >= 0.05) & (t_g >= 0.70) & (t_g <= 1.25) & (r_g <= 0.12)
+        g_indices = np.flatnonzero(g_mask)
+        if len(g_indices) < 20:
             continue
-        t_rim = min(item[1] for item in glove_side)
+        t_rim = float(np.min(t_g[g_indices]))
+
         arm_points = []
-        for co, obj, index in samples:
-            if co.x * sign < 0.05:
+        for pts, obj in body_meshes:
+            x_mask = pts[:, 0] * sign >= 0.05
+            if not x_mask.any():
                 continue
-            rel = co - elbow
-            t = rel.dot(axis) / length
-            if t < 0.75 or t > 1.08:
+            sub_idx = np.flatnonzero(x_mask)
+            sub_pts = pts[sub_idx]
+            rel_b = sub_pts - elbow_np
+            proj_b = rel_b @ axis_np
+            t_b = proj_b / length
+            t_mask = (t_b >= 0.75) & (t_b <= 1.08)
+            if not t_mask.any():
                 continue
-            radial = rel - axis * rel.dot(axis)
-            a, b = radial.dot(u), radial.dot(v)
-            if math.hypot(a, b) > 0.095:
+            sub_idx = sub_idx[t_mask]
+            rel_b = rel_b[t_mask]
+            proj_b = proj_b[t_mask]
+            t_b = t_b[t_mask]
+            radial_b = rel_b - proj_b[:, None] * axis_np[None, :]
+            a_b = radial_b @ u_np
+            b_b = radial_b @ v_np
+            r_mask = np.hypot(a_b, b_b) <= 0.095
+            if not r_mask.any():
                 continue
-            arm_points.append((t, a, b, _vertex_weights(obj, index)))
+            for idx, t_val, a_val, b_val in zip(sub_idx[r_mask], t_b[r_mask], a_b[r_mask], b_b[r_mask]):
+                arm_points.append((float(t_val), float(a_val), float(b_val), _vertex_weights(obj, int(idx))))
         if len(arm_points) < 6:
             continue
         t_arm_end = max(item[0] for item in arm_points)
         if t_arm_end >= 0.99:
             continue  # the arm reaches the wrist inside the glove: the cuff is already filled
         wrist_points = [item for item in arm_points if item[0] >= t_arm_end - 0.07]
-        profile_points = [
-            (t, a, b)
-            for _index, t, a, b in glove_side
-            if t <= max(t_rim + 0.03, t_arm_end + 0.015)
-        ]
+        prof_cutoff = max(t_rim + 0.03, t_arm_end + 0.015)
+        prof_idx = g_indices[t_g[g_indices] <= prof_cutoff]
+        profile_points = np.column_stack((t_g[prof_idx], a_g[prof_idx], b_g[prof_idx]))
         fit = gloves_mod.cuff_profile_fit(
             [(t, a, b) for t, a, b, _weights in wrist_points],
             profile_points,
@@ -341,14 +367,13 @@ def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dic
                 groups[name] = group
             return group
 
-        for index, t, a, b in glove_side:
+        for raw_index in g_indices:
+            index = int(raw_index)
+            t = float(t_g[index])
+            r0 = float(r_g[index])
             vertex = mesh.vertices[index]
-            co = glove_to_arm @ vertex.co
-            rel = co - elbow
-            radial = rel - axis * rel.dot(axis)
-            r0 = radial.length
             if r0 > 1e-6:
-                theta = math.atan2(radial.dot(v), radial.dot(u))
+                theta = math.atan2(float(b_g[index]), float(a_g[index]))
                 geometry = _smooth_weight(t, t_full, t_fade)
                 scale = 1.0 + (fit.scale_at(theta) - 1.0) * geometry
                 r1 = r0 * scale
@@ -366,7 +391,9 @@ def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dic
                         soft_length = target + soft * math.log1p(math.exp(x))
                     r2 = r1 + (soft_length - r1) * clearance_weight
                 if abs(r2 - r0) > 1e-9:
-                    vertex.co = arm_to_glove @ (co + radial * ((r2 - r0) / r0))
+                    co_vec = Vector(glove_coords[index])
+                    rad_vec = Vector(radial_g[index])
+                    vertex.co = arm_to_glove @ (co_vec + rad_vec * ((r2 - r0) / r0))
             weight = _smooth_weight(t, t_weight_full, t_weight_fade) if target_weights else 0.0
             if weight > 1e-4:
                 old_weights = {
@@ -507,6 +534,10 @@ class GloveJob:
     def busy(self) -> bool:
         return self._thread.is_alive()
 
+    @property
+    def active(self) -> bool:
+        return not self.cancelled and self._phase != "done"
+
     def wait(self) -> None:
         self._thread.join()
 
@@ -529,11 +560,16 @@ class GloveJob:
                 pending[(values[name], name in raw_names)] = None  # each texture converted once for both hands
         exported: dict[tuple[str, bool], Path] = {}
         if pending:
-            with ThreadPoolExecutor(max_workers=EXPORT_WORKERS, thread_name_prefix="cs2rig-texture") as pool:
-                convert = proc.carry(self.session.texture)
-                futures = {key: pool.submit(convert, key[0], raw=key[1]) for key in pending}
-                for key, future in futures.items():
-                    exported[key] = future.result()
+            decoded_paths = [path for path, raw in pending if not raw]
+            raw_paths = [path for path, raw in pending if raw]
+            if decoded_paths and not self.cancelled:
+                for path, out_path in self.session.textures_batch(decoded_paths, raw=False).items():
+                    exported[(path, False)] = out_path
+            if raw_paths and not self.cancelled:
+                for path, out_path in self.session.textures_batch(raw_paths, raw=True).items():
+                    exported[(path, True)] = out_path
+        if self.cancelled:
+            return
         for left, values in values_by_hand.items():
             raw_names = gloves_mod.raw_texture_names(values)
             self._paths[left] = (values, {name: (exported[(values[name], name in raw_names)], name in raw_names) for name in gloves_mod.texture_names(values)})
@@ -548,8 +584,13 @@ class GloveJob:
         self._paths = {}
 
     def _compose(self) -> None:
-        _compose_and_save(self.session, self.kit, self.wear, self.seed, self._work, should_stop=lambda: self.cancelled)
-        self._work = {}
+        try:
+            _compose_and_save(self.session, self.kit, self.wear, self.seed, self._work, should_stop=lambda: self.cancelled)
+        finally:
+            self._work = {}
+            if self.cancelled:
+                for folder in list(self._out_dirs):
+                    shutil.rmtree(folder, ignore_errors=True)
 
     def step(self, context: bpy.types.Context) -> bool:
         """Move the job on from the main thread. True once the gloves are on."""

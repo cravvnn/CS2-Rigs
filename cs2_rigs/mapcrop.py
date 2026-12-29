@@ -43,10 +43,11 @@ only keep extra faces, never drop one that is inside.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import bmesh
 import bpy
+import numpy as np
 from mathutils import Vector
 
 from .core import mapcrop as crop_core
@@ -71,7 +72,9 @@ class _LiveSession:
     scene_name: str
     map_name: str
     radius: float
-    meshes: list[tuple[bpy.types.Object, crop_core.AABB, int]]
+    mesh_objs: list[bpy.types.Object]
+    mesh_aabbs: np.ndarray  # (N, 6) float32: [min_x, min_y, min_z, max_x, max_y, max_z]
+    mesh_faces: np.ndarray  # (N,) int32
     lights: list[tuple[bpy.types.Object, str, tuple[float, float, float]]]
     total_objects: int
     total_triangles: int
@@ -143,9 +146,37 @@ def crop_state(context: bpy.types.Context, map_name: str) -> crop_core.CropState
     if crop_collection(scene, map_name) is None:
         # The collection went away behind our back: forget the stale state.
         del states[map_name]
-        _write_states(scene, states)
+        try:
+            _write_states(scene, states)
+        except AttributeError:
+            pass
         return None
+    if state.is_live and not is_live_active(context, map_name):
+        return replace(state, mode=crop_core.MODE_CROP)
     return state
+
+
+def reconcile_live_state(scene: bpy.types.Scene) -> int:
+    """Downgrade any persisted Live View state whose streaming timer is no longer running."""
+    if scene is None:
+        return 0
+    states = _read_states(scene)
+    changed = 0
+    for map_name, state in list(states.items()):
+        crop = crop_collection(scene, map_name)
+        if crop is None:
+            del states[map_name]
+            changed += 1
+            continue
+        active = _live_session is not None and _live_session.scene_name == scene.name and _live_session.map_name == map_name
+        if state.is_live and not active:
+            downgraded = replace(state, mode=crop_core.MODE_CROP)
+            states[map_name] = downgraded
+            crop[CROP_STATE_PROP] = downgraded.to_json()
+            changed += 1
+    if changed:
+        _write_states(scene, states)
+    return changed
 
 
 def cropped_maps(context: bpy.types.Context) -> dict[str, crop_core.CropState]:
@@ -456,7 +487,9 @@ def start_live_crop(
 
     radius = crop_core.clamp_radius(radius)
     skipped = _skipped_objects(scene, collection)
-    meshes: list[tuple[bpy.types.Object, crop_core.AABB, int]] = []
+    mesh_objs: list[bpy.types.Object] = []
+    mesh_aabb_rows: list[tuple[float, float, float, float, float, float]] = []
+    mesh_face_counts: list[int] = []
     lights_index: list[tuple[bpy.types.Object, str, tuple[float, float, float]]] = []
     total_objects = 0
     total_triangles = 0
@@ -469,11 +502,21 @@ def start_live_crop(
             faces = len(obj.data.polygons)
             total_triangles += faces
             if not obj.hide_viewport:
-                meshes.append((obj, _world_bounds(obj), faces))
+                box = _world_bounds(obj)
+                mesh_objs.append(obj)
+                mesh_aabb_rows.append((*box.minimum, *box.maximum))
+                mesh_face_counts.append(faces)
         elif obj.type == "LIGHT" and obj.data is not None:
             total_lights += 1
             pos = obj.matrix_world.translation
             lights_index.append((obj, str(obj.data.type), (float(pos.x), float(pos.y), float(pos.z))))
+
+    mesh_aabbs = (
+        np.asarray(mesh_aabb_rows, dtype=np.float32)
+        if mesh_aabb_rows
+        else np.empty((0, 6), dtype=np.float32)
+    )
+    mesh_faces = np.asarray(mesh_face_counts, dtype=np.int32)
 
     crop = _make_crop_collection(scene, map_name)
     lights = _make_lights_collection(crop, map_name)
@@ -496,7 +539,9 @@ def start_live_crop(
             scene_name=scene.name,
             map_name=map_name,
             radius=radius,
-            meshes=meshes,
+            mesh_objs=mesh_objs,
+            mesh_aabbs=mesh_aabbs,
+            mesh_faces=mesh_faces,
             lights=lights_index,
             total_objects=total_objects,
             total_triangles=total_triangles,
@@ -556,12 +601,18 @@ def update_live_crop(
     if not force and not crop_core.live_needs_update(session.last_center, centre_tuple, session.last_radius, new_radius):
         return False
 
-    wanted_meshes: set[bpy.types.Object] = set()
-    kept_triangles = 0
-    for obj, box, faces in session.meshes:
-        if crop_core.aabb_intersects_sphere(box, centre_tuple, new_radius):
-            wanted_meshes.add(obj)
-            kept_triangles += faces
+    if session.mesh_objs:
+        centre_arr = np.asarray(centre_tuple, dtype=np.float32)
+        clamped = np.clip(centre_arr, session.mesh_aabbs[:, :3], session.mesh_aabbs[:, 3:])
+        diff = centre_arr - clamped
+        dist_sq = np.einsum("ij,ij->i", diff, diff)
+        r = max(0.0, float(new_radius))
+        hit_indices = np.flatnonzero(dist_sq <= np.float32(r * r))
+        wanted_meshes: set[bpy.types.Object] = {session.mesh_objs[i] for i in hit_indices}
+        kept_triangles = int(session.mesh_faces[hit_indices].sum())
+    else:
+        wanted_meshes = set()
+        kept_triangles = 0
 
     to_add = wanted_meshes - session.linked_meshes
     to_remove = session.linked_meshes - wanted_meshes
@@ -765,8 +816,10 @@ def _cut_object(obj: bpy.types.Object, volume: crop_core.AABB) -> tuple[bpy.type
     it is `(None, True)` and nothing should be kept.
     """
     source = obj.data
-    mesh = source.copy()
-    mesh.name = f"{source.name}{CROP_PROXY_SUFFIX}"
+    n_polys = len(source.polygons)
+    if n_polys == 0:
+        return None, False
+
     inverse = obj.matrix_world.inverted_safe()
     corners = [
         inverse @ Vector((x, y, z))
@@ -776,26 +829,47 @@ def _cut_object(obj: bpy.types.Object, volume: crop_core.AABB) -> tuple[bpy.type
     ]
     local = crop_core.AABB.from_points(corners).expanded(FACE_MARGIN)
 
+    n_verts = len(source.vertices)
+    n_loops = len(source.loops)
+    coords = np.empty(n_verts * 3, dtype=np.float32)
+    source.vertices.foreach_get("co", coords)
+    coords = coords.reshape(n_verts, 3)
+
+    loop_verts = np.empty(n_loops, dtype=np.int32)
+    source.loops.foreach_get("vertex_index", loop_verts)
+    loop_coords = coords[loop_verts]
+
+    loop_totals = np.empty(n_polys, dtype=np.int32)
+    source.polygons.foreach_get("loop_total", loop_totals)
+    if n_loops == n_polys * 3 and bool(np.all(loop_totals == 3)):
+        tri_coords = loop_coords.reshape(n_polys, 3, 3)
+        face_low = tri_coords.min(axis=1)
+        face_high = tri_coords.max(axis=1)
+    else:
+        loop_starts = np.empty(n_polys, dtype=np.int32)
+        source.polygons.foreach_get("loop_start", loop_starts)
+        face_low = np.minimum.reduceat(loop_coords, loop_starts, axis=0)
+        face_high = np.maximum.reduceat(loop_coords, loop_starts, axis=0)
+
+    local_min = np.asarray(local.minimum, dtype=np.float64)
+    local_max = np.asarray(local.maximum, dtype=np.float64)
+    keep = np.all((face_low <= local_max) & (face_high >= local_min), axis=1)
+    doomed_indices = np.flatnonzero(~keep)
+
+    if doomed_indices.size == 0:
+        return None, False
+    if doomed_indices.size == n_polys:
+        return None, True
+
+    mesh = source.copy()
+    mesh.name = f"{source.name}{CROP_PROXY_SUFFIX}"
     bm = bmesh.new()
     bm.from_mesh(mesh)
     bm.faces.ensure_lookup_table()
-    doomed = []
-    for face in bm.faces:
-        low = [min(vert.co[axis] for vert in face.verts) for axis in range(3)]
-        high = [max(vert.co[axis] for vert in face.verts) for axis in range(3)]
-        if not all(low[axis] <= local.maximum[axis] and high[axis] >= local.minimum[axis] for axis in range(3)):
-            doomed.append(face)
-    if not doomed:
-        bm.free()
-        bpy.data.meshes.remove(mesh)
-        return None, False
+    doomed = [bm.faces[int(idx)] for idx in doomed_indices]
     bmesh.ops.delete(bm, geom=doomed, context="FACES")
-    empty = not bm.faces
     bm.to_mesh(mesh)
     bm.free()
-    if empty:
-        bpy.data.meshes.remove(mesh)
-        return None, True
 
     proxy = bpy.data.objects.new(f"{obj.name}{CROP_PROXY_SUFFIX}", mesh)
     proxy.matrix_world = obj.matrix_world.copy()

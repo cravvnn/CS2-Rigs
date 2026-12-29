@@ -18,6 +18,7 @@ inline sticker pipeline:
 from __future__ import annotations
 
 import math
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import bpy
@@ -172,9 +173,37 @@ def _store_applied(target: bpy.types.Object, items: list[AppliedSticker]) -> Non
         del root[STICKERS_PROP]
 
 
+def _export_textures_parallel(session: Session, requests: list[tuple[str, bool]]) -> dict[tuple[str, bool], Path]:
+    """Export unique (vtex_path, raw) textures, using session.textures_batch when available."""
+    unique = list(dict.fromkeys((path, bool(raw)) for path, raw in requests if path))
+    if not unique:
+        return {}
+    if hasattr(session, "textures_batch"):
+        results: dict[tuple[str, bool], Path] = {}
+        decoded = [path for path, raw in unique if not raw]
+        raw_paths = [path for path, raw in unique if raw]
+        if decoded:
+            for path, out_path in session.textures_batch(decoded, raw=False).items():
+                results[(path, False)] = out_path
+        if raw_paths:
+            for path, out_path in session.textures_batch(raw_paths, raw=True).items():
+                results[(path, True)] = out_path
+        return results
+    if len(unique) == 1:
+        path, raw = unique[0]
+        return {(path, raw): session.texture(path, raw=raw)}
+    results: dict[tuple[str, bool], Path] = {}
+    with ThreadPoolExecutor(max_workers=min(4, len(unique))) as pool:
+        futures = {pool.submit(session.texture, path, raw=raw): (path, raw) for path, raw in unique}
+        for future, key in futures.items():
+            results[key] = future.result()
+    return results
+
+
 def strip_sticker_materials(target: bpy.types.Object) -> None:
     """Unwrap sticker-layered materials back to their underlying stock/painted materials."""
     removed_groups: list[bpy.types.NodeTree] = []
+    seen_groups: set[int] = set()
     for obj in importer.weapon_objects(target):
         if obj.type != "MESH":
             continue
@@ -187,8 +216,15 @@ def strip_sticker_materials(target: bpy.types.Object) -> None:
                 continue
             if mat.node_tree is not None:
                 for node in mat.node_tree.nodes:
-                    if node.type == "GROUP" and node.node_tree is not None and node.node_tree.name.startswith(STICKER_GROUP_PREFIX):
-                        removed_groups.append(node.node_tree)
+                    if (
+                        node.type == "GROUP"
+                        and node.node_tree is not None
+                        and node.node_tree.name.startswith(STICKER_GROUP_PREFIX)
+                    ):
+                        ptr = node.node_tree.as_pointer()
+                        if ptr not in seen_groups:
+                            seen_groups.add(ptr)
+                            removed_groups.append(node.node_tree)
             slot.material = base
             if mat.users == 0:
                 bpy.data.materials.remove(mat)
@@ -597,7 +633,6 @@ def build_sticker_layer_nodegroup(
     # 6. Automatic PBR Color Fitting (g_bAutomaticPBRColorFittingSticker0)
     # ------------------------------------------------------------------
     def fit_albedo(albedo_socket, metallic, tint, tint_sat, boost, legacy, automatic):
-        tinted = mix_color((1.0, 1.0, 1.0, 1.0), (tint[0], tint[1], tint[2], 1.0), metallic)
         if not automatic:
             if not is_metallic:
                 return albedo_socket
@@ -607,6 +642,29 @@ def build_sticker_layer_nodegroup(
             if legacy:
                 result = vscale(result, boost)
             return result
+        pure_dielectric = (
+            isinstance(metallic, float)
+            and metallic == 0.0
+            and tint == (1.0, 1.0, 1.0)
+            and boost == 1.0
+            and not legacy
+        )
+        if pure_dielectric:
+            direction = vscale(vmath("NORMALIZE", vmath("MAXIMUM", albedo_socket, 0.0003)), 1.06)
+            l_dir = luma_of(direction)
+            dark_l = luma_of(clamp_vector(albedo_socket))
+            src_xyz = separate_xyz(albedo_socket)
+            maximum = math_node("MAXIMUM", math_node("MAXIMUM", src_xyz["X"], src_xyz["Y"]), src_xyz["Z"])
+            exponent = math_node("POWER", maximum, stickers_mod.ALBEDO_LEVELS[1], clamp=True)
+            base_x = stickers_mod.ALBEDO_LEVELS[0]
+            lz = stickers_mod.ALBEDO_LEVELS[2]
+            k1 = math_node("DIVIDE", base_x * stickers_mod.BASE_GAIN, l_dir)
+            term1 = vscale(direction, k1)
+            term2 = vscale(direction, mix_float(base_x, lz, exponent))
+            fit = vmath("MAXIMUM", term1, term2)
+            weight = math_node("POWER", map_smoothstep(dark_l, 0.0003, base_x), 0.5)
+            return mix_color(splat(base_x), fit, weight)
+        tinted = mix_color((1.0, 1.0, 1.0, 1.0), (tint[0], tint[1], tint[2], 1.0), metallic)
         sat_fac = math_node("MULTIPLY", metallic, float(tint_sat)) if not isinstance(metallic, float) else metallic * float(tint_sat)
         if legacy:
             gray = splat(luma_of(albedo_socket))
@@ -776,7 +834,17 @@ def build_sticker_layer_nodegroup(
         flake_b, _ = glitter_flakes(glitter_sample(uv_b, "Linear"))
         spark = vmath("MAXIMUM", flake_a, flake_b)
         # Glitter emission = spark * fitted dielectric albedo * sfxBoost * (1 - sfx.A)
-        glitter_base = fit_albedo(albedo_raw, 0.0, (1.0, 1.0, 1.0), 0.0, 1.0, False, automatic_pbr)
+        if (
+            metal_factor_socket is None
+            and float(metal_factor) == 0.0
+            and color_tint == (1.0, 1.0, 1.0)
+            and color_boost == 1.0
+            and not legacy_tint
+            and not is_metallic
+        ):
+            glitter_base = fitted_albedo
+        else:
+            glitter_base = fit_albedo(albedo_raw, 0.0, (1.0, 1.0, 1.0), 0.0, 1.0, False, automatic_pbr)
         glitter_emission = vscale(vscale(vmath("MULTIPLY", spark, glitter_base), sfx_boost), glitter_amount)
         # CS2 nudges the surface normal xy by the facet normal (0.04 * glitter coverage).
         glint_xyz = separate_xyz(glint_n)
@@ -908,35 +976,53 @@ def _rebuild_body_stickers(
     if remap:
         items = stickers_mod.remap_stickers_for_body(items, defaults)
 
+    sorted_items = sorted(items, key=lambda s: s.slot)
+    item_specs: list[tuple[AppliedSticker, dict]] = []
+    tex_requests: list[tuple[str, bool]] = [(SCRATCHES_VTEX, True)]
+    if defaults.weapon_inputs:
+        tex_requests.append((defaults.weapon_inputs, True))
+    for item in sorted_items:
+        vmat_path = f"stickers/{item.material}.vmat"
+        spec = stickers_mod.sticker_material_spec(session.material(vmat_path), item.material, item.label or item.kit_name)
+        if not spec["albedo"]:
+            raise RuntimeError(f"Sticker '{item.label or item.material}' has no albedo texture.")
+        item_specs.append((item, spec))
+        tex_requests.append((spec["albedo"], False))
+        tex_requests.append((spec["normal_roughness"], True))
+        if spec["is_holo"] or spec["is_lenticular"] or spec["is_glitter"] or spec["foil_uses_glitter_mask"]:
+            tex_requests.append((spec["sfx_mask"], True))
+        if spec["is_holo"] or spec["is_lenticular"]:
+            tex_requests.append((spec["holo_spectrum"], False))
+        if spec["is_glitter"]:
+            tex_requests.append((spec["glitter_normal"], True))
+
+    exported = _export_textures_parallel(session, tex_requests)
+
     wep_inputs_img = (
-        _load_image_packed(session.texture(defaults.weapon_inputs, raw=True), colorspace="Non-Color", channel_packed=True)
+        _load_image_packed(exported[(defaults.weapon_inputs, True)], colorspace="Non-Color", channel_packed=True)
         if defaults.weapon_inputs
         else None
     )
-    scratches_img = _load_image_packed(session.texture(SCRATCHES_VTEX, raw=True), colorspace="Non-Color", channel_packed=True)
+    scratches_img = _load_image_packed(exported[(SCRATCHES_VTEX, True)], colorspace="Non-Color", channel_packed=True)
 
     uv0_name = _uv0_name(body)
     uv1_name = _uv1_name(body)
 
     prepared = []
     updated_items: list[AppliedSticker] = []
-    for item in sorted(items, key=lambda s: s.slot):
-        vmat_path = f"stickers/{item.material}.vmat"
-        spec = stickers_mod.sticker_material_spec(session.material(vmat_path), item.material, item.label or item.kit_name)
-        if not spec["albedo"]:
-            raise RuntimeError(f"Sticker '{item.label or item.material}' has no albedo texture.")
-        alb_img = _load_image_packed(session.texture(spec["albedo"], raw=False), colorspace="sRGB", channel_packed=True)
+    for item, spec in item_specs:
+        alb_img = _load_image_packed(exported[(spec["albedo"], False)], colorspace="sRGB", channel_packed=True)
         # Raw RGBA: RG = HemiOct tangent normal, B = roughness, A = self-illum mask.
-        nrm_img = _load_image_packed(session.texture(spec["normal_roughness"], raw=True), colorspace="Non-Color", channel_packed=True)
+        nrm_img = _load_image_packed(exported[(spec["normal_roughness"], True)], colorspace="Non-Color", channel_packed=True)
         sfx_img = None
         holo_img = None
         glitter_img = None
         if spec["is_holo"] or spec["is_lenticular"] or spec["is_glitter"] or spec["foil_uses_glitter_mask"]:
-            sfx_img = _load_image_packed(session.texture(spec["sfx_mask"], raw=True), colorspace="Non-Color", channel_packed=True)
+            sfx_img = _load_image_packed(exported[(spec["sfx_mask"], True)], colorspace="Non-Color", channel_packed=True)
         if spec["is_holo"] or spec["is_lenticular"]:
-            holo_img = _load_image_packed(session.texture(spec["holo_spectrum"], raw=False), colorspace="sRGB", channel_packed=True)
+            holo_img = _load_image_packed(exported[(spec["holo_spectrum"], False)], colorspace="sRGB", channel_packed=True)
         if spec["is_glitter"]:
-            glitter_img = _load_image_packed(session.texture(spec["glitter_normal"], raw=True), colorspace="Non-Color", channel_packed=True)
+            glitter_img = _load_image_packed(exported[(spec["glitter_normal"], True)], colorspace="Non-Color", channel_packed=True)
 
         own_def = defaults.slots.get(item.slot)
         anchor_idx = stickers_mod.anchor_slot(defaults, item.slot)
@@ -966,6 +1052,7 @@ def _rebuild_body_stickers(
     if gap_slot is not None:
         slot_targets.append((gap_slot, True))
 
+    group_cache: dict[tuple[str, bool], bpy.types.ShaderNodeTree] = {}
     for mat_slot, is_gap in slot_targets:
         base_mat = mat_slot.material
         wrapped = base_mat.copy()
@@ -1000,29 +1087,39 @@ def _rebuild_body_stickers(
 
         base_x = bsdf.location.x - 200 * len(prepared) - 100
         for idx_p, (item, spec, alb_img, nrm_img, sfx_img, holo_img, glitter_img, off, sc, rot) in enumerate(prepared):
-            ng = build_sticker_layer_nodegroup(
-                name=f"{STICKER_GROUP_PREFIX}_{body.name}_S{item.slot}_{'gap' if is_gap else 'body'}",
-                spec=spec,
-                albedo_img=alb_img,
-                nrm_rough_img=nrm_img,
-                scratches_img=scratches_img,
-                wep_inputs_img=wep_inputs_img,
-                sfx_mask_img=sfx_img,
-                holo_spec_img=holo_img,
-                glitter_normal_img=glitter_img,
-                offset=off,
-                scale=sc,
-                rotation_turns=rot,
-                wear=item.wear,
-                uv0_name=uv0_name,
-                uv1_name=uv1_name,
-                is_gap_mat=is_gap,
-            )
+            uses_wep_inputs = wep_inputs_img is not None and not is_gap
+            cache_key = (item.material, uses_wep_inputs)
+            ng = group_cache.get(cache_key)
+            if ng is None:
+                ng = build_sticker_layer_nodegroup(
+                    name=f"{STICKER_GROUP_PREFIX}_{body.name}_S{item.slot}_{'gap' if is_gap else 'body'}",
+                    spec=spec,
+                    albedo_img=alb_img,
+                    nrm_rough_img=nrm_img,
+                    scratches_img=scratches_img,
+                    wep_inputs_img=wep_inputs_img,
+                    sfx_mask_img=sfx_img,
+                    holo_spec_img=holo_img,
+                    glitter_normal_img=glitter_img,
+                    offset=off,
+                    scale=sc,
+                    rotation_turns=rot,
+                    wear=item.wear,
+                    uv0_name=uv0_name,
+                    uv1_name=uv1_name,
+                    is_gap_mat=is_gap,
+                )
+                group_cache[cache_key] = ng
             gnode = tree.nodes.new("ShaderNodeGroup")
             gnode.node_tree = ng
             gnode.label = f"Sticker Slot {item.slot + 1}: {item.label or item.material.rsplit('/', 1)[-1]}"
             gnode.location = (base_x + idx_p * 200, bsdf.location.y)
             gnode[STICKER_SLOT_PROP] = item.slot
+            gnode.inputs["Offset X"].default_value = float(off[0])
+            gnode.inputs["Offset Y"].default_value = float(off[1])
+            gnode.inputs["Scale"].default_value = float(sc)
+            gnode.inputs["Rotation Turns"].default_value = float(rot)
+            gnode.inputs["Wear"].default_value = float(item.wear)
 
             if cur_color is not None:
                 tree.links.new(cur_color, gnode.inputs["Base Color"])
@@ -1100,6 +1197,40 @@ def _rebuild_body_stickers(
             tree.links.new(cur_alpha, bsdf.inputs["Alpha"])
 
     return updated_items
+
+
+def apply_stickers_batch(
+    session: Session,
+    target: bpy.types.Object,
+    specs: list[AppliedSticker],
+    *,
+    replace_all: bool = True,
+) -> list[AppliedSticker]:
+    """Apply multiple stickers in a single material/node-group rebuild."""
+    by_slot: dict[int, AppliedSticker] = {}
+    if not replace_all:
+        for existing in applied_stickers(target):
+            by_slot[existing.slot] = existing
+    for item in specs:
+        if not (0 <= item.slot < MAX_SLOTS):
+            raise RuntimeError(f"Sticker slot must be between 1 and {MAX_SLOTS}.")
+        by_slot[item.slot] = AppliedSticker(
+            slot=item.slot,
+            material=item.material,
+            kit_name=item.kit_name,
+            label=item.label,
+            schema=item.schema,
+            wear=max(0.0, min(1.0, float(item.wear))),
+            offset=item.offset,
+            scale=item.scale,
+            rotation_deg=item.rotation_deg,
+        )
+    if not by_slot:
+        clear_stickers(target)
+        return []
+    rebuilt = _rebuild_body_stickers(session, target, list(by_slot.values()), remap=False)
+    _store_applied(target, rebuilt)
+    return rebuilt
 
 
 def apply_sticker(
@@ -1256,6 +1387,7 @@ def reset_slot_transform(session: Session, target: bpy.types.Object, slot: int) 
 def clear_slab_sticker(objects) -> None:
     """Unwrap any sticker layer applied to a Sticker Slab charm's display case material."""
     removed_groups: list[bpy.types.NodeTree] = []
+    seen_groups: set[int] = set()
     for obj in objects:
         if obj.type != "MESH":
             continue
@@ -1273,7 +1405,10 @@ def clear_slab_sticker(objects) -> None:
                         and node.node_tree is not None
                         and node.node_tree.name.startswith(STICKER_GROUP_PREFIX)
                     ):
-                        removed_groups.append(node.node_tree)
+                        ptr = node.node_tree.as_pointer()
+                        if ptr not in seen_groups:
+                            seen_groups.add(ptr)
+                            removed_groups.append(node.node_tree)
             slot.material = base
             if mat.users == 0:
                 bpy.data.materials.remove(mat)
@@ -1322,26 +1457,42 @@ def apply_slab_sticker(
     spec = stickers_mod.sticker_material_spec(session.material(kit.vmat_path), kit.material, kit.label)
     if not spec["albedo"]:
         return False
-    alb_img = _load_image_packed(session.texture(spec["albedo"], raw=False), colorspace="sRGB", channel_packed=True)
-    nrm_img = _load_image_packed(session.texture(spec["normal_roughness"], raw=True), colorspace="Non-Color", channel_packed=True)
-    scratches_img = _load_image_packed(session.texture(SCRATCHES_VTEX, raw=True), colorspace="Non-Color", channel_packed=True)
+    tex_requests: list[tuple[str, bool]] = [
+        (spec["albedo"], False),
+        (spec["normal_roughness"], True),
+        (SCRATCHES_VTEX, True),
+    ]
+    if defaults.weapon_inputs:
+        tex_requests.append((defaults.weapon_inputs, True))
+    needs_sfx = spec["is_holo"] or spec["is_lenticular"] or spec["is_glitter"] or spec["foil_uses_glitter_mask"]
+    needs_holo = spec["is_holo"] or spec["is_lenticular"]
+    if needs_sfx:
+        tex_requests.append((spec["sfx_mask"], True))
+    if needs_holo:
+        tex_requests.append((spec["holo_spectrum"], False))
+    if spec["is_glitter"]:
+        tex_requests.append((spec["glitter_normal"], True))
+    exported = _export_textures_parallel(session, tex_requests)
+    alb_img = _load_image_packed(exported[(spec["albedo"], False)], colorspace="sRGB", channel_packed=True)
+    nrm_img = _load_image_packed(exported[(spec["normal_roughness"], True)], colorspace="Non-Color", channel_packed=True)
+    scratches_img = _load_image_packed(exported[(SCRATCHES_VTEX, True)], colorspace="Non-Color", channel_packed=True)
     wep_inputs_img = (
-        _load_image_packed(session.texture(defaults.weapon_inputs, raw=True), colorspace="Non-Color", channel_packed=True)
+        _load_image_packed(exported[(defaults.weapon_inputs, True)], colorspace="Non-Color", channel_packed=True)
         if defaults.weapon_inputs
         else None
     )
     sfx_img = (
-        _load_image_packed(session.texture(spec["sfx_mask"], raw=True), colorspace="Non-Color", channel_packed=True)
-        if (spec["is_holo"] or spec["is_lenticular"] or spec["is_glitter"] or spec["foil_uses_glitter_mask"])
+        _load_image_packed(exported[(spec["sfx_mask"], True)], colorspace="Non-Color", channel_packed=True)
+        if needs_sfx
         else None
     )
     holo_img = (
-        _load_image_packed(session.texture(spec["holo_spectrum"], raw=False), colorspace="sRGB", channel_packed=True)
-        if (spec["is_holo"] or spec["is_lenticular"])
+        _load_image_packed(exported[(spec["holo_spectrum"], False)], colorspace="sRGB", channel_packed=True)
+        if needs_holo
         else None
     )
     glitter_img = (
-        _load_image_packed(session.texture(spec["glitter_normal"], raw=True), colorspace="Non-Color", channel_packed=True)
+        _load_image_packed(exported[(spec["glitter_normal"], True)], colorspace="Non-Color", channel_packed=True)
         if spec["is_glitter"]
         else None
     )

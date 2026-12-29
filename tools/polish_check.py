@@ -390,7 +390,7 @@ saved = loadouts.capture_preset(context, session, "PHANTOM FULL")
 loadouts.preset_store().save(saved)
 assert saved.charm is not None and saved.charm.scale == 1.35, saved.charm
 assert saved.stattrak == 1337 and saved.nametag == "PHANTOM"
-assert saved.holstered == (loadouts_core.PresetHolstered(key="awp", slot="primary"),)
+assert [(h.key, h.slot) for h in saved.holstered] == [("awp", "primary")], saved.holstered
 assert len(saved.patches) == 1 and saved.patches[0].name == "patch_banana"
 print("POLISH preset saved:", saved.name)
 

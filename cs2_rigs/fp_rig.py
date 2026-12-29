@@ -475,6 +475,8 @@ def set_clip_mode(ob, clip) -> None:
     cannot be pulled away from the clip's own pose. Their state is kept, so Rig
     Mode hands them back.
     """
+    if ob is None or not has_rig(ob):
+        return
     if not clip:
         _refresh_follows(ob)
     for pose_bone in ob.pose.bones:

@@ -13,6 +13,7 @@ import math
 import uuid
 
 import bpy
+import numpy as np
 from mathutils import Euler, Matrix, Vector
 
 from . import importer
@@ -88,7 +89,11 @@ def prop_root(target) -> bpy.types.Object | None:
 
 
 def prop_roots() -> list[bpy.types.Object]:
-    return [obj for obj in bpy.data.objects if obj.get(PROP_ROOT_PROP) and obj.get(ROLE_PROP) == PROP_ROLE]
+    return [
+        obj
+        for obj in bpy.data.objects
+        if obj.library is None and obj.get(PROP_ROOT_PROP) and obj.get(ROLE_PROP) == PROP_ROLE
+    ]
 
 
 def find_prop(context: bpy.types.Context) -> bpy.types.Object | None:
@@ -825,8 +830,8 @@ def release_c4_targets(c4_root) -> None:
             continue
         target = defuser_target(root)
         connected = str(root.get(DEFUSER_C4_PROP, "") or "")
-        released = target is not None and (target.parent is c4_root or (owner and connected == owner))
-        if released:
+        same_owner = bool(owner and connected == owner)
+        if target is not None and (target.parent is c4_root or same_owner):
             world = target.matrix_world.copy()
             target.parent = None
             target.matrix_parent_inverse.identity()
@@ -834,6 +839,8 @@ def release_c4_targets(c4_root) -> None:
             target.update_tag()
             if DEFUSER_C4_PROP in root.keys():
                 del root[DEFUSER_C4_PROP]
+        elif same_owner and DEFUSER_C4_PROP in root.keys():
+            del root[DEFUSER_C4_PROP]
 
 
 def auto_connect_defusers(context: bpy.types.Context, c4_root) -> None:
@@ -1142,7 +1149,7 @@ def _led_image(owner: str, code: str) -> bpy.types.Image:
         image = bpy.data.images.new(name, props_mod.C4_LED_WIDTH, props_mod.C4_LED_HEIGHT, alpha=False, float_buffer=False)
         image[LED_IMAGE_PROP] = owner
         image.colorspace_settings.name = "sRGB"
-    image.pixels[:] = props_mod.c4_led_pixels(code)
+    image.pixels.foreach_set(props_mod.c4_led_pixels_array(code))
     image.update()
     if image.packed_file is None:
         try:
@@ -1296,9 +1303,11 @@ def update_c4_code(target, text: str) -> bool:
     owner = importer.instance_id(source)
     code = props_mod.format_c4_code(text)
     images = [image for image in bpy.data.images if image.get(LED_IMAGE_PROP) == owner]
-    for image in images:
-        image.pixels[:] = props_mod.c4_led_pixels(code)
-        image.update()
+    if images:
+        pixels = props_mod.c4_led_pixels_array(code)
+        for image in images:
+            image.pixels.foreach_set(pixels)
+            image.update()
     if root is not None:
         state = prop_state(root)
         if state is not None:
@@ -1308,11 +1317,11 @@ def update_c4_code(target, text: str) -> bool:
     return bool(images)
 
 
-def cleanup_c4_led(root: bpy.types.Object | None) -> None:
-    """Remove a weapon C4's LED material and image when the weapon goes away."""
-    if root is None:
+def cleanup_c4_led(root_or_owner: bpy.types.Object | str | None) -> None:
+    """Remove a weapon C4's LED material and image once its objects and meshes are gone."""
+    if not root_or_owner:
         return
-    owner = importer.instance_id(root)
+    owner = root_or_owner if isinstance(root_or_owner, str) else importer.instance_id(root_or_owner)
     _clean_led(owner)
 
 

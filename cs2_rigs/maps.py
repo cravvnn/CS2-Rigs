@@ -35,6 +35,17 @@ SKY_STRENGTH = 0.3  # fill light only; the map's own sun does the rest
 SKY_WORLD_PREFIX = "CS2 Sky "
 LIGHTS_SUFFIX = "_lights"
 EXTRAS_NAME = "map_extras.json"
+_UI_CACHE_TTL = 2.0
+
+_newer_build_cache: dict[tuple[str, str, str], tuple[float, bool]] = {}
+_missing_maps_cache: tuple[tuple[tuple[int, str], ...], float, dict[str, bpy.types.Library]] | None = None
+
+
+def invalidate_ui_caches() -> None:
+    """Clear short-lived UI file-stat caches after map state changes."""
+    global _missing_maps_cache
+    _newer_build_cache.clear()
+    _missing_maps_cache = None
 
 
 def library_path(session: Session, game_map: GameMap) -> Path:
@@ -46,9 +57,15 @@ def newer_build_possible(session: Session, game_map: GameMap) -> bool:
 
     Add Map keeps using the old build; this only lets the panel offer a new one.
     """
-    return maplib.newer_build_possible(
-        session.cache.map_dir(game_map.name), Path(game_map.package), session.cache.game_version
-    )
+    map_dir = session.cache.map_dir(game_map.name)
+    key = (str(map_dir), str(game_map.package), str(session.cache.game_version))
+    now = time.monotonic()
+    cached = _newer_build_cache.get(key)
+    if cached is not None and (now - cached[0]) < _UI_CACHE_TTL:
+        return cached[1]
+    result = maplib.newer_build_possible(map_dir, Path(game_map.package), session.cache.game_version)
+    _newer_build_cache[key] = (now, result)
+    return result
 
 
 def _old_library(session: Session, name: str) -> Path | None:
@@ -209,6 +226,7 @@ def build_library(
         maplib.write_stamp(library.parent, maplib.stamp_for(Path(game_map.package), session.cache.game_version))
     except OSError:
         log_mod.logger.warning("could not write the build stamp for %s", game_map.name)
+    invalidate_ui_caches()
     return library
 
 
@@ -341,6 +359,7 @@ def upgrade_map_lightmaps(
             maplib.write_stamp(folder, maplib.stamp_for(Path(game_map.package), session.cache.game_version))
         except OSError:
             log_mod.logger.warning("could not write the build stamp for %s", game_map.name)
+        invalidate_ui_caches()
         return library
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
@@ -351,13 +370,25 @@ def maps_in_scene(scene: bpy.types.Scene) -> dict[str, bpy.types.Collection]:
     return {c[MAP_NAME_PROP]: c for c in scene.collection.children_recursive if MAP_NAME_PROP in c.keys()}
 
 
-def missing_maps() -> dict[str, bpy.types.Library]:
+def missing_maps(*, use_cache: bool = True) -> dict[str, bpy.types.Library]:
     """Linked maps whose built file is gone: cleared, or from an older game version."""
+    global _missing_maps_cache
+    libraries = bpy.data.libraries
+    if not libraries:
+        _missing_maps_cache = None
+        return {}
+    libs_key = tuple((library.as_pointer(), library.filepath) for library in libraries)
+    now = time.monotonic()
+    if use_cache and _missing_maps_cache is not None:
+        cached_key, cached_at, cached_found = _missing_maps_cache
+        if cached_key == libs_key and (now - cached_at) < _UI_CACHE_TTL:
+            return dict(cached_found)
     found = {}
-    for library in bpy.data.libraries:
+    for library in libraries:
         path = Path(bpy.path.abspath(library.filepath))
         if path.parent.parent.name == "maps" and path.stem == path.parent.name and not path.is_file():
             found[path.stem] = library
+    _missing_maps_cache = (libs_key, now, dict(found))
     return found
 
 
@@ -379,6 +410,8 @@ def relink_linked_maps(map_root: Path) -> int:
             library.filepath = str(path)  # leave a file that still points where it did
             continue
         relinked += 1
+    if relinked:
+        invalidate_ui_caches()
     return relinked
 
 
@@ -392,15 +425,17 @@ def reload_map(name: str) -> bool:
             library.reload()
         except RuntimeError:
             return False
+        invalidate_ui_caches()
         return True
     return False
 
 
 def remove_missing_map(name: str) -> None:
     """Drop a missing map's library, and the empty stand-ins Blender keeps for what it linked."""
-    library = missing_maps().get(name)
+    library = missing_maps(use_cache=False).get(name)
     if library is not None:
         bpy.data.libraries.remove(library)
+        invalidate_ui_caches()
 
 
 def add_map(context: bpy.types.Context, library: Path, name: str, link: bool) -> bpy.types.Collection | None:
@@ -409,7 +444,8 @@ def add_map(context: bpy.types.Context, library: Path, name: str, link: bool) ->
     A map already linked from a file that is gone is pointed at the new file instead,
     keeping its place in the scene; that returns None.
     """
-    missing = missing_maps().get(name)
+    invalidate_ui_caches()
+    missing = missing_maps(use_cache=False).get(name)
     if missing is not None:
         if link:
             missing.filepath = str(library)
@@ -436,6 +472,7 @@ def remove_map(scene: bpy.types.Scene, name: str) -> None:
     top = maps_in_scene(scene).get(name)
     if top is None:
         return
+    invalidate_ui_caches()
     from . import mapcrop as mapcrop_mod
     from . import maplive as maplive_mod
 

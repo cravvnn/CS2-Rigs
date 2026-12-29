@@ -19,9 +19,57 @@ from .session import Session, SetupError
 # Set by tests to keep their presets out of the user's real preset file.
 PRESET_PATH: Path | None = None
 
+_preset_cache_key: tuple[str, int, int] | None = None
+_preset_cache_data: dict[str, loadouts_mod.LoadoutPreset] = {}
+_preset_cache_names: list[str] = []
+
+
+class _CachedPresetStore(loadouts_mod.PresetStore):
+    """PresetStore with (path, mtime_ns, size) caching so UI redraws never re-parse presets.json."""
+
+    def _stat_key(self) -> tuple[str, int, int]:
+        try:
+            st = self.path.stat()
+            return (str(self.path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (str(self.path), -1, -1)
+
+    def _ensure_cache(self) -> None:
+        global _preset_cache_key, _preset_cache_data, _preset_cache_names
+        key = self._stat_key()
+        if key == _preset_cache_key:
+            return
+        data = super().load()
+        _preset_cache_key = key
+        _preset_cache_data = data
+        _preset_cache_names = sorted(data, key=str.casefold)
+
+    def load(self) -> dict[str, loadouts_mod.LoadoutPreset]:
+        self._ensure_cache()
+        return dict(_preset_cache_data)
+
+    def names(self) -> list[str]:
+        self._ensure_cache()
+        return list(_preset_cache_names)
+
+    def get(self, name: str) -> loadouts_mod.LoadoutPreset | None:
+        self._ensure_cache()
+        return _preset_cache_data.get(name)
+
+    def save(self, preset: loadouts_mod.LoadoutPreset) -> None:
+        global _preset_cache_key
+        super().save(preset)
+        _preset_cache_key = None
+
+    def delete(self, name: str) -> bool:
+        global _preset_cache_key
+        deleted = super().delete(name)
+        _preset_cache_key = None
+        return deleted
+
 
 def preset_store() -> loadouts_mod.PresetStore:
-    return loadouts_mod.PresetStore(PRESET_PATH)
+    return _CachedPresetStore(PRESET_PATH)
 
 
 @dataclass
@@ -36,32 +84,83 @@ class AppliedLoadout:
     warnings: list[str] = field(default_factory=list)
 
 
+_weapon_cache: tuple[tuple[int, int], dict[str, catalog_mod.Weapon]] | None = None
+_kit_cache: tuple[tuple[int, int], dict[str, skins_mod.PaintKit]] | None = None
+_sticker_cache: tuple[tuple[int, int], dict[str, stickers.StickerKit], dict[str, stickers.StickerKit]] | None = None
+_charm_cache: tuple[tuple[int, int], dict[str, attachments.Charm], dict[int, attachments.Charm]] | None = None
+_patch_cache: tuple[tuple[int, int], dict[str, patches.PatchKit]] | None = None
+
+
 def _weapon_by_key(session: Session, key: str) -> catalog_mod.Weapon | None:
-    return next((weapon for weapon in catalog_mod.catalog_weapons(session.catalog()) if weapon.key == key), None)
+    global _weapon_cache
+    cat = session.catalog()
+    weapons_raw = cat.get("weapons", ())
+    sig = (id(cat), len(weapons_raw))
+    if _weapon_cache is None or _weapon_cache[0] != sig:
+        _weapon_cache = (sig, {weapon.key: weapon for weapon in catalog_mod.catalog_weapons(cat)})
+    return _weapon_cache[1].get(key)
 
 
 def _kit_by_name(session: Session, name: str) -> skins_mod.PaintKit | None:
-    return next((kit for kit in session.skins() if kit.name == name), None)
+    global _kit_cache
+    skins = session.skins()
+    sig = (id(skins), len(skins))
+    if _kit_cache is None or _kit_cache[0] != sig:
+        _kit_cache = (sig, {kit.name: kit for kit in skins})
+    return _kit_cache[1].get(name)
+
+
+def _sticker_maps(session: Session) -> tuple[dict[str, stickers.StickerKit], dict[str, stickers.StickerKit]]:
+    global _sticker_cache
+    items = session.stickers()
+    sig = (id(items), len(items))
+    if _sticker_cache is None or _sticker_cache[0] != sig:
+        by_name: dict[str, stickers.StickerKit] = {}
+        by_material: dict[str, stickers.StickerKit] = {}
+        for kit in items:
+            by_name.setdefault(kit.name, kit)
+            by_material.setdefault(kit.material, kit)
+        _sticker_cache = (sig, by_name, by_material)
+    return _sticker_cache[1], _sticker_cache[2]
 
 
 def _sticker_by_name(session: Session, name: str) -> stickers.StickerKit | None:
-    return next((kit for kit in session.stickers() if kit.name == name), None)
+    return _sticker_maps(session)[0].get(name)
 
 
 def _sticker_by_material(session: Session, material: str) -> stickers.StickerKit | None:
-    return next((kit for kit in session.stickers() if kit.material == material), None)
+    return _sticker_maps(session)[1].get(material)
+
+
+def _charm_maps(session: Session) -> tuple[dict[str, attachments.Charm], dict[int, attachments.Charm]]:
+    global _charm_cache
+    items = session.charms()
+    sig = (id(items), len(items))
+    if _charm_cache is None or _charm_cache[0] != sig:
+        by_name: dict[str, attachments.Charm] = {}
+        by_id: dict[int, attachments.Charm] = {}
+        for charm in items:
+            by_name.setdefault(charm.name, charm)
+            by_id.setdefault(int(charm.id), charm)
+        _charm_cache = (sig, by_name, by_id)
+    return _charm_cache[1], _charm_cache[2]
 
 
 def _charm_by_name(session: Session, name: str) -> attachments.Charm | None:
-    return next((charm for charm in session.charms() if charm.name == name), None)
+    return _charm_maps(session)[0].get(name)
 
 
 def _charm_by_id(session: Session, charm_id: int) -> attachments.Charm | None:
-    return next((charm for charm in session.charms() if charm.id == int(charm_id)), None)
+    return _charm_maps(session)[1].get(int(charm_id))
 
 
 def _patch_by_name(session: Session, name: str) -> patches.PatchKit | None:
-    return next((patch for patch in session.patches() if patch.name == name), None)
+    global _patch_cache
+    items = session.patches()
+    sig = (id(items), len(items))
+    if _patch_cache is None or _patch_cache[0] != sig:
+        _patch_cache = (sig, {patch.name: patch for patch in items})
+    return _patch_cache[1].get(name)
 
 
 def _resolve(
@@ -118,9 +217,8 @@ def _apply_stickers(
     specs: tuple[loadouts_mod.GenSticker, ...],
     sticker_kits: dict[int, stickers.StickerKit],
 ) -> int:
-    stickers.clear_stickers(target)
     defaults = stickers.body_defaults(session, target)
-    applied = 0
+    batch: list[stickers.AppliedSticker] = []
     for slot, spec in enumerate(specs):
         if not spec.id:
             continue
@@ -134,18 +232,23 @@ def _apply_stickers(
             scale_is_shader=spec.scale_is_shader,
             anchor=spec.anchor,
         )
-        stickers.apply_sticker(
-            session,
-            target,
-            kit,
-            slot,
-            wear=spec.wear,
-            offset=placement.offset,
-            scale=placement.scale,
-            rotation_deg=placement.rotation_turns * 360.0,
+        batch.append(
+            stickers.AppliedSticker(
+                slot=slot,
+                material=kit.material,
+                kit_name=kit.name,
+                label=kit.label,
+                wear=spec.wear,
+                offset=placement.offset,
+                scale=placement.scale,
+                rotation_deg=placement.rotation_turns * 360.0,
+            )
         )
-        applied += 1
-    return applied
+    if not batch:
+        stickers.clear_stickers(target)
+        return 0
+    stickers.apply_stickers_batch(session, target, batch, replace_all=True)
+    return len(batch)
 
 
 def _apply_code_attachments(
@@ -514,23 +617,29 @@ def apply_preset(context: bpy.types.Context, session: Session, preset: loadouts_
         else:
             paint.remove_skin(target)
 
-        stickers.clear_stickers(target)
+        batch: list[stickers.AppliedSticker] = []
         for slot, row in enumerate(preset.stickers):
             if row is None:
                 continue
             kit = _sticker_by_name(session, row.kit)
             if kit is None:
                 raise SetupError(f"The preset's sticker '{row.kit}' is not in the installed game.")
-            stickers.apply_sticker(
-                session,
-                target,
-                kit,
-                slot,
-                wear=row.wear,
-                offset=row.offset,
-                scale=row.scale,
-                rotation_deg=row.rotation,
+            batch.append(
+                stickers.AppliedSticker(
+                    slot=slot,
+                    material=kit.material,
+                    kit_name=kit.name,
+                    label=kit.label,
+                    wear=row.wear,
+                    offset=row.offset,
+                    scale=row.scale,
+                    rotation_deg=row.rotation,
+                )
             )
+        if batch:
+            stickers.apply_stickers_batch(session, target, batch, replace_all=True)
+        else:
+            stickers.clear_stickers(target)
 
     gloves_kit = None
     if rig is not None:
@@ -549,6 +658,7 @@ def apply_preset(context: bpy.types.Context, session: Session, preset: loadouts_
     if is_agent:
         _apply_preset_holstered(session, context, rig, preset, warnings)
         patch_count = _apply_preset_patches(session, context, rig, preset, warnings)
+        importer._make_active(context, rig)
     else:
         patch_count = 0
         if preset.patches:
@@ -683,6 +793,7 @@ def _apply_preset_holstered(
                     paint.apply_skin(context, session, root, finish, row.wear, row.seed)
                 except RuntimeError as exc:
                     warnings.append(str(exc))
+        h_batch: list[stickers.AppliedSticker] = []
         for slot_idx, sticker_row in enumerate(row.stickers):
             if sticker_row is None:
                 continue
@@ -690,17 +801,21 @@ def _apply_preset_holstered(
             if kit is None:
                 warnings.append(f"The preset's holstered sticker '{sticker_row.kit}' is not in the installed game.")
                 continue
-            try:
-                stickers.apply_sticker(
-                    session,
-                    root,
-                    kit,
-                    slot_idx,
+            h_batch.append(
+                stickers.AppliedSticker(
+                    slot=slot_idx,
+                    material=kit.material,
+                    kit_name=kit.name,
+                    label=kit.label,
                     wear=sticker_row.wear,
                     offset=sticker_row.offset,
                     scale=sticker_row.scale,
                     rotation_deg=sticker_row.rotation,
                 )
+            )
+        if h_batch:
+            try:
+                stickers.apply_stickers_batch(session, root, h_batch, replace_all=True)
             except RuntimeError as exc:
                 warnings.append(str(exc))
         _apply_weapon_attachments_from(
@@ -731,7 +846,7 @@ def _apply_preset_patches(
     if not refs:
         warnings.append("The preset has agent patches, but this agent's outfit has no patch slots.")
         return 0
-    count = 0
+    specs: list[tuple[patches.PatchKit, int, str]] = []
     for row in preset.patches:
         kit = _patch_by_name(session, row.name)
         if kit is None:
@@ -746,16 +861,12 @@ def _apply_preset_patches(
         if chosen is None:
             warnings.append(f"The agent has no patch slot {row.slot + 1}.")
             continue
-        try:
-            patches.apply_patch(
-                session,
-                context,
-                rig,
-                kit,
-                slot=chosen.slot,
-                material=chosen.material,
-            )
-            count += 1
-        except RuntimeError as exc:
-            warnings.append(str(exc))
-    return count
+        specs.append((kit, chosen.slot, chosen.material))
+    if not specs:
+        return 0
+    try:
+        applied = patches.apply_patches_batch(session, context, rig, specs, replace_all=True)
+        return len(applied)
+    except RuntimeError as exc:
+        warnings.append(str(exc))
+        return 0

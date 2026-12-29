@@ -1096,11 +1096,12 @@ def remove_holstered_instance(agent: bpy.types.Object | None, root_or_id) -> boo
     from . import stickers as stickers_mod
 
     stickers_mod.strip_sticker_materials(root)
+    c4_owner = ""
     if root.get(HOLSTER_KEY_PROP) == "c4":
         from . import props as props_mod
 
+        c4_owner = importer.peek_instance_id(root) or importer.instance_id(root)
         props_mod.release_c4_targets(root)
-        props_mod.cleanup_c4_led(root)
     group = [root, *root.children_recursive]
     collections = {collection for child in group for collection in child.users_collection}
     meshes = {child.data for child in group if child.type == "MESH" and child.data is not None}
@@ -1113,6 +1114,10 @@ def remove_holstered_instance(agent: bpy.types.Object | None, root_or_id) -> boo
     for armature in armatures:
         if armature.users == 0:
             bpy.data.armatures.remove(armature)
+    if c4_owner:
+        from . import props as props_mod
+
+        props_mod.cleanup_c4_led(c4_owner)
     scene_roots = {scene.collection for scene in bpy.data.scenes}
     for collection in collections:
         if collection not in scene_roots and (collection.users == 0 or (not collection.objects and not collection.children)):
