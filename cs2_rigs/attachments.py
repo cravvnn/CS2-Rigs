@@ -429,6 +429,7 @@ def _remove_owned(role: str, owner: str) -> None:
         return
     collections = {collection for obj in objects for collection in obj.users_collection}
     meshes = {obj.data for obj in objects if obj.type == "MESH" and obj.data is not None}
+    armatures = {obj.data for obj in objects if obj.type == "ARMATURE" and obj.data is not None}
     curves = {obj.data for obj in objects if obj.type == "FONT" and obj.data is not None}
     materials: set[bpy.types.Material] = set()
     for obj in objects:
@@ -451,6 +452,9 @@ def _remove_owned(role: str, owner: str) -> None:
     for mesh in meshes:
         if mesh.users == 0:
             bpy.data.meshes.remove(mesh)
+    for arm in armatures:
+        if arm.users == 0:
+            bpy.data.armatures.remove(arm)
     for curve in curves:
         if curve.users == 0:
             bpy.data.curves.remove(curve)
@@ -470,7 +474,15 @@ def _remove_owned(role: str, owner: str) -> None:
 
 
 def _owner(root: bpy.types.Object) -> str:
-    return importer.instance_id(root)
+    old = importer.peek_instance_id(root)
+    new = importer.instance_id(root)
+    if old and new != old:
+        # Duplicated weapons share the original's instance id until minted here;
+        # re-stamp their child attachments so they belong exclusively to the copy.
+        for child in root.children_recursive:
+            if child.get(OWNER_PROP) == old and child.get(ROLE_PROP) in (CHARM_ROLE, STAT_TRAK_ROLE, NAME_TAG_ROLE):
+                child[OWNER_PROP] = new
+    return new
 
 
 def _store(root: bpy.types.Object, prop: str, raw: str | None) -> None:
@@ -908,7 +920,14 @@ def _sticker_kit_by_id(session: Session, sticker_id: int):
     return next((kit for kit in session.stickers() if kit.id == int(sticker_id)), None)
 
 
-def _charm_armature(owner: str) -> bpy.types.Object | None:
+def _charm_armature(owner: str, root: bpy.types.Object | None = None) -> bpy.types.Object | None:
+    if root is not None:
+        direct = next(
+            (obj for obj in root.children_recursive if obj.type == "ARMATURE" and obj.get(ROLE_PROP) == CHARM_ROLE),
+            None,
+        )
+        if direct is not None:
+            return direct
     return next((obj for obj in _owned(CHARM_ROLE, owner) if obj.type == "ARMATURE"), None)
 
 
@@ -953,17 +972,21 @@ def _reset_charm_bones(armature: bpy.types.Object | None) -> None:
     _apply_charm_quats(pb2, pb3, charm_physics.IDENTITY_QUAT, charm_physics.IDENTITY_QUAT)
 
 
-def _has_baked_charm_action(armature: bpy.types.Object | None, owner: str) -> bool:
+def _has_baked_charm_action(armature: bpy.types.Object | None) -> bool:
     if armature is None or armature.animation_data is None or armature.animation_data.action is None:
         return False
-    return armature.animation_data.action.get(CHARM_PHYSICS_ACTION_PROP) == owner
+    return bool(armature.animation_data.action.get(CHARM_PHYSICS_ACTION_PROP))
 
 
 def _remove_charm_action(armature: bpy.types.Object | None, owner: str) -> None:
+    detached = None
     if armature is not None and armature.animation_data is not None:
         act = armature.animation_data.action
-        if act is not None and act.get(CHARM_PHYSICS_ACTION_PROP) == owner:
+        if act is not None and act.get(CHARM_PHYSICS_ACTION_PROP):
+            detached = act
             armature.animation_data.action = None
+    if detached is not None and detached.users == 0:
+        bpy.data.actions.remove(detached)
     for act in [a for a in bpy.data.actions if a.get(CHARM_PHYSICS_ACTION_PROP) == owner]:
         if act.users == 0:
             bpy.data.actions.remove(act)
@@ -980,7 +1003,7 @@ def update_charm_gravity(target: bpy.types.Object | None, *, frame: int | None =
     if root is None or state is None or not state.physics:
         return False
     owner = _owner(root)
-    armature = _charm_armature(owner)
+    armature = _charm_armature(owner, root)
     bones = _charm_bones(armature) if armature is not None else None
     if armature is None or bones is None:
         return False
@@ -989,7 +1012,7 @@ def update_charm_gravity(target: bpy.types.Object | None, *, frame: int | None =
     params = _charm_physics_params(state)
     q2, q3 = charm_physics.static_gravity_hang(mount_rot, params=params, bone2_rot=b2, bone3_rot=b3)
     _apply_charm_quats(pb2, pb3, q2, q3)
-    _charm_states[owner] = charm_physics.initial_state(pivot, mount_rot, params=params, frame=frame)
+    _charm_states[armature.as_pointer()] = charm_physics.initial_state(pivot, mount_rot, params=params, frame=frame)
     return True
 
 
@@ -1013,11 +1036,12 @@ def set_charm_physics(target: bpy.types.Object | None, enabled: bool) -> bool:
         damping=state.damping,
     )
     _store(root, attachments_mod.CHARM_PROP, attachments_mod.serialize_charm(updated))
-    armature = _charm_armature(owner)
+    armature = _charm_armature(owner, root)
     if enabled:
         update_charm_gravity(root)
     else:
-        _charm_states.pop(owner, None)
+        if armature is not None:
+            _charm_states.pop(armature.as_pointer(), None)
         _remove_charm_action(armature, owner)
         _reset_charm_bones(armature)
     return True
@@ -1031,7 +1055,7 @@ def bake_charm_physics(context: bpy.types.Context, target: bpy.types.Object | No
     if root is None or state is None:
         raise RuntimeError("Attach a charm first.")
     owner = _owner(root)
-    armature = _charm_armature(owner)
+    armature = _charm_armature(owner, root)
     bones = _charm_bones(armature) if armature is not None else None
     if armature is None or bones is None:
         raise RuntimeError("This charm has no pendulum bones to bake.")
@@ -1091,7 +1115,7 @@ def bake_charm_physics(context: bpy.types.Context, target: bpy.types.Object | No
         scene.frame_set(orig_frame)
     finally:
         _baking_charm_physics = False
-    _charm_states.pop(owner, None)
+    _charm_states.pop(armature.as_pointer(), None)
     return len(baked)
 
 
@@ -1102,8 +1126,9 @@ def clear_charm_physics(target: bpy.types.Object | None) -> bool:
     if root is None or state is None:
         return False
     owner = _owner(root)
-    armature = _charm_armature(owner)
-    _charm_states.pop(owner, None)
+    armature = _charm_armature(owner, root)
+    if armature is not None:
+        _charm_states.pop(armature.as_pointer(), None)
     _remove_charm_action(armature, owner)
     _reset_charm_bones(armature)
     if state.physics:
@@ -1123,6 +1148,7 @@ def _on_frame_change_post(scene, depsgraph=None) -> None:
     frame = int(scene.frame_current)
     fps = float(scene.render.fps) / max(1e-6, float(scene.render.fps_base))
     dt = 1.0 / max(1.0, fps)
+    seen_arms: set[int] = set()
     for obj in bpy.data.objects:
         raw = obj.get(attachments_mod.CHARM_PROP)
         if not raw:
@@ -1131,11 +1157,13 @@ def _on_frame_change_post(scene, depsgraph=None) -> None:
         if state is None or not state.physics:
             continue
         owner = obj.get(importer.INSTANCE_PROP, "")
-        if not owner:
+        armature = _charm_armature(owner, obj)
+        if armature is None or _has_baked_charm_action(armature):
             continue
-        armature = _charm_armature(owner)
-        if armature is None or _has_baked_charm_action(armature, owner):
+        arm_key = armature.as_pointer()
+        if arm_key in seen_arms:
             continue
+        seen_arms.add(arm_key)
         bones = _charm_bones(armature)
         if bones is None:
             continue
@@ -1145,7 +1173,7 @@ def _on_frame_change_post(scene, depsgraph=None) -> None:
         pivot = (float(pivot_v.x), float(pivot_v.y), float(pivot_v.z))
         mount_rot = _mat3_tuple(eval_arm.matrix_world.to_3x3())
         params = _charm_physics_params(state)
-        prev = _charm_states.get(owner)
+        prev = _charm_states.get(arm_key)
         if prev is not None and prev.last_frame is not None and frame == prev.last_frame + 1:
             new_state, q2, q3 = charm_physics.step_pendulum(
                 prev,
@@ -1157,7 +1185,7 @@ def _on_frame_change_post(scene, depsgraph=None) -> None:
                 bone3_rot=b3,
                 frame=frame,
             )
-            _charm_states[owner] = new_state
+            _charm_states[arm_key] = new_state
         else:
             q2, q3 = charm_physics.static_gravity_hang(
                 mount_rot,
@@ -1165,7 +1193,7 @@ def _on_frame_change_post(scene, depsgraph=None) -> None:
                 bone2_rot=b2,
                 bone3_rot=b3,
             )
-            _charm_states[owner] = charm_physics.initial_state(
+            _charm_states[arm_key] = charm_physics.initial_state(
                 pivot,
                 mount_rot,
                 params=params,
@@ -1321,8 +1349,10 @@ def remove_charm(target: bpy.types.Object) -> None:
     if root is None:
         return
     owner = _owner(root)
-    _charm_states.pop(owner, None)
-    _remove_charm_action(_charm_armature(owner), owner)
+    armature = _charm_armature(owner, root)
+    if armature is not None:
+        _charm_states.pop(armature.as_pointer(), None)
+    _remove_charm_action(armature, owner)
     from . import stickers as stickers_mod
 
     stickers_mod.clear_slab_sticker(_owned(CHARM_ROLE, owner))
@@ -1743,6 +1773,12 @@ def holster_existing_weapon(
     else:
         importer._make_active(context, root)
     context.view_layer.update()
+    charm_owner = _owner(root)
+    charm_arm = _charm_armature(charm_owner, root)
+    if charm_arm is not None:
+        _charm_states.pop(charm_arm.as_pointer(), None)
+        _remove_charm_action(charm_arm, charm_owner)
+        _reset_charm_bones(charm_arm)
     update_charm_gravity(root)
     return root
 

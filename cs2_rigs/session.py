@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -482,6 +483,8 @@ def _stored_version(path: Path) -> int | None:
 
 _session: Session | None = None
 _session_fallback_version: str = ""
+_problem_cache: tuple[float, tuple[str, str]] | None = None
+_PROBLEM_CACHE_TTL = 1.0
 _dl_lock = threading.Lock()
 _dl_status: str = "idle"  # idle, downloading, pending_switch, failed
 _dl_downloaded: int = 0
@@ -506,9 +509,14 @@ def _setting(name: str, env: str) -> str:
 
 
 def reset() -> None:
-    global _session, _session_fallback_version
+    global _session, _session_fallback_version, _problem_cache, _dl_status, _dl_error
     _session = None
     _session_fallback_version = ""
+    _problem_cache = None
+    with _dl_lock:
+        if _dl_status == "failed":
+            _dl_status = "idle"
+            _dl_error = ""
 
 
 def cache_root() -> Path:
@@ -558,14 +566,24 @@ def setup_problem() -> tuple[str, str] | None:
 
     Never raises, and cheap enough for panel drawing.
     """
+    global _problem_cache
     if _session is not None:
+        _problem_cache = None
         return None
+    now = time.monotonic()
+    if _problem_cache is not None and (now - _problem_cache[0]) < _PROBLEM_CACHE_TTL:
+        return _problem_cache[1]
     try:
         get()
     except ConverterMissing as exc:
-        return "converter", str(exc)
+        problem = ("converter", str(exc))
+        _problem_cache = (now, problem)
+        return problem
     except SetupError as exc:
-        return "game", str(exc)
+        problem = ("game", str(exc))
+        _problem_cache = (now, problem)
+        return problem
+    _problem_cache = None
     return None
 
 
@@ -623,7 +641,7 @@ def _converter_worker(tools_dir: Path) -> None:
     try:
         # Keep older versions on disk until the main thread confirms no job is using them.
         download.download_cli(tools_dir, on_progress=on_progress, cleanup_old=False)
-    except download.DownloadError as exc:
+    except Exception as exc:
         with _dl_lock:
             _dl_status = "failed"
             _dl_error = str(exc)
@@ -677,35 +695,40 @@ def start_converter_download(
     global _dl_timer_registered, _dl_can_switch, _dl_on_ready, _dl_updating_existing
     tools_dir = _tools_dir()
     if not needs_converter_download():
+        with _dl_lock:
+            if _dl_thread is None or not _dl_thread.is_alive():
+                _dl_status = "idle"
+                _dl_downloaded = 0
+                _dl_total = None
+                _dl_error = ""
         if can_switch is None or can_switch():
             download.cleanup_old_clis(tools_dir)
         return False
     if not bpy.app.online_access or (bpy.app.background and not asked):
         return False
+    should_register = False
     with _dl_lock:
         if can_switch is not None:
             _dl_can_switch = can_switch
         if on_ready is not None:
             _dl_on_ready = on_ready
-        if _dl_thread is not None and _dl_thread.is_alive():
-            return True
-        if _dl_status == "pending_switch":
-            return True
-        _dl_updating_existing = download.any_installed_cli(tools_dir) is not None
-        _dl_status = "downloading"
-        _dl_downloaded = 0
-        _dl_total = None
-        _dl_error = ""
-        _dl_thread = threading.Thread(
-            target=_converter_worker,
-            args=(tools_dir,),
-            name="cs2rig-converter-download",
-            daemon=True,
-        )
-        _dl_thread.start()
-        should_register = not bpy.app.background and not _dl_timer_registered
-        if should_register:
+        already_running = (_dl_thread is not None and _dl_thread.is_alive()) or _dl_status == "pending_switch"
+        if not already_running:
+            _dl_updating_existing = download.any_installed_cli(tools_dir) is not None
+            _dl_status = "downloading"
+            _dl_downloaded = 0
+            _dl_total = None
+            _dl_error = ""
+            _dl_thread = threading.Thread(
+                target=_converter_worker,
+                args=(tools_dir,),
+                name="cs2rig-converter-download",
+                daemon=True,
+            )
+            _dl_thread.start()
+        if not bpy.app.background and not bpy.app.timers.is_registered(_poll_converter_download):
             _dl_timer_registered = True
+            should_register = True
     if should_register:
         bpy.app.timers.register(_poll_converter_download, first_interval=0.25, persistent=True)
     return True

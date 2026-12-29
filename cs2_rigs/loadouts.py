@@ -325,6 +325,9 @@ def _apply_weapon_code(
     if agent_to_keep is not None:
         importer._make_active(context, agent_to_keep)
         context.view_layer.update()
+    elif mode == "standalone":
+        importer._make_active(context, target)
+        context.view_layer.update()
 
     name = weapon.name or weapon.label
     summary = name

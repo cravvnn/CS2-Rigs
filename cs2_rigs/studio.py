@@ -282,18 +282,27 @@ def _ensure_world(preset: studio_core.LightingPreset) -> bpy.types.World:
     ramp.location = (-340, -60)
     cr = ramp.color_ramp
     cr.interpolation = "B_SPLINE"
-    base_hi = tuple(min(1.0, c * 1.6) for c in dome.base_color)
+    # ShaderNodeValToRGB clamps stops to [0, 1] during evaluation; normalize stops by
+    # dome_peak and scale the ramp output back up so HDR overhead highlights stay intact.
+    dome_peak = max(1.0, max(dome.overhead_color), max(dome.horizon_color), max(dome.base_color))
+    base_hi = tuple(min(dome_peak, c * 1.6) for c in dome.base_color)
     cr.elements[0].position = 0.0
-    cr.elements[0].color = (*dome.base_color, 1.0)
+    cr.elements[0].color = (*(c / dome_peak for c in dome.base_color), 1.0)
     cr.elements[1].position = 0.88
-    cr.elements[1].color = (*dome.overhead_color, 1.0)
+    cr.elements[1].color = (*(c / dome_peak for c in dome.overhead_color), 1.0)
     e1 = cr.elements.new(0.36)
-    e1.color = (*base_hi, 1.0)
+    e1.color = (*(c / dome_peak for c in base_hi), 1.0)
     e2 = cr.elements.new(0.50)
-    e2.color = (*dome.horizon_color, 1.0)
+    e2.color = (*(c / dome_peak for c in dome.horizon_color), 1.0)
     e3 = cr.elements.new(0.67)
-    e3.color = (*base_hi, 1.0)
+    e3.color = (*(c / dome_peak for c in base_hi), 1.0)
     links.new(z_map.outputs["Result"], ramp.inputs["Fac"])
+
+    ramp_hdr = nodes.new("ShaderNodeVectorMath")
+    ramp_hdr.operation = "SCALE"
+    ramp_hdr.inputs["Scale"].default_value = dome_peak
+    ramp_hdr.location = (-160, -60)
+    links.new(ramp.outputs["Color"], ramp_hdr.inputs[0])
 
     # Elevation window for side/front softbox panels (strongest around z in [-0.35, 0.65]).
     z_shift = nodes.new("ShaderNodeMath")
@@ -365,7 +374,7 @@ def _ensure_world(preset: studio_core.LightingPreset) -> bpy.types.World:
     mix_warm.location = (-40, -140)
     mix_warm.inputs["B"].default_value = (*dome.warm_panel_color, 1.0)
     links.new(warm_mask.outputs["Value"], mix_warm.inputs["Factor"])
-    links.new(ramp.outputs["Color"], mix_warm.inputs["A"])
+    links.new(ramp_hdr.outputs["Vector"], mix_warm.inputs["A"])
 
     mix_cool = nodes.new("ShaderNodeMix")
     mix_cool.data_type = "RGBA"
@@ -613,6 +622,8 @@ def apply_studio_look(
         backdrop_obj.hide_viewport = not backdrop
         backdrop_obj.hide_render = not backdrop
         backdrop_obj.hide_set(not backdrop)
+        backdrop_obj.visible_glossy = False
+        backdrop_obj.visible_transmission = False
 
     if hdri.is_cs2_sky_world(scene.world):
         return True
@@ -697,6 +708,13 @@ def remove_studio(context: bpy.types.Context) -> bool:
         if scene.world is not None and scene.world.get(STUDIO_WORLD_PROP):
             prev_world_name = str(collection.get(PREV_WORLD_PROP, ""))
             scene.world = bpy.data.worlds.get(prev_world_name) if prev_world_name else None
+        elif scene.world is not None and scene.world.get(hdri.HDRI_WORLD_PROP):
+            # If an HDRI was applied on top of the studio world, hand off the pre-studio
+            # world so removing the HDRI later restores the user's original world cleanly.
+            hdri_prev = str(scene.world.get(hdri.HDRI_PREV_WORLD_PROP, ""))
+            studio_world = next((w for w in bpy.data.worlds if w.get(STUDIO_WORLD_PROP)), None)
+            if studio_world is not None and hdri_prev == studio_world.name:
+                scene.world[hdri.HDRI_PREV_WORLD_PROP] = str(collection.get(PREV_WORLD_PROP, ""))
 
     datas = {obj.data for obj in objects if obj.data is not None}
     if objects:

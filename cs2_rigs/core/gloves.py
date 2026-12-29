@@ -1636,6 +1636,8 @@ def cuff_fit(
     cuff = np.asarray(cuff_points, dtype=np.float64)
     if arm.ndim != 2 or cuff.ndim != 2 or arm.shape[1] != 3 or cuff.shape[1] != 3:
         return None
+    arm = arm[np.all(np.isfinite(arm), axis=1)]
+    cuff = cuff[np.all(np.isfinite(cuff), axis=1)]
     if len(arm) < 4 or len(cuff) < 4:
         return None
     arm_radius = float(np.max(np.hypot(arm[:, 1], arm[:, 2])))
@@ -1675,6 +1677,8 @@ def cuff_profile_fit(
     cuff = np.asarray(cuff_points, dtype=np.float64)
     if arm.ndim != 2 or cuff.ndim != 2 or arm.shape[1] != 3 or cuff.shape[1] != 3:
         return None
+    arm = arm[np.all(np.isfinite(arm), axis=1)]
+    cuff = cuff[np.all(np.isfinite(cuff), axis=1)]
     if len(arm) < 4 or len(cuff) < 4:
         return None
     arm_r = np.hypot(arm[:, 1], arm[:, 2])

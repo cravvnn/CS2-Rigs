@@ -349,10 +349,13 @@ def _dirs_to_quats(
     rest_hang: Vec3,
     bone2_rot: Mat3 | None,
     bone3_rot: Mat3 | None,
+    secondary_split: float = 0.25,
 ) -> tuple[Quat, Quat]:
-    q_arm2 = shortest_arc_quat(rest_hang, dir1_arm)
-    q_arm3_total = shortest_arc_quat(rest_hang, dir2_arm)
-    q_arm3 = quat_mul(quat_conj(q_arm2), q_arm3_total)
+    split = _clamp(float(secondary_split), 0.0, 0.5)
+    q_link1 = shortest_arc_quat(rest_hang, dir1_arm)
+    q_link2 = shortest_arc_quat(rest_hang, dir2_arm)
+    q_arm2 = quat_pow(q_link1, 1.0 - split)
+    q_arm3 = quat_mul(quat_conj(q_arm2), q_link2)
     if bone2_rot is not None:
         q2 = armature_quat_to_bone_local(q_arm2, bone2_rot)
     else:
@@ -546,7 +549,7 @@ def step_pendulum(
         max_tilt_deg=params.max_tilt_deg,
         min_outward_x=params.min_outward_x,
     )
-    q2, q3 = _dirs_to_quats(d1_arm, d2_arm, rest, bone2_rot, bone3_rot)
+    q2, q3 = _dirs_to_quats(d1_arm, d2_arm, rest, bone2_rot, bone3_rot, params.secondary_split)
     new_state = PendulumState(
         dir1=d1,
         omega1=w1,

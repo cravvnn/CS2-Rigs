@@ -1131,17 +1131,36 @@ def test_sticker_slab_parsed_across_all_code_formats():
     )
     assert g12.charm is not None and g12.charm.id == 37 and g12.charm.wrapped_sticker == 3533
 
-    # 3. !gens with wrapped_sticker in pattern (slot 36) AND as trailing 38th token when pattern==0
-    gens_extra = (
+    # 3. !gens with wrapped_sticker in pattern (slot 36) preserves numeric nametags (no token stealing)
+    gens_numeric_tag = (
         "!gens 16 1353 36 0.07 "
         + " ".join(["0"] * 32)
-        + " 37 0 0 0 0 3533 SLABTAG"
+        + " 37 0 0 0 0 1337 Headshots"
     )
-    parsed_extra = lo.parse_gen_code(gens_extra, TABLE, paints=CS2INSPECTS_PAINTS, stickers=CS2INSPECTS_STICKERS)
-    assert parsed_extra.charm is not None
-    assert parsed_extra.charm.id == 37
-    assert parsed_extra.charm.wrapped_sticker == 3533
-    assert parsed_extra.nametag == "SLABTAG"
+    parsed_num = lo.parse_gen_code(gens_numeric_tag, TABLE, paints=CS2INSPECTS_PAINTS, stickers=CS2INSPECTS_STICKERS)
+    assert parsed_num.charm is not None
+    assert parsed_num.charm.id == 37
+    assert parsed_num.charm.wrapped_sticker == 0
+    assert parsed_num.nametag == "1337 Headshots"
+
+    # 3b. Extended 2-sticker !gen (12 trailing numbers with rotation=0, scale=1) must not be misread as classic+charm
+    ext2 = lo.parse_gen_code(
+        "!gen 7 639 42 0.15 3533 0.1 0 0 0 1 3533 0.2 0 0 0 1",
+        TABLE,
+        paints=CS2INSPECTS_PAINTS,
+        stickers=CS2INSPECTS_STICKERS,
+    )
+    assert ext2.extended is True
+    assert ext2.charm is None
+    assert ext2.stickers[0].id == 3533 and ext2.stickers[0].wear == pytest.approx(0.1) and ext2.stickers[0].scale == pytest.approx(1.0)
+    assert ext2.stickers[1].id == 3533 and ext2.stickers[1].wear == pytest.approx(0.2) and ext2.stickers[1].scale == pytest.approx(1.0)
+
+    # 3c. Non-slab charms must ignore wrapped_sticker field 12
+    kc_nonslab = _pb_varint(2, 12) + _pb_varint(12, 3533)
+    prev_ns = _pb_varint(3, 7) + _pb_varint(4, 639) + _pb_bytes(20, kc_nonslab)
+    hx_ns = (b"\x00" + prev_ns + b"\x00\x00\x00\x00").hex().upper()
+    res_ns = lo.parse_gen_code("!i " + hx_ns, TABLE)
+    assert res_ns.charm is not None and res_ns.charm.id == 12 and res_ns.charm.wrapped_sticker == 0
 
     # 4. steam:// protobuf with field 12 (wrapped_sticker) AND stock weapon with only a Sticker Slab
     kc_field12 = _pb_varint(2, 37) + _pb_varint(12, 3533)

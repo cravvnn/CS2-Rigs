@@ -987,13 +987,14 @@ def _claim_slot(slots: list[GenSticker], preferred: int, sticker: GenSticker) ->
 
 def _wrapped_sticker(charm_id: int, pattern: int, wrapped: int = 0, highlight_reel: int = 0) -> int:
     """The sticker a Sticker Slab shows; inspect data carries it in field 12 (or pattern/highlight_reel)."""
+    if charm_id != STICKER_SLAB_ID:
+        return 0
     if wrapped > 0:
         return int(wrapped)
-    if charm_id == STICKER_SLAB_ID:
-        if pattern > 0:
-            return int(pattern)
-        if highlight_reel > 0:
-            return int(highlight_reel)
+    if pattern > 0:
+        return int(pattern)
+    if highlight_reel > 0:
+        return int(highlight_reel)
     return 0
 
 
@@ -1161,11 +1162,14 @@ def _parse_numeric(
         return _finalize_code(item, paint_id, seed, wear, slots, command, paints=paints, stickers=stickers)
     if len(trailing) == 12 and command in ("gen", "g", "gl", "gengl"):
         # !gen / cs2inspects !g: five sticker pairs followed by keychain id and pattern.
+        # For plain !gen, require charm_id > 0 so 2-sticker extended codes (12 numbers
+        # where trailing[10] is rotation=0 and trailing[11] is scale=1) keep parsing as extended.
         classic = None
         try:
             charm_id = _integer(trailing[10], "Charm id", minimum=0)
             charm_pattern = _integer(trailing[11], "Charm pattern", minimum=0)
-            classic = _sticker_pair_slots(trailing[:10], stickers)
+            if command != "gen" or charm_id > 0:
+                classic = _sticker_pair_slots(trailing[:10], stickers)
         except LoadoutError:
             classic = None
         if classic is not None:
@@ -1251,29 +1255,17 @@ def _parse_gens(
     charm_pattern = _integer(trailing[36], "Charm pattern", minimum=0)
     stat_flag = _integer(trailing[30], "StatTrak flag", minimum=0, maximum=1)
     stat_kills = _integer(trailing[31], "StatTrak kills", minimum=0, maximum=1048575)
-    rest_tokens = trailing[37:]
-    wrapped_extra = 0
-    if (
-        charm_id == STICKER_SLAB_ID
-        and charm_pattern == 0
-        and rest_tokens
-        and _INT.match(rest_tokens[0])
-    ):
-        candidate = int(rest_tokens[0])
-        if candidate > 0 and (stickers is None or candidate in stickers):
-            wrapped_extra = candidate
-            rest_tokens = rest_tokens[1:]
     charm = (
         GenCharm(
             id=charm_id,
             pattern=charm_pattern,
             offset=(charm_x, charm_y, charm_z),
-            wrapped_sticker=_wrapped_sticker(charm_id, charm_pattern, wrapped_extra),
+            wrapped_sticker=_wrapped_sticker(charm_id, charm_pattern),
         )
         if charm_id > 0
         else None
     )
-    nametag = " ".join(rest_tokens).strip() or None
+    nametag = " ".join(trailing[37:]).strip() or None
     return _finalize_code(
         item,
         paint_id,

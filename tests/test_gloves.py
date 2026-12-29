@@ -585,3 +585,9 @@ def test_gen1_sparse_strips_without_layer0_do_not_crash():
     tex_only2 = {**tex, "g_tLayerMask": mask_only2}
     out_only2 = gloves.compose(vals, tex_only2, 32, wear=0.35)
     assert out_only2["colour"].shape == (32, 32, 3)
+
+
+def test_cuff_profile_fit_ignores_nan_rows_cleanly():
+    arm = [(0.93, float("nan"), 0.0), (0.93, -0.03, 0.0), (0.93, 0.0, 0.03), (0.93, 0.0, -0.03)]
+    cuff = [(0.91, 0.045, 0.0), (0.91, -0.045, 0.0), (0.91, 0.0, 0.045), (0.91, 0.0, -0.045)]
+    assert gloves.cuff_profile_fit(arm, cuff) is None

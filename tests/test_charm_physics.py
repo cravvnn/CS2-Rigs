@@ -149,3 +149,15 @@ def test_bake_pendulum_returns_matching_frame_count_and_smooth_swing():
     q_mid = cp.quat_mul(*baked[15])
     assert abs(q_mid[0] - 1.0) > 0.01
     assert cp.bake_pendulum([], fps=30.0) == []
+
+
+def test_step_pendulum_static_tilted_matches_static_gravity_hang_without_snap():
+    rot = _rot_y(math.radians(45.0))
+    params = cp.CharmPhysicsParams()
+    q2_s, q3_s = cp.static_gravity_hang(rot, params=params)
+    state = cp.initial_state((0.0, 0.0, 0.0), rot, params=params, frame=1)
+    _, q2_d, q3_d = cp.step_pendulum(state, (0.0, 0.0, 0.0), rot, 1.0 / 30.0, params=params, frame=2)
+    # Cosine of half-angle between static frame 1 and dynamic frame 2 should be ~1.0 (no 12 deg snap).
+    dot2 = abs(sum(a * b for a, b in zip(q2_s, q2_d)))
+    dot3 = abs(sum(a * b for a, b in zip(q3_s, q3_d)))
+    assert dot2 > 0.9999 and dot3 > 0.9999
