@@ -333,6 +333,8 @@ def _make_additive_material(
     taper_u: bool = False,
     v_repeat: float = 1.0,
     alpha_power: float = 1.0,
+    desaturate: bool = False,
+    facing_fade: float = 0.0,
 ) -> bpy.types.Material:
     """Additive VFX shader (Cycles + Blender 5.3 EEVEE parity, shadow-ray gated)."""
     mat = bpy.data.materials.new(_unique_name(name, bpy.data.materials))
@@ -372,17 +374,30 @@ def _make_additive_material(
         tree.links.new(alpha_sock, pow_node.inputs[0])
         alpha_sock = pow_node.outputs["Value"]
 
+    color_sock = tex.outputs["Color"]
+    if desaturate:
+        bw = tree.nodes.new("ShaderNodeRGBToBW")
+        bw.location = (-400, 260)
+        tree.links.new(color_sock, bw.inputs["Color"])
+        # Convert scalar luminance to greyscale vector so tint controls exact hue (e.g. pure cyan Zeus).
+        comb = tree.nodes.new("ShaderNodeCombineXYZ")
+        comb.location = (-320, 260)
+        tree.links.new(bw.outputs["Val"], comb.inputs["X"])
+        tree.links.new(bw.outputs["Val"], comb.inputs["Y"])
+        tree.links.new(bw.outputs["Val"], comb.inputs["Z"])
+        color_sock = comb.outputs["Vector"]
+
     # Mandatory: RGB * Alpha so both alpha-masked (particle_glow_04) and RGB-only textures work!
     premul = tree.nodes.new("ShaderNodeVectorMath")
     premul.operation = "SCALE"
-    premul.location = (-240, 220)
-    tree.links.new(tex.outputs["Color"], premul.inputs[0])
+    premul.location = (-200, 220)
+    tree.links.new(color_sock, premul.inputs[0])
     tree.links.new(alpha_sock, premul.inputs["Scale"])
 
     tint = tree.nodes.new("ShaderNodeVectorMath")
     tint.operation = "MULTIPLY"
     tint.inputs[1].default_value = (float(color_rgb[0]), float(color_rgb[1]), float(color_rgb[2]))
-    tint.location = (-80, 220)
+    tint.location = (-40, 220)
     tree.links.new(premul.outputs["Vector"], tint.inputs[0])
     emissive_rgb = tint.outputs["Vector"]
 
@@ -394,6 +409,34 @@ def _make_additive_material(
         tree.links.new(emissive_rgb, masked.inputs[0])
         tree.links.new(taper_sock, masked.inputs["Scale"])
         emissive_rgb = masked.outputs["Vector"]
+
+    if facing_fade > 0.0:
+        # Smoothstep grazing-angle cutoff: 0.0 at side profile (|N·I| <= 0.35), 1.0 head-on (|N·I| >= 0.78),
+        # so perpendicular muzzle star discs never show up as thin vertical blades from the side.
+        lw = tree.nodes.new("ShaderNodeLayerWeight")
+        lw.inputs["Blend"].default_value = 0.5
+        lw.location = (-260, -140)
+        inv_f = tree.nodes.new("ShaderNodeMath")
+        inv_f.operation = "SUBTRACT"
+        inv_f.use_clamp = True
+        inv_f.inputs[0].default_value = 1.0
+        inv_f.location = (-80, -140)
+        tree.links.new(lw.outputs["Facing"], inv_f.inputs[1])
+        f_ramp = tree.nodes.new("ShaderNodeMapRange")
+        f_ramp.interpolation_type = "SMOOTHSTEP"
+        f_ramp.clamp = True
+        f_ramp.inputs["From Min"].default_value = 0.48
+        f_ramp.inputs["From Max"].default_value = 0.85
+        f_ramp.inputs["To Min"].default_value = 0.0
+        f_ramp.inputs["To Max"].default_value = 1.0
+        f_ramp.location = (90, -140)
+        tree.links.new(inv_f.outputs["Value"], f_ramp.inputs["Value"])
+        f_scale = tree.nodes.new("ShaderNodeVectorMath")
+        f_scale.operation = "SCALE"
+        f_scale.location = (250, 100)
+        tree.links.new(emissive_rgb, f_scale.inputs[0])
+        tree.links.new(f_ramp.outputs["Result"], f_scale.inputs["Scale"])
+        emissive_rgb = f_scale.outputs["Vector"]
 
     emission = tree.nodes.new("ShaderNodeEmission")
     emission.name = _EMISSION_NODE_NAME
@@ -620,7 +663,7 @@ def _build_muzzle_flash_object(
     materials: list[bpy.types.Material] = []
 
     if is_taser:
-        # Zeus x27: electric cyan-blue ignition flare, soft glow halo, and forward spark streaks.
+        # Zeus x27: pure electric cyan-blue ignition flare (desaturated so zero orange), soft glow halo, and sparks.
         img_flare = _load_vfx_image(sess, vfx_core.TEX_FLARE, owner, image_cache)
         img_glow = _load_vfx_image(sess, vfx_core.TEX_GLOW, owner, image_cache)
         img_spark = _load_vfx_image(sess, vfx_core.TEX_SPARK, owner, image_cache)
@@ -629,63 +672,58 @@ def _build_muzzle_flash_object(
             f"{root.name} Zeus Flare",
             owner,
             img_flare,
-            (0.65, 0.94, 1.0),
-            base_strength * 1.25,
+            (0.45, 0.85, 1.0),
+            base_strength * 1.45,
+            desaturate=True,
+            facing_fade=1.6,
         )
         mat_glow = _make_additive_material(
             f"{root.name} Zeus Glow",
             owner,
             img_glow,
-            eff.flash_color,
-            base_strength * 0.25,
-            alpha_power=2.6,
+            (0.24, 0.68, 1.0),
+            base_strength * 0.28,
+            alpha_power=2.8,
+            desaturate=True,
         )
         mat_spark = _make_additive_material(
             f"{root.name} Zeus Sparks",
             owner,
             img_spark,
-            (0.12, 0.78, 1.0),
-            base_strength * 1.4,
+            (0.35, 0.82, 1.0),
+            base_strength * 1.5,
+            desaturate=True,
         )
         materials = [mat_flare, mat_glow, mat_spark]
 
-        # Front + angled electric star flares at the taser prongs.
-        for ang, y_off, rad_mult in ((roll, -0.015 * scale, 1.0), (roll + 0.78, -0.028 * scale, 0.85)):
+        # Front + angled electric star flares at the taser prongs (faded smoothly at side angles).
+        for ang, y_off, rad_mult in ((roll, -0.015 * scale, 0.85), (roll + 0.78, -0.025 * scale, 0.72)):
             r = radius * rad_mult
             u = Vector((math.cos(ang), 0.0, math.sin(ang))) * r
             v = Vector((-math.sin(ang), 0.0, math.cos(ang))) * r
             c = Vector((0.0, y_off, 0.0))
             _append_quad(verts, faces, uvs, mat_indices, c - u - v, c + u - v, c + u + v, c - u + v, 0)
 
-        # Crossed glow halo.
-        gr = radius * 1.15
-        for plane_ang in (0.0, math.pi * 0.5):
-            u = Vector((math.cos(plane_ang), 0.0, math.sin(plane_ang))) * gr
-            v = Vector((0.0, -gr, 0.0))
-            c = Vector((0.0, -0.03 * scale, 0.0))
-            _append_quad(verts, faces, uvs, mat_indices, c - u - v, c + u - v, c + u + v, c - u + v, 1)
+        # 3-axis crossed glow halo so it reads round and volumetric from every angle (never a flat disc).
+        gr = radius * 1.05
+        gc = Vector((0.0, -0.025 * scale, 0.0))
+        for u_vec, v_vec in (
+            (Vector((gr, 0.0, 0.0)), Vector((0.0, -gr, 0.0))),
+            (Vector((0.0, 0.0, gr)), Vector((0.0, -gr, 0.0))),
+            (Vector((gr, 0.0, 0.0)), Vector((0.0, 0.0, gr))),
+        ):
+            _append_quad(verts, faces, uvs, mat_indices, gc - u_vec - v_vec, gc + u_vec - v_vec, gc + u_vec + v_vec, gc - u_vec + v_vec, 1)
 
-        # 5 radial forward electric spark streaks.
-        for idx in range(5):
-            a = roll + idx * (math.tau / 5.0) + rng.uniform(-0.2, 0.2)
-            spread = rng.uniform(0.28, 0.65)
+        # 6 radial forward electric spark streaks (crossed for every viewing angle).
+        for idx in range(6):
+            a = roll + idx * (math.tau / 6.0) + rng.uniform(-0.2, 0.2)
+            spread = rng.uniform(0.25, 0.62)
             d = Vector((math.cos(a) * spread, -1.0, math.sin(a) * spread)).normalized()
-            side = d.cross(Vector((0.0, 0.0, 1.0)) if abs(d.z) < 0.9 else Vector((1.0, 0.0, 0.0))).normalized()
-            w = radius * 0.16
-            l = length * rng.uniform(0.85, 1.35)
+            w = radius * 0.12
+            l = length * rng.uniform(0.75, 1.30)
             p_start = Vector((0.0, -0.01 * scale, 0.0))
             p_end = p_start + d * l
-            _append_quad(
-                verts,
-                faces,
-                uvs,
-                mat_indices,
-                p_start - side * w,
-                p_start + side * w,
-                p_end + side * w,
-                p_end - side * w,
-                2,
-            )
+            _append_crossed_ribbon(verts, faces, uvs, mat_indices, p_start, p_end, w, 2, head_v=1.0, tail_v=0.0)
     else:
         img_flame = _load_vfx_image(sess, vfx_core.TEX_MUZZLE_FLAME, owner, image_cache)
         img_core = _load_vfx_image(sess, vfx_core.TEX_MUZZLE_CORE, owner, image_cache)
@@ -703,21 +741,22 @@ def _build_muzzle_flash_object(
             owner,
             img_flame,
             eff.flash_color,
-            base_strength * 1.05,
+            base_strength * 1.15,
         )
         mat_core = _make_additive_material(
             f"{root.name} Muzzle Core",
             owner,
             img_core,
             hot_core_color,
-            base_strength * 1.35,
+            base_strength * 1.45,
         )
         mat_star = _make_additive_material(
             f"{root.name} Muzzle Star",
             owner,
             img_star,
             eff.flash_color,
-            base_strength * 1.15,
+            base_strength * 1.20,
+            facing_fade=1.6,
         )
         mat_flare = _make_additive_material(
             f"{root.name} Muzzle Flare",
@@ -725,40 +764,42 @@ def _build_muzzle_flash_object(
             img_flare,
             hot_core_color,
             base_strength * 0.90,
+            facing_fade=1.5,
         )
         mat_glow = _make_additive_material(
             f"{root.name} Muzzle Glow",
             owner,
             img_glow,
             eff.flash_color,
-            base_strength * 0.16,
-            alpha_power=2.8,
+            base_strength * 0.14,
+            alpha_power=3.0,
         )
         materials = [mat_flame, mat_core, mat_star, mat_flare, mat_glow]
 
-        # 3 crossed longitudinal flame fins (0, 60, 120 deg around -Y).
-        y_back = 0.012 * scale
-        y_front = -length * 1.05
-        fin_half_w = radius * 0.78
+        # 3 crossed longitudinal flame fins (0, 60, 120 deg around -Y), gently flaring out from muzzle tip.
+        y_back = 0.008 * scale
+        y_front = -length * 1.12
+        fin_back_w = radius * 0.52
+        fin_front_w = radius * 0.92
         for idx in range(3):
             ang = roll + idx * (math.pi / 3.0)
-            rad_dir = Vector((math.cos(ang), 0.0, math.sin(ang))) * fin_half_w
+            rad_unit = Vector((math.cos(ang), 0.0, math.sin(ang)))
             _append_quad(
                 verts,
                 faces,
                 uvs,
                 mat_indices,
-                Vector((0.0, y_back, 0.0)) - rad_dir,
-                Vector((0.0, y_back, 0.0)) + rad_dir,
-                Vector((0.0, y_front, 0.0)) + rad_dir,
-                Vector((0.0, y_front, 0.0)) - rad_dir,
+                Vector((0.0, y_back, 0.0)) - rad_unit * fin_back_w,
+                Vector((0.0, y_back, 0.0)) + rad_unit * fin_back_w,
+                Vector((0.0, y_front, 0.0)) + rad_unit * fin_front_w,
+                Vector((0.0, y_front, 0.0)) - rad_unit * fin_front_w,
                 0,
             )
 
         # 2 staggered inner hot-core fins (30, 120 deg around -Y).
-        core_back = 0.008 * scale
-        core_front = -length * 0.65
-        core_half_w = radius * 0.50
+        core_back = 0.006 * scale
+        core_front = -length * 0.72
+        core_half_w = radius * 0.54
         for idx in range(2):
             ang = roll + math.pi / 6.0 + idx * (math.pi / 2.0)
             rad_dir = Vector((math.cos(ang), 0.0, math.sin(ang))) * core_half_w
@@ -774,26 +815,29 @@ def _build_muzzle_flash_object(
                 1,
             )
 
-        # Front muzzle-brake 4-point star disc perpendicular to -Y.
-        star_r = radius * 1.05
+        # Front muzzle-brake 4-point star disc perpendicular to -Y (smoothstep-faded edge-on via facing_fade).
+        star_r = radius * 0.78
         star_c = Vector((0.0, -0.015 * scale, 0.0))
         su = Vector((math.cos(roll), 0.0, math.sin(roll))) * star_r
         sv = Vector((-math.sin(roll), 0.0, math.cos(roll))) * star_r
         _append_quad(verts, faces, uvs, mat_indices, star_c - su - sv, star_c + su - sv, star_c + su + sv, star_c - su + sv, 2)
 
-        # Compact ignition flare diamond near muzzle tip.
-        fr = radius * 0.72
+        # Compact ignition flare diamond near muzzle tip (gracefully fades edge-on via facing_fade).
+        fr = radius * 0.65
         fc = Vector((0.0, -0.020 * scale, 0.0))
         fu = Vector((math.cos(roll + 0.4), 0.0, math.sin(roll + 0.4))) * fr
         fv = Vector((-math.sin(roll + 0.4), 0.0, math.cos(roll + 0.4))) * fr
         _append_quad(verts, faces, uvs, mat_indices, fc - fu - fv, fc + fu - fv, fc + fu + fv, fc - fu + fv, 3)
 
-        # Soft radial optical bloom halo (smooth power falloff, zero hard ring).
-        gr = radius * 1.28
-        gc = Vector((0.0, -0.030 * scale, 0.0))
-        gu = Vector((gr, 0.0, 0.0))
-        gv = Vector((0.0, 0.0, gr))
-        _append_quad(verts, faces, uvs, mat_indices, gc - gu - gv, gc + gu - gv, gc + gu + gv, gc - gu + gv, 4)
+        # 3-axis volumetric radial bloom halo so glow looks identical from side, 3/4, and front.
+        gr = radius * 1.15
+        gc = Vector((0.0, -0.045 * scale, 0.0))
+        for u_vec, v_vec in (
+            (Vector((gr, 0.0, 0.0)), Vector((0.0, 0.0, gr))),
+            (Vector((0.0, -gr, 0.0)), Vector((0.0, 0.0, gr))),
+            (Vector((gr, 0.0, 0.0)), Vector((0.0, -gr, 0.0))),
+        ):
+            _append_quad(verts, faces, uvs, mat_indices, gc - u_vec - v_vec, gc + u_vec - v_vec, gc + u_vec + v_vec, gc - u_vec + v_vec, 4)
 
     mesh = _finalize_mesh(f"{root.name} Muzzle Flash{label_suffix}", owner, verts, faces, uvs, mat_indices, materials)
     obj = bpy.data.objects.new(_unique_name(f"{root.name} Muzzle Flash{label_suffix}", bpy.data.objects), mesh)
@@ -953,45 +997,36 @@ def _build_tracer_object(
             f"{root.name} Zeus Arc",
             owner,
             img_arc,
-            eff.tracer_color,
-            strength * 1.45,
+            (0.32, 0.78, 1.0),
+            strength * 1.65,
             taper_v=True,
             taper_u=True,
-            v_repeat=2.2,
+            v_repeat=2.8,
+            desaturate=True,
         )
         mat_spark = _make_additive_material(
             f"{root.name} Zeus Arc Sparks",
             owner,
             img_spark,
-            (0.10, 0.72, 1.0),
-            strength * 1.35,
+            (0.45, 0.88, 1.0),
+            strength * 1.45,
+            desaturate=True,
         )
         materials = [mat_arc, mat_spark]
 
-        # 2 intertwined electric arcs + crackle sparks along the primary arc.
+        # 2 intertwined finer-subdivided electric arcs + subtle blue crackle sparks along the primary arc.
         spine = _append_zigzag_arc(
-            verts, faces, uvs, mat_indices, max(0.02, tail_dist), head_dist, half_w * 1.15, 0, rng, segments=14, jitter_amp=0.065 * scale
+            verts, faces, uvs, mat_indices, max(0.02, tail_dist), head_dist, half_w * 0.95, 0, rng, segments=22, jitter_amp=0.045 * scale
         )
         _append_zigzag_arc(
-            verts, faces, uvs, mat_indices, max(0.02, tail_dist), head_dist, half_w * 0.85, 0, rng, segments=12, jitter_amp=0.095 * scale
+            verts, faces, uvs, mat_indices, max(0.02, tail_dist), head_dist, half_w * 0.68, 0, rng, segments=18, jitter_amp=0.072 * scale
         )
-        for pt in spine[2:-1:2]:
+        for pt in spine[3:-2:3]:
             ang = rng.uniform(0.0, math.tau)
-            sd = Vector((math.cos(ang) * 0.8, rng.uniform(-0.6, 0.2), math.sin(ang) * 0.8)).normalized()
-            side = sd.cross(Vector((0.0, 0.0, 1.0)) if abs(sd.z) < 0.9 else Vector((1.0, 0.0, 0.0))).normalized()
-            sl = 0.09 * scale
-            sw = 0.018 * scale
-            _append_quad(
-                verts,
-                faces,
-                uvs,
-                mat_indices,
-                pt - side * sw,
-                pt + side * sw,
-                pt + sd * sl + side * sw,
-                pt + sd * sl - side * sw,
-                1,
-            )
+            sd = Vector((math.cos(ang) * 0.75, rng.uniform(-0.7, 0.1), math.sin(ang) * 0.75)).normalized()
+            sl = 0.065 * scale
+            sw = 0.011 * scale
+            _append_crossed_ribbon(verts, faces, uvs, mat_indices, pt, pt + sd * sl, sw, 1, head_v=1.0, tail_v=0.0)
     else:
         img_tracer = _load_vfx_image(sess, vfx_core.TEX_TRACER, owner, image_cache)
         mat_tracer = _make_additive_material(
@@ -999,10 +1034,12 @@ def _build_tracer_object(
             owner,
             img_tracer,
             eff.tracer_color,
-            strength,
+            strength * 1.35,
         )
         materials.append(mat_tracer)
 
+        # Ensure tracer ribbon reads cleanly past muzzle flash from side & 3/4 views.
+        ribbon_half_w = max(half_w * 1.25, 0.012 * scale)
         dirs = vfx_core.pellet_directions(eff.num_pellets, seed=state.seed + seed_offset)
         for d_tuple in dirs:
             d_vec = Vector(d_tuple)
@@ -1010,7 +1047,7 @@ def _build_tracer_object(
             p_head = d_vec * head_dist
             # V = 0 at leading bullet tip (p_head), V = 1 at fading tail (p_tail)!
             _append_crossed_ribbon(
-                verts, faces, uvs, mat_indices, p_tail, p_head, half_w, 0, head_v=0.0, tail_v=1.0
+                verts, faces, uvs, mat_indices, p_tail, p_head, ribbon_half_w, 0, head_v=0.0, tail_v=1.0
             )
 
         if eff.tracer_style == "sniper_wisp":
@@ -1073,10 +1110,12 @@ def _build_smoke_object(
     mat_indices: list[int] = []
     materials: list[bpy.types.Material] = []
 
+    is_taser = eff.tracer_style == "taser_arc"
     base_size = eff.smoke_scale * state.scale
-    base_opacity = max(0.0, min(0.9, eff.smoke_opacity * max(0.35, min(1.6, state.intensity)) * opacity_scale))
+    taser_mult = 0.42 if is_taser else 1.0
+    base_opacity = max(0.0, min(0.9, eff.smoke_opacity * max(0.35, min(1.6, state.intensity)) * opacity_scale * taser_mult))
 
-    num_puffs = 4
+    num_puffs = 2 if is_taser else 4
     for idx in range(num_puffs):
         img = _load_vfx_image(sess, vfx_core.TEX_SMOKE, owner, image_cache, frame=idx)
         mat = _make_smoke_material(
@@ -1090,26 +1129,25 @@ def _build_smoke_object(
         materials.append(mat)
 
         frac = (idx + 0.4) / num_puffs
-        half_s = base_size * (0.45 + 0.38 * frac)
+        half_s = base_size * (0.45 + 0.40 * frac)
         center = Vector(
             (
                 rng.uniform(-0.025, 0.025) * state.scale,
-                -(0.04 + 0.22 * frac) * state.scale,
+                -(0.05 + 0.24 * frac) * state.scale,
                 (0.015 + 0.08 * frac) * state.scale,
             )
         )
-        # Crossed pair of tilted cards per puff so smoke reads cleanly from side, 3/4, and front.
-        for tilt_deg in (idx * 37.0, idx * 37.0 + 72.0):
-            rot = Euler(
-                (
-                    math.radians(rng.uniform(-22.0, 22.0)),
-                    math.radians(tilt_deg),
-                    math.radians(rng.uniform(-35.0, 35.0)),
-                ),
-                "XYZ",
-            ).to_matrix()
-            u = rot @ Vector((half_s, 0.0, 0.0))
-            v = rot @ Vector((0.0, 0.0, half_s))
+        # True 3D multi-orientation puff (side-facing Y-Z + front-facing X-Z + tilted cross) so puffs stay plush from EVERY angle.
+        spin = rng.uniform(0.0, math.tau)
+        for base_u, base_v in (
+            (Vector((0.0, -half_s, 0.0)), Vector((0.0, 0.0, half_s))),
+            (Vector((half_s, 0.0, 0.0)), Vector((0.0, 0.0, half_s))),
+            (Vector((half_s * 0.72, -half_s * 0.72, 0.0)), Vector((0.0, 0.0, half_s))),
+        ):
+            ang = spin + rng.uniform(-0.45, 0.45)
+            ca, sa = math.cos(ang), math.sin(ang)
+            u = base_u * ca + base_v * sa
+            v = -base_u * sa + base_v * ca
             _append_quad(verts, faces, uvs, mat_indices, center - u - v, center + u - v, center + u + v, center - u + v, idx)
 
     mesh = _finalize_mesh(f"{root.name} Barrel Smoke{label_suffix}", owner, verts, faces, uvs, mat_indices, materials)
