@@ -19,7 +19,7 @@
 
 Import any CT or T agent with a 71-control full-body rig (or first-person viewmodel arms with a 52-control pose rig and calibrated POV camera), apply any finish with render-time pearlescence, gloves with cloth sheen and anisotropy, glitter/holo/foil/lenticular stickers, charms, StatTrak, Name Tags, agent patches or utility props — or paste a `!gen` code to build a loadout in one click — chain the game's own animation clips, and drop the scene into a real CS2 map with live view-distance cropping, spawns, camera paths, real skies and lighting. Everything is converted from the game files on your disk, offline.
 
-**Current release: 0.8.1-alpha · Windows x64 · Blender 5.3.**
+**Current release: 0.9.0-alpha · Windows x64 · Blender 5.3.**
 
 > **Alpha.** Expect rough edges and report what breaks. CS2 Rigs only reads the
 > game files on disk. It never opens, injects into or talks to the running game.
@@ -98,12 +98,12 @@ The game is found through Steam. If it is somewhere unusual, set **Game Folder**
 
 ## Features
 
-- **Agents & first-person arms.** All 80 third-person agents (with **Auto-Add Pose Controls** enabled by default) plus first-person viewmodel arms with agent sleeves, custom gloves, a calibrated Source 2 POV camera, and a 52-control first-person IK/FK + finger pose rig.
-- **Weapons, part controls & props.** Every weapon and knife (held, standalone, or stacked on **Back / Hip / Belt** holsters) with non-destructive **Part Controls** for magazines, bolts, slides, triggers, silencers and knife blades; all 143 charms (with live **Pattern `0–100000`** recoloring, live gravity hang & pendulum **Physics** with keyframe baking, and Sticker Slab charms displaying real wrapped stickers inside), native dot-matrix StatTrak LEDs, engraved Name Tags, Dual Berettas left-hand tracking, **Agent Patches**, and standalone **Props** (C4 with live `7355608` LED readout, grenades, defuse kit, handheld defuser with live cables & **Defuse Pose**, Zeus x27 and chicken).
+- **Agents & first-person arms.** All 80 third-person agents (with **Auto-Add Pose Controls** enabled by default, authentic `F_CLOTH_SHADING` cloth/skin materials, and translucent tinted glass for visors, aviator sunglasses and spectacles) plus first-person viewmodel arms with agent sleeves, custom gloves, a calibrated Source 2 POV camera, and a 52-control first-person IK/FK + finger pose rig.
+- **Weapons, part controls & props.** Every weapon and knife (held, standalone, or stacked on **Back / Hip / Belt** holsters) with non-destructive **Part Controls** for magazines, bolts, slides, triggers, silencers and knife blades; all 143 charms (with surface-aligned `KeychainMarkup` mounts including pistol rear slides, live **Pattern `0–100000`** recoloring, live gravity hang & pendulum **Physics** with keyframe baking, and Sticker Slab charms displaying real wrapped stickers inside), native dot-matrix StatTrak LEDs, engraved Name Tags, Dual Berettas left-hand tracking, **Agent Patches**, and standalone **Props** (C4 with live `7355608` LED readout, grenades, defuse kit, handheld defuser with live cables & **Defuse Pose**, Zeus x27 and all 6 CS2 chicken props).
 - **Render-time shader fidelity.** Real pearlescence for Printstream and anodized Doppler/Gamma Doppler finishes, glitter micro-flake / holo / foil / lenticular sticker shaders across 11,918 kits, cloth sheen and anisotropic gloss for gloves, `!gen` / `!gengl` code paste & copy, and complete **Loadout Presets** capturing the full agent + weapon + attachments + patches setup.
 - **Animation clips & NLA chaining.** Every third-person and viewmodel game clip with a visual Clip Browser, **Append to NLA** clip chaining with smooth crossfades, and an **In-Place** horizontal root-motion lock.
 - **Full-body & first-person pose controls.** 71 controls on third-person agents (root, pelvis, spine, neck, head, IK/FK arms and legs, 38 finger curls, clamped eye tracking with **Eye Target Locked to World** and **Eye Blink**, weapon/hand follow switches) and 52 controls on first-person arms, both with **Rig Mode / Clip Mode** pose capture.
-- **Maps, live environments, hybrid lightmaps, cropping & campaths.** Game maps with real HDR `.exr` skyboxes, calibrated lights, indoor cubemap probes, **Toggleable Hybrid Map Lightmaps** (CS2 `irradiance` + `directional_irradiance` + live Sun), **Live Environment** controls (Time of Day presets, synced Sun/sky rotation, real CS2 Distance Fog, animated `prop_dynamic` fans/flags/cloth, live Wetness & Puddles, and 3–4 s **Map Environment Only** mode), non-destructive **Crop Around View**, **Live View** real-time distance streaming, **Crop to Location**, spawn/bombsite/callout **Teleport**, **HLAE & SourceMVM camera path import**, plus a one-click **Studio** kit and standalone 21-sky CS2 HDRI picker.
+- **Maps, live environments, hybrid lightmaps, cropping, studio & HDRIs.** Game maps with real HDR `.exr` skyboxes, calibrated lights, indoor cubemap probes, **Toggleable Hybrid Map Lightmaps** (CS2 `irradiance` + `directional_irradiance` + live Sun), **Live Environment** controls (Time of Day presets, synced Sun/sky rotation, real CS2 Distance Fog, animated `prop_dynamic` fans/flags/cloth, live Wetness & Puddles, and 3–4 s **Map Environment Only** mode), non-destructive **Crop Around View**, **Live View** real-time distance streaming, **Crop to Location**, spawn/bombsite/callout **Teleport**, **HLAE & SourceMVM camera path import**, plus a full **Studio & HDRI** suite with 9 lighting presets, 4 backdrop modes (including Cycles + EEVEE reflective floor & shadow catcher), 5 camera framings with DoF, saved custom studio looks, 31 CS2 HDRIs + custom `.exr`/`.hdr` folder support, and a visual **Look & HDRI Browser** popout.
 
 ### Agents, clips and NLA chaining
 
@@ -176,7 +176,7 @@ Choose a map and press **Add Map** (3–5 minutes and ~1 GB the first time, seco
 - **Live Environment Controls:** Switch 1-click **Time of Day** presets (`Default`, `Golden Hour`, `Overcast`, `Night`), rotate **Sun Azimuth** in sync with the HDR sky, toggle real CS2 **Distance Fog** (`env_gradient_fog` / `env_cubemap_fog`), dial live **Wetness & Puddles** right through linked map materials, and toggle or scale speed (`0.1x–4.0x`) on real animated `prop_dynamic` fans, flags, cloth, vents and seagulls.
 - **Cropping, Teleport & Map Cameras:** Use **Crop Around View**, **Live View** real-time distance streaming (works in Walk/Fly mode and Camera View), **Crop to Location**, and **Teleport** to any CT/T/deathmatch spawn, bombsite, map camera or callout.
 - **Camera Paths:** **Import Camera Path** imports HLAE `.xml`/`.bvh` and SourceMVM `.campath.json` camera paths keyframed at the scene's FPS with matching Source Hor+ FOV.
-- **Studio & CS2 HDRIs:** open **Studio** to light any scene with 21 standalone CS2 skies (live **HDRI Strength** and **HDRI Rotation**) or a one-click 3-point **Studio** (`Studio`, `Dark` or `Rim`) with 360° glossy softbox reflections for Gold stickers and metallic finishes, seamless backdrop, framed camera and turntable.
+- **Studio & CS2 HDRIs:** open **Studio** (or the visual **Browse Looks & HDRIs** popout) to light any scene with 31 real CS2 HDRIs (21 skies, 9 hidden inspect/interior/sunset EXRs, `ar_pool_day`, plus your own custom `.exr`/`.hdr` folder) with live **Strength**, **Rotation**, **Kelvin Temperature**, and **Camera Background** (`HDRI`, `Blurred`, `Solid`, `Transparent`), or build a 1-click **Studio** with 9 presets (`Studio`, `Dark`, `Rim`, `Inspect`, `Showcase`, `Esports`, `Neon`, `Warm`, `High Key`), 4 backdrops (`Seamless Bowl`, `Reflective Floor`, `Shadow Catcher`, `Solid`), 5 camera framings with optional DoF, turntable, and reusable saved presets — matched across Cycles and EEVEE.
 
 <table>
   <tr>
@@ -212,11 +212,11 @@ Include the CS2 Rigs version, what you chose and pressed, and `cs2-rigs.log` (**
 
 ## Development
 
-`cs2_rigs/core` has no Blender imports and is covered by 757 unit tests in `tests/` (plus 4 formal TLA+ state models in `specs/`):
+`cs2_rigs/core` has no Blender imports and is covered by 799 unit tests in `tests/` (plus 4 formal TLA+ state models in `specs/`):
 
     .venv\Scripts\python -m pytest -q tests
 
-Headless Blender checks live in `tools/` (`panel_check.py`, `rig_check.py`, `fp_rig_check.py`, `eyes_check.py`, `shader_check.py`, `parts_props_check.py`, `mapcrop_check.py`, `livemaps_check.py`, `lightmaps_check.py`, `mapbuild_live_check.py`, `polish_check.py`, `weapon_check.py`, `reopen_check.py`, `map_check.py`, `smoke_blender.py`). Build the extension zip with:
+Headless Blender checks live in `tools/` (`panel_check.py`, `rig_check.py`, `fp_rig_check.py`, `eyes_check.py`, `shader_check.py`, `parts_props_check.py`, `glove_check.py`, `studio_v090_check.py`, `mapcrop_check.py`, `livemaps_check.py`, `lightmaps_check.py`, `mapbuild_live_check.py`, `weapon_check.py`, `reopen_check.py`, `map_check.py`, `smoke_blender.py`). Build the extension zip with:
 
     blender --command extension build --source-dir cs2_rigs --output-dir dist
 
