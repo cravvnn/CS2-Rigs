@@ -408,6 +408,16 @@ def _owned(role: str, owner: str) -> list[bpy.types.Object]:
     ]
 
 
+def _material_images(material: bpy.types.Material) -> set[bpy.types.Image]:
+    if material.node_tree is None:
+        return set()
+    return {
+        node.image
+        for node in material.node_tree.nodes
+        if node.type == "TEX_IMAGE" and node.image is not None
+    }
+
+
 def _remove_owned(role: str, owner: str) -> None:
     objects = _owned(role, owner)
     if not objects:
@@ -415,6 +425,22 @@ def _remove_owned(role: str, owner: str) -> None:
     collections = {collection for obj in objects for collection in obj.users_collection}
     meshes = {obj.data for obj in objects if obj.type == "MESH" and obj.data is not None}
     curves = {obj.data for obj in objects if obj.type == "FONT" and obj.data is not None}
+    materials: set[bpy.types.Material] = set()
+    for obj in objects:
+        for slot in getattr(obj, "material_slots", ()):
+            if slot.material is not None:
+                materials.add(slot.material)
+    for mesh in meshes:
+        for mat in mesh.materials:
+            if mat is not None:
+                materials.add(mat)
+    for mat in list(materials):
+        base = mat.get(CHARM_BASE_MATERIAL_PROP)
+        if isinstance(base, bpy.types.Material):
+            materials.add(base)
+    images: set[bpy.types.Image] = set()
+    for mat in materials:
+        images.update(_material_images(mat))
     for obj in objects:
         bpy.data.objects.remove(obj, do_unlink=True)
     for mesh in meshes:
@@ -426,6 +452,16 @@ def _remove_owned(role: str, owner: str) -> None:
     for collection in collections:
         if collection.users == 0 or (not collection.objects and not collection.children):
             bpy.data.collections.remove(collection)
+    while materials:
+        removed = [mat for mat in materials if mat.users == 0]
+        if not removed:
+            break
+        for mat in removed:
+            materials.discard(mat)
+            bpy.data.materials.remove(mat)
+    for image in images:
+        if image.users == 0:
+            bpy.data.images.remove(image)
 
 
 def _owner(root: bpy.types.Object) -> str:
@@ -819,13 +855,14 @@ def _setup_native_stattrak(
     obj, slot_index, vmat_name = _find_stattrak_display(session, objects)
     if obj is None or slot_index is None or not _has_native_stattrak_digits(obj, slot_index):
         return False
-    obj.data = obj.data.copy()
+    if obj.data.users > 1:
+        obj.data = obj.data.copy()
     if not _apply_native_stattrak_uvs(obj, slot_index, kills):
         return False
     base_mat = obj.material_slots[slot_index].material
     if base_mat is not None:
         glowing = base_mat.copy()
-        glowing.name = _unique_object_name(f"{base_mat.name} ({kills})")
+        glowing.name = f"{base_mat.name}.stattrak"
         glowing[LED_MATERIAL_PROP] = owner
         bsdf = _principled(glowing)
         color_node = _upstream_image_node(bsdf.inputs["Base Color"]) if bsdf is not None else None

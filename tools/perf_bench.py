@@ -28,8 +28,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "cs2_rigs") not in sys.path:
     sys.path.insert(0, str(ROOT / "cs2_rigs"))
 
+from core import download as _download
+
 DEFAULT_VPK = Path(r"D:\SteamLibrary\steamapps\common\Counter-Strike Global Offensive\game\csgo\pak01_dir.vpk")
-DEFAULT_CLI = Path(r"C:\Users\Andrew\AppData\Local\cs2-rigs\tools\source2viewer-21.1\Source2Viewer-CLI.exe")
+DEFAULT_CLI = Path.home() / "AppData/Local/cs2-rigs/tools" / f"source2viewer-{_download.CLI_VERSION}" / "Source2Viewer-CLI.exe"
 
 
 def _measure(fn):

@@ -783,7 +783,7 @@ def build_sticker_layer_nodegroup(
     glint_perturb = None
     if is_glitter and sfx_sep is not None and glitter_normal_img is not None and glitter_amount is not None:
         tile = glitter_scale * stickers_mod.GLITTER_TILE_SCALE
-        # Source2 samples g_tGlitterNormalSticker0 at uv*G (point) and (uv+0.5)*G (trilinear).
+        # Source2 samples g_tGlitterNormalSticker0 at uv*G (filtered) and (uv+0.5)*G (LOD 0 / point).
         # Blender's image V is bottom-up, so V = 1 - v_source * G keeps the pattern aligned.
         uv_a = combine_xyz(math_node("MULTIPLY", su_c, tile), math_node("SUBTRACT", 1.0, math_node("MULTIPLY", sv_c, tile)), 0.0)
         uv_b = combine_xyz(
@@ -822,13 +822,18 @@ def build_sticker_layer_nodegroup(
             gy = math_node("SUBTRACT", sep.outputs["Green"], sep.outputs["Red"])
             gz = math_node("SUBTRACT", math_node("SUBTRACT", 1.0, math_node("ABSOLUTE", gx)), math_node("ABSOLUTE", gy))
             n = vmath("NORMALIZE", combine_xyz(gx, gy, gz))
+            facet = tangent_normal_map(encode_normal(n), uv1_name)
             if scale_by_z:
                 n_z = separate_xyz(n)["Z"]
                 flake_ts = vscale(n, n_z)
+                # HLSL reflect(I, v) = I - 2 * dot(I, v) * v without re-normalizing v,
+                # whereas Blender's Normal Map and VectorMath REFLECT normalize their normal.
+                scaled_facet = vscale(facet, n_z)
+                dot_iv = vvalue("DOT_PRODUCT", geom.outputs["Incoming"], scaled_facet)
+                reflected = vmath("SUBTRACT", geom.outputs["Incoming"], vscale(scaled_facet, math_node("MULTIPLY", dot_iv, 2.0)))
             else:
                 flake_ts = n
-            facet = tangent_normal_map(encode_normal(flake_ts), uv1_name)
-            reflected = vmath("REFLECT", geom.outputs["Incoming"], facet)
+                reflected = vmath("REFLECT", geom.outputs["Incoming"], facet)
             sine = vmath("SINE", vscale(reflected, 12.0))
             spark = vmath("MULTIPLY", glitter_spark(sine), splat(tex.outputs["Alpha"]))
             return spark, flake_ts

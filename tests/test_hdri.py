@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from core import hdri
+from core import cache, download, hdri
 from core.converter import Converter, find_cli
 
 REAL_SKYBOX = [
@@ -327,12 +327,11 @@ def test_a_catalogue_from_an_older_version_is_ignored(tmp_path):
 
 GAME = Path(r"D:\SteamLibrary\steamapps\common\Counter-Strike Global Offensive\game\csgo")
 REAL_PACKAGES = [GAME / "pak01_dir.vpk", GAME / "csgo" / "pak01_dir.vpk"]
-DEFAULT_CLI = Path.home() / "AppData/Local/cs2-rigs/tools/source2viewer-21.1/Source2Viewer-CLI.exe"
 
 
 def real_cli() -> Path | None:
     """The converter this machine has, from the environment or the add-on's cache."""
-    return find_cli(os.environ.get("CS2RIG_S2V_CLI")) or (DEFAULT_CLI if DEFAULT_CLI.is_file() else None)
+    return find_cli(os.environ.get("CS2RIG_S2V_CLI")) or download.installed_cli(cache.default_cache_root() / "tools")
 
 
 @pytest.mark.skipif(

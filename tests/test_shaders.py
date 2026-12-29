@@ -110,18 +110,20 @@ def test_shift_character_hue_grey_identity_periodicity_and_doppler():
     shifted_pos = shaders.shift_character_hue(saturated, 0.35)
     assert shifted_pos[2] > saturated[2]
 
-    # Regime selection and metalness transition bias.
+    # Regime selection: Printstream and high-scale anodized finishes (e.g. MP9 Midnight Lily)
+    # stay on smooth iridescence while low-scale finishes use VRF ShiftCharacterHue.
     printstream = shaders.pearlescent(PRINTSTREAM)
     assert printstream.raw_scale == 20.0
     assert printstream.use_hue_shift is False
 
+    midnight_lily = shaders.pearlescent({"F_PAINT_STYLE": 4, "g_flPearlescentScale": 12.0})
+    assert midnight_lily.raw_scale == 12.0
+    assert midnight_lily.metallic_only is True
+    assert midnight_lily.use_hue_shift is False
+
     gamma = shaders.pearlescent({"F_PAINT_STYLE": 4, "g_flPearlescentScale": -0.35})
     assert gamma.raw_scale == -0.35
     assert gamma.use_hue_shift is True
-
-    assert shaders.metalness_transition_bias({}) == 2.0
-    assert shaders.metalness_transition_bias({"g_flMetalnessTransitionBias": 1.5}) == 1.5
-    assert shaders.metalness_transition_bias({"g_flMetalnessTransitionBias": -1.0}) == 2.0
 
 
 GLITTER = {

@@ -29,15 +29,13 @@ PEARLESCENT_MASK_TEXTURE = "g_tPearlescenceMask"
 PEARLESCENT_MASK_SWITCH = "F_PEARLESCENCE_MASK"
 PEARLESCENT_METALLIC_ONLY = "g_bPearlescentOnMetallicOnly"
 PEARLESCENT_GLITTER_NORMAL = "g_tGlitterNormal"
-METALNESS_TRANSITION_BIAS_KEY = "g_flMetalnessTransitionBias"
-DEFAULT_METALNESS_TRANSITION_BIAS = 2.0
 WEAR_VALUE = "g_flWearAmount"
 # Anodized paint styles (ANODIZED, ANODIZED_MULTI, ANODIZED_AIR) coat metallic
 # parts only; gating them on metalness keeps non-metallic rubber handles neutral.
 ANODIZED_STYLES = (3, 4, 5)
 PEARLESCENT_MAX_HUE_CYCLES = 2.2
-# High-scale dielectric finishes (Printstream 20-25) use smooth iridescent coat/thin-film;
-# lower-scale or metallic-only finishes (Doppler, Gamma Doppler, Marble Fade) use VRF ShiftCharacterHue.
+# High-scale finishes (Printstream 20-25, Midnight Lily 12) use smooth iridescent coat/thin-film;
+# lower-scale finishes (Doppler, Gamma Doppler, Marble Fade) use VRF ShiftCharacterHue.
 PEARLESCENT_IRIDESCENT_THRESHOLD = 5.0
 LUMA_WEIGHTS = (0.2125, 0.7154, 0.0721)
 _GREY_AXIS = 1.0 / math.sqrt(3.0)
@@ -84,12 +82,6 @@ def pearlescent_scale(values: dict) -> float:
         if name in values:
             return number(values, name)
     return 0.0
-
-
-def metalness_transition_bias(values: dict) -> float:
-    """Read `g_flMetalnessTransitionBias` (csgo_weapon.frag.slang default 2.0)."""
-    bias = number(values, METALNESS_TRANSITION_BIAS_KEY, DEFAULT_METALNESS_TRANSITION_BIAS)
-    return bias if bias > 0.0 else DEFAULT_METALNESS_TRANSITION_BIAS
 
 
 def shift_character_hue(rgb: tuple[float, float, float], angle_rad: float) -> tuple[float, float, float]:
@@ -162,8 +154,8 @@ class Pearlescent:
 
     @property
     def use_hue_shift(self) -> bool:
-        """True for VRF ShiftCharacterHue finishes (Doppler, Gamma Doppler, Marble Fade)."""
-        return self.enabled and (self.metallic_only or abs(self.scale) < PEARLESCENT_IRIDESCENT_THRESHOLD)
+        """True for low-scale VRF ShiftCharacterHue finishes (Doppler, Gamma Doppler, Marble Fade)."""
+        return self.enabled and abs(self.scale) < PEARLESCENT_IRIDESCENT_THRESHOLD
 
     @property
     def wear_damping(self) -> float:

@@ -1,6 +1,6 @@
 """Wrapper around Source2Viewer-CLI (ValveResourceFormat, MIT). No Blender imports here.
 
-Facts this wrapper relies on, checked against CS2 1.41.9.6 with CLI 21.1:
+Facts this wrapper relies on, checked against CS2 1.42.0.2 with CLI 21.2:
 - An agent exported WITHOUT animations has no skeleton at all, so every model
   export asks for at least one clip.
 - Clips are standalone files in the package; the CLI resolves them onto the

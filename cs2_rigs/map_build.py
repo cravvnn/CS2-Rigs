@@ -115,7 +115,20 @@ def _set_allocator_soft_limit(limit_bytes: int = 2 << 30) -> bool:
     """Hint tbbmalloc to return freed arenas to the OS during large map builds."""
     try:
         root = Path(bpy.app.binary_path).parent
-        dll = next(root.rglob("tbbmalloc.dll"), None)
+        names = ("tbbmalloc.dll",) if sys.platform == "win32" else ("libtbbmalloc.so.2", "libtbbmalloc.so")
+        dll = None
+        for name in names:
+            for candidate in (root / "blender.shared" / name, root / name, root / "lib" / name):
+                if candidate.is_file():
+                    dll = candidate
+                    break
+            if dll is not None:
+                break
+        if dll is None:
+            for name in names:
+                dll = next(root.rglob(name), None)
+                if dll is not None:
+                    break
         if dll is None:
             return False
         lib = ctypes.CDLL(str(dll))
@@ -1674,6 +1687,7 @@ def _add_probe_worlds(probes: list[dict] | None, name: str) -> list[dict]:
 
 def upgrade(existing: Path, out: Path, name: str, extras_path: Path) -> dict[str, int]:
     """Add baked lightmaps to an already built map library, without re-exporting geometry."""
+    _set_allocator_soft_limit()
     bpy.ops.wm.open_mainfile(filepath=str(existing), load_ui=False)
     extras = _read_extras(extras_path)
     if extras is None:

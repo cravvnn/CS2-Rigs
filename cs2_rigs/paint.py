@@ -282,7 +282,9 @@ def _pearl_group() -> bpy.types.ShaderNodeTree:
     """
     existing = bpy.data.node_groups.get(PEARL_GROUP)
     if existing is not None:
-        return existing
+        if any(item.name == "Hue Shift Mode" for item in existing.interface.items_tree):
+            return existing
+        existing.name = f"{PEARL_GROUP} (legacy)"
     ng = bpy.data.node_groups.new(PEARL_GROUP, "ShaderNodeTree")
     iface = ng.interface
     iface.new_socket("Base Color", in_out="INPUT", socket_type="NodeSocketColor")
