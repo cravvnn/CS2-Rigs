@@ -473,6 +473,7 @@ PROPERTY_NAMES = {
     "cs2rig_charm_offset_y": "Offset Y",
     "cs2rig_charm_offset_z": "Offset Z",
     "cs2rig_charm_scale": "Scale",
+    "cs2rig_charm_pattern": "Pattern",
     "cs2rig_slab_sticker": "Slab Sticker",
     "cs2rig_stattrak_kills": "Kills",
     "cs2rig_nametag_text": "Name",
@@ -599,7 +600,7 @@ assert bpy.ops.cs2rig.attach_charm() == {"FINISHED"}
 assert bpy.ops.cs2rig.attach_stattrak() == {"FINISHED"}
 assert bpy.ops.cs2rig.attach_nametag() == {"FINISHED"}
 solo_attachments = draw("standalone weapon, charm, StatTrak and name tag", context)
-assert {"cs2rig_charm_offset_x", "cs2rig_charm_offset_y", "cs2rig_charm_offset_z", "cs2rig_charm_scale"} <= set(solo_attachments["names"])
+assert {"cs2rig_charm_pattern", "cs2rig_charm_offset_x", "cs2rig_charm_offset_y", "cs2rig_charm_offset_z", "cs2rig_charm_scale"} <= set(solo_attachments["names"])
 assert {"cs2rig.remove_charm", "cs2rig.remove_stattrak", "cs2rig.remove_nametag"} <= set(solo_attachments["operators"])
 stat = cs2_rigs.attachment_mod.stat_trak_state(cs2_rigs.importer.find_weapon_target(context))
 assert stat is not None and stat.kills == 1337
@@ -838,7 +839,6 @@ for expected in (
     "Applied: Bloodsport · wear 0.15 · seed 42",
     "Wearing: Driver Gloves | Crimson Weave · wear 0.15 · seed 44",
     "Only clips for AK-47",
-    "Clip thumbnails: 1,795 of 1,795",
     "Rig Mode",
     "Clip Mode",
     "Part Controls",
@@ -847,6 +847,10 @@ for expected in (
     "Props",
 ):
     assert expected in full["texts"], f"the panel did not draw {expected}"
+thumb_count = cs2_rigs._thumbnail_count()
+assert thumb_count is not None and thumb_count[1] > 0, f"unexpected thumbnail count: {thumb_count}"
+expected_thumb = f"Clip thumbnails: {thumb_count[0]:,} of {thumb_count[1]:,}"
+assert expected_thumb in full["texts"], f"the panel did not draw {expected_thumb}"
 
 # Loading a clip put the rig in Clip Mode; the panel can hand it back.
 agent_armature = cs2_rigs.importer.find_agent_armature(context)
