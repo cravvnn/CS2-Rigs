@@ -45,6 +45,7 @@ def _snapshot_datablocks() -> dict[str, set[str]]:
         "worlds": {w.name for w in bpy.data.worlds},
         "actions": {a.name for a in bpy.data.actions},
         "images": {i.name for i in bpy.data.images},
+        "lightprobes": {p.name for p in bpy.data.lightprobes},
     }
 
 
@@ -191,7 +192,7 @@ def main() -> None:
                     assert hdri.set_bg_blur(scene, 0.7)
                     assert abs(hdri.bg_blur(scene) - 0.7) < 1e-4
                     blur_imgs = [i for i in bpy.data.images if i.get(hdri.HDRI_BLUR_IMAGE_PROP)]
-                    assert len(blur_imgs) == 1, f"expected 1 blur image, got {len(blur_imgs)}"
+                    assert len(blur_imgs) == 2, f"expected 2 blur images (light+heavy), got {len(blur_imgs)}"
                 elif bgm == "solid":
                     assert hdri.set_bg_color(scene, (0.04, 0.06, 0.10))
                     assert tuple(round(c, 3) for c in hdri.bg_color(scene)) == (0.04, 0.06, 0.10)

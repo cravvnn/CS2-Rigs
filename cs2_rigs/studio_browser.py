@@ -115,7 +115,8 @@ class StudioBrowser:
             return None
         try:
             data = json.loads(manifest.read_text(encoding="utf-8"))
-            file_str = str(data.get("file", ""))
+            sky_obj = data.get("sky") if isinstance(data.get("sky"), dict) else data
+            file_str = str(sky_obj.get("file", ""))
             if file_str:
                 p = Path(file_str)
                 if p.is_file():
@@ -606,12 +607,20 @@ def _apply_item(context: bpy.types.Context, browser: StudioBrowser, item: sb.Loo
     try:
         if item.kind == "studio":
             preset = studio_core.get_preset(item.key)
-            studio.add_or_update_studio(
-                context,
-                preset_key=preset.key,
-                backdrop_mode=preset.default_backdrop_mode,
-                backdrop_color=None,
-            )
+            if studio.has_studio(context.scene):
+                studio.apply_studio_look(
+                    context,
+                    preset.key,
+                    backdrop_mode=preset.default_backdrop_mode,
+                    backdrop_color=None,
+                )
+            else:
+                studio.add_or_update_studio(
+                    context,
+                    preset_key=preset.key,
+                    backdrop_mode=preset.default_backdrop_mode,
+                    backdrop_color=None,
+                )
             browser.message = f"Applied studio look: {preset.label}"
         elif item.kind == "user_preset":
             saved = browser.user_presets.get(item.key)
@@ -630,8 +639,20 @@ def _apply_item(context: bpy.types.Context, browser: StudioBrowser, item: sb.Loo
             if skybox is None:
                 browser.message = f"HDRI '{item.label}' is not available."
                 return False
-            sess = session.get()
-            sky = sess.extract_hdri(skybox)
+            sess = None
+            try:
+                sess = session.get()
+            except RuntimeError:
+                pass
+            if sess is not None:
+                sky = sess.extract_hdri(skybox)
+            elif skybox.source_kind == "file" and skybox.file_path:
+                fp = Path(skybox.file_path)
+                sky = hdri_core.extract(None, fp, skybox, fp.parent)
+                if browser.thumb_dir is not None:
+                    hdri.ensure_thumbnail(fp, browser.thumb_dir / f"{sky.key}.png")
+            else:
+                raise RuntimeError("CS2 install is required to extract built-in game HDRIs.")
             hdri.apply(context.scene, sky)
             browser.invalidate_thumbnail(sky.key)
             browser.message = f"Applied HDRI: {sky.label}"
@@ -674,11 +695,12 @@ class CS2RIG_OT_browse_studio(bpy.types.Operator):
             hdri_cache_dir = sess.cache.hdri_dir
             thumb_dir = sess.cache.hdri_thumb_dir
         except RuntimeError:
-            # Still allow browsing built-in Studio presets and saved presets even before CS2 install is configured.
+            # Still allow browsing built-in Studio presets, saved presets, and custom HDRIs without a CS2 install.
             store = studio_core.StudioPresetStore(session.cache_root() / "studio_presets.json")
             user_presets = store.load()
             custom_dir = session.custom_hdri_dir()
             hdris = hdri_core.scan_custom_hdris(custom_dir)
+            thumb_dir = session.cache_root() / "hdri_thumbs"
 
         studio_list = [studio_core.PRESETS[key] for key in studio_core.PRESET_ORDER]
         items = sb.build_items(studio_list, user_presets, hdris)

@@ -41,12 +41,15 @@ WEAPON_RIG_CLIP = "dropped"  # any clip will do: a weapon exported without one h
 STUDIO_PRESET_PATH: Path | None = None
 
 _studio_preset_cache_key: tuple[str, int, int] | None = None
+_studio_preset_cache_path: str = ""
+_studio_preset_cache_at: float = 0.0
 _studio_preset_cache_data: dict[str, studio_core.StudioPreset] = {}
 _studio_preset_cache_names: list[str] = []
+_STUDIO_PRESET_TTL = 0.5
 
 
 class _CachedStudioPresetStore(studio_core.StudioPresetStore):
-    """StudioPresetStore with (path, mtime_ns, size) caching so UI redraws never re-parse JSON."""
+    """StudioPresetStore with TTL + (path, mtime_ns, size) caching so UI redraws do zero I/O."""
 
     def _stat_key(self) -> tuple[str, int, int]:
         try:
@@ -56,8 +59,19 @@ class _CachedStudioPresetStore(studio_core.StudioPresetStore):
             return (str(self.path), -1, -1)
 
     def _ensure_cache(self) -> None:
-        global _studio_preset_cache_key, _studio_preset_cache_data, _studio_preset_cache_names
+        global _studio_preset_cache_key, _studio_preset_cache_path, _studio_preset_cache_at
+        global _studio_preset_cache_data, _studio_preset_cache_names
+        now = time.monotonic()
+        path_str = str(self.path)
+        if (
+            _studio_preset_cache_key is not None
+            and _studio_preset_cache_path == path_str
+            and (now - _studio_preset_cache_at) < _STUDIO_PRESET_TTL
+        ):
+            return
         key = self._stat_key()
+        _studio_preset_cache_path = path_str
+        _studio_preset_cache_at = now
         if key == _studio_preset_cache_key:
             return
         data = super().load()
@@ -78,14 +92,16 @@ class _CachedStudioPresetStore(studio_core.StudioPresetStore):
         return _studio_preset_cache_data.get(name)
 
     def save(self, preset: studio_core.StudioPreset) -> None:
-        global _studio_preset_cache_key
+        global _studio_preset_cache_key, _studio_preset_cache_at
         super().save(preset)
         _studio_preset_cache_key = None
+        _studio_preset_cache_at = 0.0
 
     def delete(self, name: str) -> bool:
-        global _studio_preset_cache_key
+        global _studio_preset_cache_key, _studio_preset_cache_at
         deleted = super().delete(name)
         _studio_preset_cache_key = None
+        _studio_preset_cache_at = 0.0
         return deleted
 
 

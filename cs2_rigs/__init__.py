@@ -232,10 +232,18 @@ def _on_studio_camera_changed(self, context) -> None:
 def _on_studio_turntable_option_changed(self, context) -> None:
     if _syncing_studio or context is None or context.scene is None:
         return
-    if studio.has_studio(context.scene) and studio.has_turntable(context.scene):
+    if not studio.has_studio(context.scene):
+        return
+    if studio.has_turntable(context.scene):
         studio.set_turntable(
             context,
             True,
+            mode=self.cs2rig_studio_turntable_mode,
+            clockwise=self.cs2rig_studio_turntable_cw,
+        )
+    else:
+        studio.set_turntable_options(
+            context,
             mode=self.cs2rig_studio_turntable_mode,
             clockwise=self.cs2rig_studio_turntable_cw,
         )
@@ -1299,6 +1307,8 @@ def _on_file_loaded(*_args) -> None:
             maplive_mod.validate(context.scene)
             maplive_mod.sync_lightmaps(context.scene)
             _sync_live_controls(context)
+            _sync_studio_controls(context)
+            _sync_hdri_controls(context)
     except Exception:  # never stop a file from opening
         log_mod.logger.exception("filling the lists after opening a file failed")
 
@@ -4099,7 +4109,7 @@ class CS2RIG_OT_load_custom_hdri(bpy.types.Operator, ImportHelper):
             _report_error(self, context, f"HDRI file not found: {path}")
             return {"CANCELLED"}
         skybox = hdri_core.Skybox(
-            key=f"custom_{path.stem.lower()}",
+            key=hdri_core.custom_hdri_key(path),
             label=path.stem,
             category="custom",
             source_kind="file",
@@ -4125,7 +4135,7 @@ class CS2RIG_OT_remove_hdri(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.scene is not None and hdri.is_cs2_sky_world(context.scene.world)
+        return context.scene is not None and hdri.is_standalone_hdri(context.scene.world)
 
     @_reports_errors
     def execute(self, context):
@@ -4196,7 +4206,7 @@ class CS2RIG_OT_frame_studio(bpy.types.Operator):
     @_reports_errors
     def execute(self, context):
         wm = context.window_manager
-        studio.frame_subject(context, framing_key=wm.cs2rig_studio_framing)
+        studio.frame_subject(context, framing_key=wm.cs2rig_studio_framing, focal_mm=wm.cs2rig_studio_focal)
         _sync_studio_controls(context)
         self.report({"INFO"}, "Framed the studio on the subject.")
         return {"FINISHED"}
@@ -5302,17 +5312,19 @@ def _draw_studio(layout, context) -> None:
     row.operator("cs2rig.load_custom_hdri", text="", icon="FILE_FOLDER")
     row.operator("cs2rig.remove_hdri", text="", icon="X")
     hdri_live = hdri.has_hdri(context.scene) and not maplive_mod.is_live_world(context.scene.world)
+    standalone_hdri = hdri.is_standalone_hdri(context.scene.world)
     if hdri_live:
         sliders = body.column()
         sliders.use_property_split = True
         sliders.prop(wm, "cs2rig_hdri_strength")
         sliders.prop(wm, "cs2rig_hdri_rotation")
-        sliders.prop(wm, "cs2rig_hdri_temperature")
-        sliders.prop(wm, "cs2rig_hdri_bg_mode")
-        if wm.cs2rig_hdri_bg_mode == "blurred":
-            sliders.prop(wm, "cs2rig_hdri_bg_blur", slider=True)
-        elif wm.cs2rig_hdri_bg_mode == "solid":
-            sliders.prop(wm, "cs2rig_hdri_bg_color")
+        if standalone_hdri:
+            sliders.prop(wm, "cs2rig_hdri_temperature")
+            sliders.prop(wm, "cs2rig_hdri_bg_mode")
+            if wm.cs2rig_hdri_bg_mode == "blurred":
+                sliders.prop(wm, "cs2rig_hdri_bg_blur", slider=True)
+            elif wm.cs2rig_hdri_bg_mode == "solid":
+                sliders.prop(wm, "cs2rig_hdri_bg_color")
 
     # Studio stage controls.
     body.separator()

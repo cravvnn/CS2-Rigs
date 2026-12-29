@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import math
+
 import bpy
 from mathutils import Vector
 
@@ -50,6 +52,7 @@ ROLE_LIGHTS_PIVOT = "lights_pivot"
 ROLE_TARGET = "target"
 ROLE_CAMERA = "camera"
 ROLE_BACKDROP = "backdrop"
+ROLE_FLOOR_PROBE = "floor_probe"
 
 EYE_BONES = ("eyeball_l", "eyeball_r")
 HEAD_BONE = "head_0"
@@ -539,6 +542,87 @@ def _ensure_world(preset: studio_core.LightingPreset) -> bpy.types.World:
     return world
 
 
+def _estimate_floor_irradiance_and_scale(
+    scene: bpy.types.Scene,
+    center_floor: tuple[float, float, float],
+) -> tuple[float, float]:
+    """Analytical unshadowed white-Diffuse ShaderToRGB luminance at center_floor and effective light distance."""
+    fx, fy, fz = center_floor
+    total = 0.0
+    weighted_d = 0.0
+    weight_sum = 0.0
+    for obj in scene.objects:
+        if obj.type != "LIGHT" or obj.hide_render or obj.data is None:
+            continue
+        ldata = obj.data
+        c = ldata.color
+        clum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+        if ldata.type == "SUN":
+            z_dir = obj.matrix_world.to_3x3().normalized() @ Vector((0.0, 0.0, 1.0))
+            cos_th = max(0.0, float(z_dir.z))
+            total += ldata.energy * clum * cos_th / math.pi
+        else:
+            lp = obj.matrix_world.translation
+            to_light = Vector((lp.x - fx, lp.y - fy, lp.z - fz))
+            d2 = to_light.length_squared
+            if d2 < 1e-6:
+                continue
+            d = math.sqrt(d2)
+            cos_surf = max(0.0, to_light.z / d)
+            if ldata.type == "AREA":
+                emit_dir = (obj.matrix_world.to_3x3().normalized() @ Vector((0.0, 0.0, -1.0))).normalized()
+                to_floor = (-to_light) / d
+                cos_light = max(0.0, float(emit_dir.dot(to_floor)))
+                contrib = (ldata.energy * clum * cos_surf * cos_light) / (math.pi * math.pi * d2)
+            else:
+                contrib = (ldata.energy * clum * cos_surf) / (4.0 * math.pi * math.pi * d2)
+            total += contrib
+            weighted_d += contrib * d
+            weight_sum += contrib
+    world = scene.world
+    if world is not None:
+        if world.get(STUDIO_WORLD_PROP):
+            preset = studio_core.get_preset(studio_preset(scene))
+            wc = preset.world.color
+            total += (0.2126 * wc[0] + 0.7152 * wc[1] + 0.0722 * wc[2]) * preset.world.strength
+        elif hdri.has_hdri(scene):
+            total += 0.35 * hdri.strength(scene)
+        else:
+            wc = world.color
+            total += (0.2126 * wc[0] + 0.7152 * wc[1] + 0.0722 * wc[2]) * 0.5
+    d0 = (weighted_d / weight_sum) if weight_sum > 1e-6 else 3.0
+    return max(0.05, total), max(0.5, d0)
+
+
+def _sync_floor_probe(
+    scene: bpy.types.Scene,
+    collection: bpy.types.Collection,
+    backdrop: bpy.types.Object,
+    mode: str,
+    floor_radius: float,
+) -> None:
+    """Maintain a PLANE Light Probe over the reflective floor for crisp EEVEE 5.3 planar reflections."""
+    probe_obj = find_studio_object(scene, ROLE_FLOOR_PROBE)
+    if mode != "reflective":
+        if probe_obj is not None:
+            probe_data = probe_obj.data
+            bpy.data.objects.remove(probe_obj, do_unlink=True)
+            if probe_data is not None and probe_data.users == 0:
+                bpy.data.lightprobes.remove(probe_data)
+        return
+    if probe_obj is None or probe_obj.type != "LIGHT_PROBE":
+        probe_data = bpy.data.lightprobes.new("CS2 Studio Floor Probe", "PLANE")
+        probe_obj = bpy.data.objects.new("CS2 Studio Floor Probe", probe_data)
+        probe_obj[STUDIO_ROLE_PROP] = ROLE_FLOOR_PROBE
+    _link_only(collection, probe_obj)
+    if hasattr(probe_obj.data, "influence_distance"):
+        probe_obj.data.influence_distance = 0.25
+    probe_obj.location = (backdrop.location.x, backdrop.location.y, backdrop.location.z + 0.002)
+    probe_obj.rotation_euler = (0.0, 0.0, 0.0)
+    span_xy = max(0.5, float(floor_radius) * 0.75)
+    probe_obj.scale = (span_xy, span_xy, 1.0)
+
+
 def _ensure_backdrop_material(
     preset: studio_core.LightingPreset,
     mode: str,
@@ -546,6 +630,9 @@ def _ensure_backdrop_material(
     color_override: studio_core.Vec3 | None = None,
     floor_roughness: float = 0.08,
     floor_radius: float = 5.0,
+    lit_ref: float = 1.0,
+    light_distance: float = 3.0,
+    subject_span: float = 1.85,
 ) -> bpy.types.Material:
     """Build or update the studio backdrop material for Cycles AND Blender 5.x EEVEE parity."""
     mat = next((m for m in bpy.data.materials if m.get(STUDIO_MAT_PROP)), None)
@@ -563,7 +650,7 @@ def _ensure_backdrop_material(
     base_color = color_override if color_override is not None else preset.backdrop.color
 
     if mode == "shadow_catcher":
-        # Dual-target outputs: native Cycles shadow catcher + EEVEE ShaderToRGB blended shadow catcher.
+        # Dual-target outputs: native Cycles shadow catcher + analytical falloff-compensated EEVEE shadow catcher.
         if hasattr(mat, "surface_render_method"):
             mat.surface_render_method = "BLENDED"
 
@@ -582,72 +669,129 @@ def _ensure_backdrop_material(
         cyc_out.location = (180.0, 220.0)
         links.new(cyc_bsdf.outputs["BSDF"], cyc_out.inputs["Surface"])
 
-        # EEVEE branch: Diffuse -> ShaderToRGB -> ColorRamp(0.02..0.28) -> MixShader(Black Diffuse, Transparent).
-        eevee_diff = nodes.new("ShaderNodeBsdfDiffuse")
-        eevee_diff.name = "CS2 Shadow Catcher EEVEE Probe"
-        eevee_diff.location = (-680.0, -140.0)
-        eevee_diff.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
-
-        to_rgb = nodes.new("ShaderNodeShaderToRGB")
-        to_rgb.name = "CS2 Shadow Catcher ShaderToRGB"
-        to_rgb.location = (-480.0, -140.0)
-        links.new(eevee_diff.outputs["BSDF"], to_rgb.inputs["Shader"])
-
-        ramp = nodes.new("ShaderNodeValToRGB")
-        ramp.name = "CS2 Shadow Catcher Ramp"
-        ramp.location = (-280.0, -140.0)
-        ramp.color_ramp.elements[0].position = 0.02
-        ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
-        ramp.color_ramp.elements[1].position = 0.28
-        ramp.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
-        links.new(to_rgb.outputs["Color"], ramp.inputs["Fac"])
-
-        # Radial perimeter fade so the unlit outer edge of the floor disc stays 100% transparent in EEVEE.
+        # EEVEE branch: falloff-compensated normalized irradiance + Contact AO + subject-span fade.
         sc_coord = nodes.new("ShaderNodeTexCoord")
-        sc_coord.location = (-860.0, -340.0)
+        sc_coord.location = (-1160.0, -320.0)
         sc_sep = nodes.new("ShaderNodeSeparateXYZ")
-        sc_sep.location = (-680.0, -340.0)
+        sc_sep.location = (-980.0, -320.0)
         links.new(sc_coord.outputs["Object"], sc_sep.inputs["Vector"])
         sc_comb = nodes.new("ShaderNodeCombineXYZ")
-        sc_comb.location = (-500.0, -340.0)
+        sc_comb.location = (-800.0, -320.0)
         links.new(sc_sep.outputs["X"], sc_comb.inputs["X"])
         links.new(sc_sep.outputs["Y"], sc_comb.inputs["Y"])
         sc_comb.inputs["Z"].default_value = 0.0
         sc_len = nodes.new("ShaderNodeVectorMath")
         sc_len.operation = "LENGTH"
-        sc_len.location = (-340.0, -340.0)
+        sc_len.location = (-620.0, -320.0)
         links.new(sc_comb.outputs["Vector"], sc_len.inputs[0])
 
-        r_sc = max(0.5, float(floor_radius))
+        r_div = nodes.new("ShaderNodeMath")
+        r_div.operation = "DIVIDE"
+        r_div.inputs[1].default_value = max(0.5, float(light_distance))
+        r_div.location = (-440.0, -240.0)
+        links.new(sc_len.outputs["Value"], r_div.inputs[0])
+
+        r_sq = nodes.new("ShaderNodeMath")
+        r_sq.operation = "MULTIPLY"
+        r_sq.location = (-280.0, -240.0)
+        links.new(r_div.outputs["Value"], r_sq.inputs[0])
+        links.new(r_div.outputs["Value"], r_sq.inputs[1])
+
+        one_plus = nodes.new("ShaderNodeMath")
+        one_plus.operation = "ADD"
+        one_plus.inputs[1].default_value = 1.0
+        one_plus.location = (-120.0, -240.0)
+        links.new(r_sq.outputs["Value"], one_plus.inputs[0])
+
+        falloff_comp = nodes.new("ShaderNodeMath")
+        falloff_comp.operation = "POWER"
+        falloff_comp.inputs[1].default_value = 1.35
+        falloff_comp.location = (40.0, -240.0)
+        links.new(one_plus.outputs["Value"], falloff_comp.inputs[0])
+
+        eevee_diff = nodes.new("ShaderNodeBsdfDiffuse")
+        eevee_diff.name = "CS2 Shadow Catcher EEVEE Probe"
+        eevee_diff.location = (-560.0, -40.0)
+        eevee_diff.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+
+        to_rgb = nodes.new("ShaderNodeShaderToRGB")
+        to_rgb.name = "CS2 Shadow Catcher ShaderToRGB"
+        to_rgb.location = (-360.0, -40.0)
+        links.new(eevee_diff.outputs["BSDF"], to_rgb.inputs["Shader"])
+
+        bw = nodes.new("ShaderNodeRGBToBW")
+        bw.location = (-160.0, -40.0)
+        links.new(to_rgb.outputs["Color"], bw.inputs["Color"])
+
+        comp_lum = nodes.new("ShaderNodeMath")
+        comp_lum.operation = "MULTIPLY"
+        comp_lum.location = (180.0, -80.0)
+        links.new(bw.outputs["Val"], comp_lum.inputs[0])
+        links.new(falloff_comp.outputs["Value"], comp_lum.inputs[1])
+
+        ref_lum = max(0.05, float(lit_ref))
+        norm_map = nodes.new("ShaderNodeMapRange")
+        norm_map.name = "CS2 Shadow Catcher Ramp"
+        norm_map.clamp = True
+        norm_map.interpolation_type = "SMOOTHSTEP"
+        norm_map.inputs["From Min"].default_value = ref_lum * 0.05
+        norm_map.inputs["From Max"].default_value = ref_lum * 0.84
+        norm_map.inputs["To Min"].default_value = 0.12
+        norm_map.inputs["To Max"].default_value = 1.0
+        norm_map.location = (340.0, -80.0)
+        links.new(comp_lum.outputs["Value"], norm_map.inputs["Value"])
+
+        span_val = max(0.4, float(subject_span))
+        ao = nodes.new("ShaderNodeAmbientOcclusion")
+        ao.samples = 16
+        ao.inputs["Distance"].default_value = max(0.25, span_val * 0.22)
+        ao.location = (180.0, -340.0)
+        ao_map = nodes.new("ShaderNodeMapRange")
+        ao_map.clamp = True
+        ao_map.interpolation_type = "SMOOTHSTEP"
+        ao_map.inputs["From Min"].default_value = 0.10
+        ao_map.inputs["From Max"].default_value = 0.90
+        ao_map.inputs["To Min"].default_value = 0.22
+        ao_map.inputs["To Max"].default_value = 1.0
+        ao_map.location = (340.0, -340.0)
+        links.new(ao.outputs["AO"], ao_map.inputs["Value"])
+
+        comb_tr = nodes.new("ShaderNodeMath")
+        comb_tr.operation = "MULTIPLY"
+        comb_tr.use_clamp = True
+        comb_tr.location = (520.0, -160.0)
+        links.new(norm_map.outputs["Result"], comb_tr.inputs[0])
+        links.new(ao_map.outputs["Result"], comb_tr.inputs[1])
+
         sc_fade = nodes.new("ShaderNodeMapRange")
         sc_fade.clamp = True
         sc_fade.interpolation_type = "SMOOTHSTEP"
-        sc_fade.inputs["From Min"].default_value = r_sc * 0.12
-        sc_fade.inputs["From Max"].default_value = r_sc * 0.30
+        sc_fade.inputs["From Min"].default_value = span_val * 0.85
+        sc_fade.inputs["From Max"].default_value = span_val * 1.75
         sc_fade.inputs["To Min"].default_value = 0.0
         sc_fade.inputs["To Max"].default_value = 1.0
-        sc_fade.location = (-160.0, -340.0)
+        sc_fade.location = (340.0, -560.0)
         links.new(sc_len.outputs["Value"], sc_fade.inputs["Value"])
 
         sc_fac = nodes.new("ShaderNodeMath")
         sc_fac.operation = "MAXIMUM"
         sc_fac.use_clamp = True
-        sc_fac.location = (-40.0, -160.0)
-        links.new(ramp.outputs["Color"], sc_fac.inputs[0])
+        sc_fac.location = (680.0, -240.0)
+        links.new(comb_tr.outputs["Value"], sc_fac.inputs[0])
         links.new(sc_fade.outputs["Result"], sc_fac.inputs[1])
 
         shadow_bsdf = nodes.new("ShaderNodeBsdfDiffuse")
         shadow_bsdf.name = "CS2 Shadow Catcher Black"
-        shadow_bsdf.location = (-240.0, -520.0)
+        shadow_bsdf.location = (680.0, -440.0)
         shadow_bsdf.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
 
         transp_bsdf = nodes.new("ShaderNodeBsdfTransparent")
         transp_bsdf.name = "CS2 Shadow Catcher Transparent"
-        transp_bsdf.location = (-240.0, -640.0)
+        transp_bsdf.location = (680.0, -560.0)
 
         mix = nodes.new("ShaderNodeMixShader")
         mix.name = "CS2 Shadow Catcher EEVEE Mix"
-        mix.location = (120.0, -240.0)
+        mix.location = (880.0, -300.0)
         links.new(sc_fac.outputs["Value"], mix.inputs["Fac"])
         links.new(shadow_bsdf.outputs["BSDF"], mix.inputs[1])
         links.new(transp_bsdf.outputs["BSDF"], mix.inputs[2])
@@ -655,7 +799,7 @@ def _ensure_backdrop_material(
         eevee_out = nodes.new("ShaderNodeOutputMaterial")
         eevee_out.name = "CS2 Shadow Catcher EEVEE Output"
         eevee_out.target = "EEVEE"
-        eevee_out.location = (320.0, -240.0)
+        eevee_out.location = (1080.0, -300.0)
         links.new(mix.outputs["Shader"], eevee_out.inputs["Surface"])
         return mat
 
@@ -663,23 +807,20 @@ def _ensure_backdrop_material(
         mat.surface_render_method = "DITHERED"
 
     if mode == "reflective":
-        # Radial floor-to-wall blend: sleek glossy reflective floor transitioning smoothly to matte cove/wall.
+        # Two-BSDF MixShader: sleek glossy floor fading smoothly into matte cove/wall with zero mid-roughness ring.
         tex_coord = nodes.new("ShaderNodeTexCoord")
-        tex_coord.location = (-920.0, 0.0)
-
+        tex_coord.location = (-920.0, 80.0)
         sep = nodes.new("ShaderNodeSeparateXYZ")
-        sep.location = (-740.0, 0.0)
+        sep.location = (-740.0, 80.0)
         links.new(tex_coord.outputs["Object"], sep.inputs["Vector"])
-
         comb = nodes.new("ShaderNodeCombineXYZ")
-        comb.location = (-560.0, 0.0)
+        comb.location = (-560.0, 80.0)
         links.new(sep.outputs["X"], comb.inputs["X"])
         links.new(sep.outputs["Y"], comb.inputs["Y"])
         comb.inputs["Z"].default_value = 0.0
-
         dist = nodes.new("ShaderNodeVectorMath")
         dist.operation = "LENGTH"
-        dist.location = (-380.0, 0.0)
+        dist.location = (-380.0, 80.0)
         links.new(comb.outputs["Vector"], dist.inputs[0])
 
         r_floor = max(0.5, float(floor_radius))
@@ -687,65 +828,64 @@ def _ensure_backdrop_material(
         mask.name = "CS2 Studio Reflective Mask"
         mask.clamp = True
         mask.interpolation_type = "SMOOTHSTEP"
-        mask.inputs["From Min"].default_value = r_floor * 0.72
-        mask.inputs["From Max"].default_value = r_floor * 1.02
+        mask.inputs["From Min"].default_value = r_floor * 0.20
+        mask.inputs["From Max"].default_value = r_floor * 0.65
         mask.inputs["To Min"].default_value = 0.0
         mask.inputs["To Max"].default_value = 1.0
-        mask.location = (-180.0, 0.0)
+        mask.location = (-180.0, 80.0)
         links.new(dist.outputs["Value"], mask.inputs["Value"])
 
-        # Slightly deeper tint on the glossy floor for rich reflections, matching wall color smoothly.
-        floor_col = tuple(max(0.0, c * 0.75) for c in base_color)
-        col_mix = nodes.new("ShaderNodeMix")
-        col_mix.data_type = "RGBA"
-        col_mix.clamp_factor = True
-        col_mix.location = (60.0, 220.0)
-        col_mix.inputs["A"].default_value = (*floor_col, 1.0)
-        col_mix.inputs["B"].default_value = (*base_color, 1.0)
-        links.new(mask.outputs["Result"], col_mix.inputs["Factor"])
+        geom = nodes.new("ShaderNodeNewGeometry")
+        geom.location = (-560.0, -180.0)
+        n_sep = nodes.new("ShaderNodeSeparateXYZ")
+        n_sep.location = (-380.0, -180.0)
+        links.new(geom.outputs["Normal"], n_sep.inputs["Vector"])
+        flat_mask = nodes.new("ShaderNodeMapRange")
+        flat_mask.clamp = True
+        flat_mask.interpolation_type = "SMOOTHSTEP"
+        flat_mask.inputs["From Min"].default_value = 0.96
+        flat_mask.inputs["From Max"].default_value = 0.995
+        flat_mask.inputs["To Min"].default_value = 1.0
+        flat_mask.inputs["To Max"].default_value = 0.0
+        flat_mask.location = (-180.0, -180.0)
+        links.new(n_sep.outputs["Z"], flat_mask.inputs["Value"])
 
+        matte_fac = nodes.new("ShaderNodeMath")
+        matte_fac.operation = "MAXIMUM"
+        matte_fac.use_clamp = True
+        matte_fac.location = (20.0, 0.0)
+        links.new(mask.outputs["Result"], matte_fac.inputs[0])
+        links.new(flat_mask.outputs["Result"], matte_fac.inputs[1])
+
+        floor_col = tuple(max(0.0, c * 0.65) for c in base_color)
         rough_val = max(0.0, min(1.0, float(floor_roughness)))
-        rough_mix = nodes.new("ShaderNodeMapRange")
-        rough_mix.clamp = True
-        rough_mix.inputs["From Min"].default_value = 0.0
-        rough_mix.inputs["From Max"].default_value = 1.0
-        rough_mix.inputs["To Min"].default_value = rough_val
-        rough_mix.inputs["To Max"].default_value = preset.backdrop.roughness
-        rough_mix.location = (60.0, 20.0)
-        links.new(mask.outputs["Result"], rough_mix.inputs["Value"])
 
-        spec_mix = nodes.new("ShaderNodeMapRange")
-        spec_mix.clamp = True
-        spec_mix.inputs["From Min"].default_value = 0.0
-        spec_mix.inputs["From Max"].default_value = 1.0
-        spec_mix.inputs["To Min"].default_value = 0.78
-        spec_mix.inputs["To Max"].default_value = preset.backdrop.specular
-        spec_mix.location = (60.0, -180.0)
-        links.new(mask.outputs["Result"], spec_mix.inputs["Value"])
+        glossy_bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+        glossy_bsdf.name = "CS2 Studio Reflective Floor BSDF"
+        glossy_bsdf.location = (200.0, 220.0)
+        glossy_bsdf.inputs["Base Color"].default_value = (*floor_col, 1.0)
+        glossy_bsdf.inputs["Roughness"].default_value = rough_val
+        if "Specular IOR Level" in glossy_bsdf.inputs:
+            glossy_bsdf.inputs["Specular IOR Level"].default_value = 0.50
 
-        coat_mix = nodes.new("ShaderNodeMapRange")
-        coat_mix.clamp = True
-        coat_mix.inputs["From Min"].default_value = 0.0
-        coat_mix.inputs["From Max"].default_value = 1.0
-        coat_mix.inputs["To Min"].default_value = 0.35
-        coat_mix.inputs["To Max"].default_value = 0.0
-        coat_mix.location = (60.0, -380.0)
-        links.new(mask.outputs["Result"], coat_mix.inputs["Value"])
+        matte_bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+        matte_bsdf.name = "CS2 Studio Reflective Wall BSDF"
+        matte_bsdf.location = (200.0, -180.0)
+        matte_bsdf.inputs["Base Color"].default_value = (*base_color, 1.0)
+        matte_bsdf.inputs["Roughness"].default_value = preset.backdrop.roughness
+        if "Specular IOR Level" in matte_bsdf.inputs:
+            matte_bsdf.inputs["Specular IOR Level"].default_value = preset.backdrop.specular
 
-        bsdf = nodes.new("ShaderNodeBsdfPrincipled")
-        bsdf.location = (320.0, 80.0)
-        links.new(col_mix.outputs["Result"], bsdf.inputs["Base Color"])
-        links.new(rough_mix.outputs["Result"], bsdf.inputs["Roughness"])
-        if "Specular IOR Level" in bsdf.inputs:
-            links.new(spec_mix.outputs["Result"], bsdf.inputs["Specular IOR Level"])
-        if "Coat Weight" in bsdf.inputs:
-            links.new(coat_mix.outputs["Result"], bsdf.inputs["Coat Weight"])
-        if "Coat Roughness" in bsdf.inputs:
-            bsdf.inputs["Coat Roughness"].default_value = max(0.0, min(1.0, rough_val * 0.5))
+        mix_sh = nodes.new("ShaderNodeMixShader")
+        mix_sh.name = "CS2 Studio Reflective Mix"
+        mix_sh.location = (480.0, 40.0)
+        links.new(matte_fac.outputs["Value"], mix_sh.inputs["Fac"])
+        links.new(glossy_bsdf.outputs["BSDF"], mix_sh.inputs[1])
+        links.new(matte_bsdf.outputs["BSDF"], mix_sh.inputs[2])
 
         out = nodes.new("ShaderNodeOutputMaterial")
-        out.location = (620.0, 80.0)
-        links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+        out.location = (680.0, 40.0)
+        links.new(mix_sh.outputs["Shader"], out.inputs["Surface"])
         return mat
 
     # Standard matte studio bowl.
@@ -784,16 +924,10 @@ def _parent_local_position(world_pos: studio_core.Vec3, pivot_pos: studio_core.V
 
 
 def _sync_film_transparent(scene: bpy.types.Scene, collection: bpy.types.Collection, mode: str) -> None:
-    """Enable transparent film for shadow_catcher mode and restore it cleanly when switching away."""
-    if mode == "shadow_catcher":
-        if PREV_FILM_TRANSPARENT_PROP not in collection.keys():
-            collection[PREV_FILM_TRANSPARENT_PROP] = bool(scene.render.film_transparent)
-        scene.render.film_transparent = True
-    elif PREV_FILM_TRANSPARENT_PROP in collection.keys():
-        # Only restore if an active HDRI isn't explicitly holding transparent mode.
-        if not (hdri.is_cs2_sky_world(scene.world) and hdri.bg_mode(scene) == "transparent"):
-            scene.render.film_transparent = bool(collection[PREV_FILM_TRANSPARENT_PROP])
+    """Sync transparent film across Studio shadow_catcher and standalone HDRI transparent mode."""
+    if PREV_FILM_TRANSPARENT_PROP in collection.keys():
         del collection[PREV_FILM_TRANSPARENT_PROP]
+    hdri.sync_film_transparent(scene, studio_shadow_catcher=(mode == "shadow_catcher"))
 
 
 def _configure_backdrop_object(
@@ -805,6 +939,7 @@ def _configure_backdrop_object(
     cyc_spec: studio_core.CycloramaSpec,
     *,
     rebuild_mesh: bool = True,
+    subject_span: float = 1.85,
 ) -> None:
     if rebuild_mesh:
         _build_backdrop_mesh(backdrop.data, cyc_spec, mode)
@@ -816,12 +951,21 @@ def _configure_backdrop_object(
     floor_radius = float(collection.get(STUDIO_FLOOR_RADIUS_PROP, cyc_spec.floor_radius))
     color_override = studio_backdrop_color(scene) if studio_has_custom_backdrop_color(scene) else None
     roughness = studio_floor_roughness(scene)
+    lit_ref, light_dist = (1.0, 3.0)
+    if mode == "shadow_catcher":
+        lit_ref, light_dist = _estimate_floor_irradiance_and_scale(
+            scene,
+            (float(backdrop.location.x), float(backdrop.location.y), float(backdrop.location.z)),
+        )
     mat = _ensure_backdrop_material(
         preset,
         mode,
         color_override=color_override,
         floor_roughness=roughness,
         floor_radius=floor_radius,
+        lit_ref=lit_ref,
+        light_distance=light_dist,
+        subject_span=subject_span,
     )
     if backdrop.data.materials:
         backdrop.data.materials[0] = mat
@@ -834,11 +978,14 @@ def _configure_backdrop_object(
     backdrop.hide_set(not visible)
     if hasattr(backdrop, "is_shadow_catcher"):
         backdrop.is_shadow_catcher = mode == "shadow_catcher"
+    # Reflective mode keeps visible_glossy=True so Cycles floor rays hit the dark cyclorama wall
+    # instead of leaking into the bright reflection dome; bowl/shadow_catcher stay False.
     if hasattr(backdrop, "visible_glossy"):
-        backdrop.visible_glossy = False
+        backdrop.visible_glossy = mode == "reflective"
     if hasattr(backdrop, "visible_transmission"):
         backdrop.visible_transmission = False
 
+    _sync_floor_probe(scene, collection, backdrop, mode, floor_radius)
     _sync_film_transparent(scene, collection, mode)
 
 
@@ -987,13 +1134,18 @@ def _apply_framing_and_lights(
     camera.data.sensor_fit = "AUTO"
     camera.data.clip_start = cam_plan.clip_start
     camera.data.clip_end = cam_plan.clip_end
-    dof_on, dof_fstop = studio_dof(scene)
+    dof_on = bool(collection.get(STUDIO_DOF_ENABLED_PROP, False))
+    dof_fstop = float(collection.get(STUDIO_DOF_FSTOP_PROP, 2.8))
     _apply_dof_to_camera(camera, target, dof_on, dof_fstop)
     _set_track_to(camera, target)
     scene.camera = camera
 
     # Three-point studio area lights.
     _update_lights(scene, collection, preset, bounds, forward, pivot_loc, lights_pivot, target)
+
+    # Set studio world before shadow_catcher irradiance calibration so world contribution is accurate.
+    if not hdri.is_cs2_sky_world(scene.world) and (mode != "off" or scene.world is None or not scene.world.get("cs2rig_map")):
+        scene.world = _ensure_world(preset)
 
     # Backdrop (bowl, reflective floor, flat shadow catcher disc, or hidden).
     backdrop = find_studio_object(scene, ROLE_BACKDROP)
@@ -1002,13 +1154,16 @@ def _apply_framing_and_lights(
         backdrop = bpy.data.objects.new("CS2 Studio Backdrop", mesh)
         backdrop[STUDIO_ROLE_PROP] = ROLE_BACKDROP
     _link_only(collection, backdrop)
-    _configure_backdrop_object(scene, collection, backdrop, preset, mode, cyc_spec, rebuild_mesh=True)
-
-    # Preserve an active CS2 HDRI or map sky world; otherwise apply the preset's studio world.
-    if hdri.is_cs2_sky_world(scene.world):
-        return
-    if mode != "off" or scene.world is None or not scene.world.get("cs2rig_map"):
-        scene.world = _ensure_world(preset)
+    _configure_backdrop_object(
+        scene,
+        collection,
+        backdrop,
+        preset,
+        mode,
+        cyc_spec,
+        rebuild_mesh=True,
+        subject_span=bounds.span,
+    )
 
 
 def add_or_update_studio(
@@ -1169,6 +1324,9 @@ def apply_studio_look(
     if lights_pivot is not None and target is not None:
         _update_lights(scene, collection, preset, bounds, forward, pivot_loc, lights_pivot, target)
 
+    if not hdri.is_cs2_sky_world(scene.world) and (mode != "off" or scene.world is None or not scene.world.get("cs2rig_map")):
+        scene.world = _ensure_world(preset)
+
     backdrop_obj = find_studio_object(scene, ROLE_BACKDROP)
     if backdrop_obj is not None:
         # Rebuild geometry when switching between shadow_catcher disc and full cyclorama bowl.
@@ -1176,14 +1334,19 @@ def apply_studio_look(
         cam = find_studio_object(scene, ROLE_CAMERA)
         cam_dist = (Vector(cam.location).length if cam is not None else bounds.span * 2.5)
         cyc_spec = studio_core.cyclorama_spec(bounds, max(cam_dist, bounds.span))
-        _configure_backdrop_object(scene, collection, backdrop_obj, preset, mode, cyc_spec, rebuild_mesh=needs_mesh)
+        _configure_backdrop_object(
+            scene,
+            collection,
+            backdrop_obj,
+            preset,
+            mode,
+            cyc_spec,
+            rebuild_mesh=needs_mesh,
+            subject_span=bounds.span,
+        )
     else:
         _sync_film_transparent(scene, collection, mode)
 
-    if hdri.is_cs2_sky_world(scene.world):
-        return True
-    if mode != "off" or scene.world is None or not scene.world.get("cs2rig_map"):
-        scene.world = _ensure_world(preset)
     return True
 
 
@@ -1300,6 +1463,24 @@ def set_turntable(
     return True
 
 
+def set_turntable_options(
+    context: bpy.types.Context,
+    *,
+    mode: str | None = None,
+    clockwise: bool | None = None,
+) -> bool:
+    """Persist turntable mode/direction onto the studio collection even while turntable is OFF."""
+    scene = context.scene
+    collection = find_studio_collection(scene)
+    if collection is None:
+        return False
+    if mode is not None and mode in studio_core.TURNTABLE_MODES:
+        collection[STUDIO_TURNTABLE_MODE_PROP] = mode
+    if clockwise is not None:
+        collection[STUDIO_TURNTABLE_CW_PROP] = bool(clockwise)
+    return True
+
+
 def remove_studio(context: bpy.types.Context) -> bool:
     """Remove all studio objects, collection and unused studio datablocks, restoring camera, world, and film."""
     scene = context.scene
@@ -1309,10 +1490,7 @@ def remove_studio(context: bpy.types.Context) -> bool:
         return False
 
     if collection is not None:
-        # Restore film_transparent if Studio enabled it and HDRI isn't holding transparent mode.
         if PREV_FILM_TRANSPARENT_PROP in collection.keys():
-            if not (hdri.is_cs2_sky_world(scene.world) and hdri.bg_mode(scene) == "transparent"):
-                scene.render.film_transparent = bool(collection[PREV_FILM_TRANSPARENT_PROP])
             del collection[PREV_FILM_TRANSPARENT_PROP]
 
         if scene.camera is not None and is_studio_object(scene.camera):
@@ -1341,6 +1519,8 @@ def remove_studio(context: bpy.types.Context) -> bool:
                 scene.collection.children.link(child)
             collection.children.unlink(child)
         bpy.data.collections.remove(collection)
+
+    hdri.sync_film_transparent(scene, studio_shadow_catcher=False)
 
     orphan_datas = [data for data in datas if data.users == 0]
     if orphan_datas:
@@ -1410,21 +1590,29 @@ def apply_preset(context: bpy.types.Context, sess, preset: studio_core.StudioPre
             p = Path(preset.hdri_file)
             if p.is_file():
                 skybox = hdri_core.Skybox(
-                    key=preset.hdri_key or f"custom_{p.stem.lower()}",
+                    key=preset.hdri_key or hdri_core.custom_hdri_key(p),
                     label=p.stem,
                     category="custom",
                     source_kind="file",
                     file_path=str(p),
                 )
-        if skybox is not None and sess is not None:
-            sky = sess.extract_hdri(skybox)
-            hdri.apply(scene, sky)
-            hdri.set_strength(scene, preset.hdri_strength)
-            hdri.set_rotation(scene, preset.hdri_rotation)
-            hdri.set_temperature(scene, preset.hdri_temperature)
-            hdri.set_bg_blur(scene, preset.bg_blur)
-            hdri.set_bg_color(scene, preset.bg_color)
-            hdri.set_bg_mode(scene, preset.bg_mode)
+        if skybox is not None:
+            sky = None
+            if sess is not None:
+                sky = sess.extract_hdri(skybox)
+            elif skybox.source_kind == "file" and skybox.file_path:
+                from pathlib import Path
+
+                fp = Path(skybox.file_path)
+                sky = hdri_core.extract(None, fp, skybox, fp.parent)
+            if sky is not None:
+                hdri.apply(scene, sky)
+                hdri.set_strength(scene, preset.hdri_strength)
+                hdri.set_rotation(scene, preset.hdri_rotation)
+                hdri.set_temperature(scene, preset.hdri_temperature)
+                hdri.set_bg_blur(scene, preset.bg_blur)
+                hdri.set_bg_color(scene, preset.bg_color)
+                hdri.set_bg_mode(scene, preset.bg_mode)
     elif hdri.is_cs2_sky_world(scene.world) and scene.world.get(hdri.HDRI_WORLD_PROP):
         hdri.remove(scene)
 

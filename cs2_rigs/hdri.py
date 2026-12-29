@@ -40,7 +40,9 @@ HDRI_BG_MODE_PROP = "cs2rig_hdri_bg_mode"
 HDRI_BG_BLUR_PROP = "cs2rig_hdri_bg_blur"
 HDRI_BG_COLOR_PROP = "cs2rig_hdri_bg_color"
 HDRI_PREV_FILM_TRANSPARENT_PROP = "cs2rig_hdri_prev_film_transparent"
+SCENE_PREV_FILM_TRANSPARENT_PROP = "cs2rig_prev_film_transparent"
 HDRI_BLUR_IMAGE_PROP = "cs2rig_hdri_blur_image"
+HDRI_BLUR_SOURCE_PROP = "cs2rig_hdri_blur_source"
 
 # The names a built map uses on its own sky world, which this module treats the same way.
 MAP_NAME_PROP = "cs2rig_map"
@@ -58,7 +60,9 @@ DEFAULT_BG_COLOR: tuple[float, float, float] = (0.02, 0.024, 0.032)
 
 _NODE_ROTATION = "CS2 HDRI Rotation"
 _NODE_ENV_SHARP = "CS2 HDRI Env"
+_NODE_ENV_BLUR_LIGHT = "CS2 HDRI Env Blur Light"
 _NODE_ENV_BLUR = "CS2 HDRI Env Blur"
+_NODE_BLUR_MIX_LIGHT = "CS2 HDRI Blur Mix Light"
 _NODE_BLUR_MIX = "CS2 HDRI Blur Mix"
 _NODE_TINT_LIGHT = "CS2 HDRI Tint"
 _NODE_TINT_CAM = "CS2 HDRI Camera Tint"
@@ -69,12 +73,43 @@ _NODE_LIGHT_PATH = "CS2 HDRI Light Path"
 _NODE_CAM_MIX = "CS2 HDRI Camera Mix"
 _NODE_OUTPUT = "CS2 HDRI Output"
 
+_BLUR_LIGHT_WIDTH = 128
+_BLUR_LIGHT_HEIGHT = 64
 _BLUR_WIDTH = 64
 _BLUR_HEIGHT = 32
 
 
 def world_name(label: str) -> str:
     return f"{HDRI_WORLD_PREFIX}{label}"
+
+
+def is_standalone_hdri(world: bpy.types.World | None) -> bool:
+    """True only for a standalone CS2/custom HDRI world created by this module (not map/live-map worlds)."""
+    return bool(world is not None and world.get(HDRI_WORLD_PROP))
+
+
+def _studio_wants_transparent(scene: bpy.types.Scene) -> bool:
+    if scene is None:
+        return False
+    for col in scene.collection.children_recursive:
+        if col.get("cs2rig_studio"):
+            return str(col.get("cs2rig_studio_backdrop_mode", "")) == "shadow_catcher"
+    return False
+
+
+def sync_film_transparent(scene: bpy.types.Scene, *, studio_shadow_catcher: bool | None = None) -> None:
+    """Single source of truth for scene.render.film_transparent across Studio shadow_catcher and HDRI transparent."""
+    if scene is None:
+        return
+    studio_wants = _studio_wants_transparent(scene) if studio_shadow_catcher is None else bool(studio_shadow_catcher)
+    hdri_wants = is_standalone_hdri(scene.world) and bg_mode(scene) == "transparent"
+    if studio_wants or hdri_wants:
+        if SCENE_PREV_FILM_TRANSPARENT_PROP not in scene.keys():
+            scene[SCENE_PREV_FILM_TRANSPARENT_PROP] = bool(scene.render.film_transparent)
+        scene.render.film_transparent = True
+    elif SCENE_PREV_FILM_TRANSPARENT_PROP in scene.keys():
+        scene.render.film_transparent = bool(scene[SCENE_PREV_FILM_TRANSPARENT_PROP])
+        del scene[SCENE_PREV_FILM_TRANSPARENT_PROP]
 
 
 def is_cs2_sky_world(world: bpy.types.World | None) -> bool:
@@ -232,9 +267,9 @@ def temperature(scene: bpy.types.Scene) -> float:
 
 
 def set_temperature(scene: bpy.types.Scene, kelvin: float) -> bool:
-    """Apply a 6500K-normalized color temperature tint to both lighting and camera HDRI branches."""
+    """Apply a 6500K-normalized color temperature tint to standalone HDRI worlds."""
     world = _ensure_editable_world(scene)
-    if world is None or not is_cs2_sky_world(world):
+    if not is_standalone_hdri(world):
         return False
     k = max(hdri_core.MIN_TEMPERATURE, min(hdri_core.MAX_TEMPERATURE, float(kelvin)))
     world[HDRI_TEMPERATURE_PROP] = k
@@ -248,7 +283,7 @@ def set_temperature(scene: bpy.types.Scene, kelvin: float) -> bool:
         if node is not None:
             node.inputs[1].default_value = tint
             changed = True
-    if not changed and world.get(HDRI_WORLD_PROP):
+    if not changed:
         _rebuild_world_nodes(world, scene)
         return True
     return changed
@@ -280,27 +315,25 @@ def bg_color(scene: bpy.types.Scene) -> tuple[float, float, float]:
     return DEFAULT_BG_COLOR
 
 
-def _set_film_transparent(scene: bpy.types.Scene, world: bpy.types.World, enable: bool) -> None:
-    if enable:
-        if HDRI_PREV_FILM_TRANSPARENT_PROP not in world.keys():
-            world[HDRI_PREV_FILM_TRANSPARENT_PROP] = bool(scene.render.film_transparent)
-        scene.render.film_transparent = True
-    elif HDRI_PREV_FILM_TRANSPARENT_PROP in world.keys():
-        scene.render.film_transparent = bool(world[HDRI_PREV_FILM_TRANSPARENT_PROP])
-        del world[HDRI_PREV_FILM_TRANSPARENT_PROP]
+def _blur_weights(blur_val: float) -> tuple[float, float]:
+    """Two-stage optical blur weights: 0..0.5 fades sharp->light, 0.5..1.0 fades light->heavy (zero ghosting)."""
+    v = max(0.0, min(1.0, float(blur_val)))
+    if v <= 0.5:
+        return (v * 2.0, 0.0)
+    return (1.0, (v - 0.5) * 2.0)
 
 
 def set_bg_mode(scene: bpy.types.Scene, mode: str) -> bool:
-    """Switch camera background mode ('hdri', 'blurred', 'solid', 'transparent') live."""
+    """Switch camera background mode ('hdri', 'blurred', 'solid', 'transparent') live on standalone HDRIs."""
     world = _ensure_editable_world(scene)
-    if world is None or not is_cs2_sky_world(world):
+    if not is_standalone_hdri(world):
         return False
     chosen = mode if mode in hdri_core.BACKGROUND_MODES else DEFAULT_BG_MODE
     world[HDRI_BG_MODE_PROP] = chosen
-    _set_film_transparent(scene, world, chosen == "transparent")
+    sync_film_transparent(scene)
     if world.node_tree is None:
         return False
-    if world.node_tree.nodes.get(_NODE_CAM_MIX) is None:
+    if world.node_tree.nodes.get(_NODE_CAM_MIX) is None or world.node_tree.nodes.get(_NODE_BLUR_MIX_LIGHT) is None:
         _rebuild_world_nodes(world, scene)
         return True
     _update_camera_branch(world)
@@ -308,26 +341,33 @@ def set_bg_mode(scene: bpy.types.Scene, mode: str) -> bool:
 
 
 def set_bg_blur(scene: bpy.types.Scene, blur: float) -> bool:
-    """Adjust the blend between sharp HDRI and blurred HDRI on camera rays (0..1)."""
+    """Adjust optical blur amount on camera rays (0..1) on standalone HDRIs."""
     world = _ensure_editable_world(scene)
-    if world is None or not is_cs2_sky_world(world):
+    if not is_standalone_hdri(world):
         return False
     val = max(0.0, min(1.0, float(blur)))
     world[HDRI_BG_BLUR_PROP] = val
     tree = world.node_tree
     if tree is None:
         return False
-    mix_node = tree.nodes.get(_NODE_BLUR_MIX)
-    if mix_node is not None:
-        mix_node.inputs["Factor"].default_value = val if bg_mode(scene) == "blurred" else 0.0
-        return True
-    return False
+    mix_light = tree.nodes.get(_NODE_BLUR_MIX_LIGHT)
+    mix_heavy = tree.nodes.get(_NODE_BLUR_MIX)
+    if mix_heavy is None:
+        return False
+    if bg_mode(scene) == "blurred":
+        w_light, w_heavy = _blur_weights(val)
+    else:
+        w_light, w_heavy = (0.0, 0.0)
+    if mix_light is not None:
+        mix_light.inputs["Factor"].default_value = w_light
+    mix_heavy.inputs["Factor"].default_value = w_heavy
+    return True
 
 
 def set_bg_color(scene: bpy.types.Scene, color: tuple[float, float, float]) -> bool:
-    """Set the solid camera backdrop RGB color while preserving HDRI lighting."""
+    """Set the solid camera backdrop RGB color while preserving HDRI lighting on standalone HDRIs."""
     world = _ensure_editable_world(scene)
-    if world is None or not is_cs2_sky_world(world):
+    if not is_standalone_hdri(world):
         return False
     rgb = (
         max(0.0, min(1.0, float(color[0]))),
@@ -397,33 +437,55 @@ def _gaussian_blur_equirect(arr: np.ndarray, passes: int = 4) -> np.ndarray:
     return cur
 
 
-def _ensure_blur_image(sharp_img: bpy.types.Image, sky_label: str) -> bpy.types.Image | None:
-    """Create or reuse a packed 64x32 smoothly blurred linear float copy of `sharp_img`."""
+def _blur_source_sig(sharp_img: bpy.types.Image) -> str:
+    return f"{sharp_img.filepath or sharp_img.name}|{int(sharp_img.size[0])}x{int(sharp_img.size[1])}"
+
+
+def _ensure_blur_image(
+    sharp_img: bpy.types.Image,
+    sky_label: str,
+    *,
+    width: int = _BLUR_WIDTH,
+    height: int = _BLUR_HEIGHT,
+    passes: int = 5,
+    suffix: str = "Blur",
+) -> bpy.types.Image | None:
+    """Create or refresh a packed smoothly blurred linear float copy of `sharp_img`."""
     if sharp_img is None:
         return None
-    blur_name = f"CS2 HDRI {sky_label} Blur"
+    src_w, src_h = int(sharp_img.size[0]), int(sharp_img.size[1])
+    if src_w <= 0 or src_h <= 0:
+        return None
+    sig = _blur_source_sig(sharp_img)
+    blur_name = f"CS2 HDRI {sky_label} {suffix}"
     existing = bpy.data.images.get(blur_name)
-    if existing is not None and existing.get(HDRI_BLUR_IMAGE_PROP) and tuple(existing.size) == (_BLUR_WIDTH, _BLUR_HEIGHT):
+    if (
+        existing is not None
+        and existing.get(HDRI_BLUR_IMAGE_PROP)
+        and tuple(existing.size) == (width, height)
+        and str(existing.get(HDRI_BLUR_SOURCE_PROP, "")) == sig
+    ):
         return existing
 
-    width, height = int(sharp_img.size[0]), int(sharp_img.size[1])
-    if width <= 0 or height <= 0:
-        return None
-    buf = np.empty(width * height * 4, dtype=np.float32)
+    buf = np.empty(src_w * src_h * 4, dtype=np.float32)
     sharp_img.pixels.foreach_get(buf)
-    arr = buf.reshape(height, width, 4)
-    small = _downsample_image(arr, _BLUR_HEIGHT, _BLUR_WIDTH)
-    blurred = _gaussian_blur_equirect(small, passes=4)
+    arr = buf.reshape(src_h, src_w, 4)
+    small = _downsample_image(arr, height, width)
+    blurred = _gaussian_blur_equirect(small, passes=passes)
     blurred[:, :, 3] = 1.0
 
-    blur_img = bpy.data.images.new(
-        blur_name,
-        width=_BLUR_WIDTH,
-        height=_BLUR_HEIGHT,
-        alpha=False,
-        float_buffer=True,
-    )
-    blur_img[HDRI_BLUR_IMAGE_PROP] = True
+    if existing is not None and existing.get(HDRI_BLUR_IMAGE_PROP) and tuple(existing.size) == (width, height):
+        blur_img = existing
+    else:
+        blur_img = bpy.data.images.new(
+            blur_name,
+            width=width,
+            height=height,
+            alpha=False,
+            float_buffer=True,
+        )
+        blur_img[HDRI_BLUR_IMAGE_PROP] = True
+    blur_img[HDRI_BLUR_SOURCE_PROP] = sig
     try:
         blur_img.colorspace_settings.name = "Linear Rec.709"
     except TypeError:
@@ -444,8 +506,10 @@ def _update_camera_branch(world: bpy.types.World) -> None:
     bg_light = nodes.get(_NODE_BG_LIGHT)
     bg_cam = nodes.get(_NODE_BG_CAM)
     bg_solid = nodes.get(_NODE_BG_SOLID)
+    blur_mix_light = nodes.get(_NODE_BLUR_MIX_LIGHT)
     blur_mix = nodes.get(_NODE_BLUR_MIX)
     env_sharp = nodes.get(_NODE_ENV_SHARP)
+    env_blur_light = nodes.get(_NODE_ENV_BLUR_LIGHT)
     env_blur = nodes.get(_NODE_ENV_BLUR)
     if cam_mix is None or bg_light is None or bg_cam is None or bg_solid is None:
         return
@@ -464,16 +528,40 @@ def _update_camera_branch(world: bpy.types.World) -> None:
         links.remove(link)
 
     if mode == "solid":
+        if blur_mix_light is not None:
+            blur_mix_light.inputs["Factor"].default_value = 0.0
         if blur_mix is not None:
             blur_mix.inputs["Factor"].default_value = 0.0
         links.new(bg_solid.outputs["Background"], cam_mix.inputs[2])
     elif mode == "blurred":
-        if env_blur is not None and env_blur.image is None and env_sharp is not None and env_sharp.image is not None:
-            env_blur.image = _ensure_blur_image(env_sharp.image, label(world))
+        if env_sharp is not None and env_sharp.image is not None:
+            if env_blur_light is not None:
+                env_blur_light.image = _ensure_blur_image(
+                    env_sharp.image,
+                    label(world),
+                    width=_BLUR_LIGHT_WIDTH,
+                    height=_BLUR_LIGHT_HEIGHT,
+                    passes=2,
+                    suffix="BlurLight",
+                )
+            if env_blur is not None:
+                env_blur.image = _ensure_blur_image(
+                    env_sharp.image,
+                    label(world),
+                    width=_BLUR_WIDTH,
+                    height=_BLUR_HEIGHT,
+                    passes=5,
+                    suffix="Blur",
+                )
+        w_light, w_heavy = _blur_weights(blur_val)
+        if blur_mix_light is not None:
+            blur_mix_light.inputs["Factor"].default_value = w_light
         if blur_mix is not None:
-            blur_mix.inputs["Factor"].default_value = max(0.0, min(1.0, blur_val))
+            blur_mix.inputs["Factor"].default_value = w_heavy
         links.new(bg_cam.outputs["Background"], cam_mix.inputs[2])
     else:
+        if blur_mix_light is not None:
+            blur_mix_light.inputs["Factor"].default_value = 0.0
         if blur_mix is not None:
             blur_mix.inputs["Factor"].default_value = 0.0
         links.new(bg_light.outputs["Background"], cam_mix.inputs[2])
@@ -510,19 +598,42 @@ def _build_world_nodes(
 
     env_sharp = nodes.new("ShaderNodeTexEnvironment")
     env_sharp.name = _NODE_ENV_SHARP
-    env_sharp.location = (-680.0, 120.0)
+    env_sharp.location = (-680.0, 160.0)
     env_sharp.projection = "EQUIRECTANGULAR"
     env_sharp.interpolation = "Linear"
     env_sharp.image = image
     links.new(mapping.outputs["Vector"], env_sharp.inputs["Vector"])
 
+    env_blur_light = nodes.new("ShaderNodeTexEnvironment")
+    env_blur_light.name = _NODE_ENV_BLUR_LIGHT
+    env_blur_light.location = (-680.0, -80.0)
+    env_blur_light.projection = "EQUIRECTANGULAR"
+    env_blur_light.interpolation = "Cubic"
+    if mode == "blurred":
+        env_blur_light.image = _ensure_blur_image(
+            image,
+            label(world),
+            width=_BLUR_LIGHT_WIDTH,
+            height=_BLUR_LIGHT_HEIGHT,
+            passes=2,
+            suffix="BlurLight",
+        )
+    links.new(mapping.outputs["Vector"], env_blur_light.inputs["Vector"])
+
     env_blur = nodes.new("ShaderNodeTexEnvironment")
     env_blur.name = _NODE_ENV_BLUR
-    env_blur.location = (-680.0, -180.0)
+    env_blur.location = (-680.0, -320.0)
     env_blur.projection = "EQUIRECTANGULAR"
     env_blur.interpolation = "Cubic"
     if mode == "blurred":
-        env_blur.image = _ensure_blur_image(image, label(world))
+        env_blur.image = _ensure_blur_image(
+            image,
+            label(world),
+            width=_BLUR_WIDTH,
+            height=_BLUR_HEIGHT,
+            passes=5,
+            suffix="Blur",
+        )
     links.new(mapping.outputs["Vector"], env_blur.inputs["Vector"])
 
     tint = hdri_core.temperature_tint(temperature_k)
@@ -540,56 +651,71 @@ def _build_world_nodes(
     bg_light.inputs["Strength"].default_value = max(0.0, float(strength_val))
     links.new(tint_light.outputs["Vector"], bg_light.inputs["Color"])
 
+    w_light, w_heavy = _blur_weights(blur_val) if mode == "blurred" else (0.0, 0.0)
+
+    blur_mix_light = nodes.new("ShaderNodeMix")
+    blur_mix_light.name = _NODE_BLUR_MIX_LIGHT
+    blur_mix_light.data_type = "RGBA"
+    blur_mix_light.blend_type = "MIX"
+    blur_mix_light.clamp_factor = True
+    blur_mix_light.clamp_result = False
+    blur_mix_light.location = (-440.0, -40.0)
+    blur_mix_light.inputs["Factor"].default_value = w_light
+    links.new(env_sharp.outputs["Color"], blur_mix_light.inputs["A"])
+    links.new(env_blur_light.outputs["Color"], blur_mix_light.inputs["B"])
+
     blur_mix = nodes.new("ShaderNodeMix")
     blur_mix.name = _NODE_BLUR_MIX
     blur_mix.data_type = "RGBA"
     blur_mix.blend_type = "MIX"
     blur_mix.clamp_factor = True
     blur_mix.clamp_result = False
-    blur_mix.location = (-400.0, -80.0)
-    blur_mix.inputs["Factor"].default_value = max(0.0, min(1.0, blur_val)) if mode == "blurred" else 0.0
-    links.new(env_sharp.outputs["Color"], blur_mix.inputs["A"])
+    blur_mix.location = (-300.0, -140.0)
+    blur_mix.inputs["Factor"].default_value = w_heavy
+    links.new(blur_mix_light.outputs["Result"], blur_mix.inputs["A"])
     links.new(env_blur.outputs["Color"], blur_mix.inputs["B"])
 
     tint_cam = nodes.new("ShaderNodeVectorMath")
     tint_cam.name = _NODE_TINT_CAM
     tint_cam.operation = "MULTIPLY"
-    tint_cam.location = (-220.0, -80.0)
+    tint_cam.location = (-140.0, -140.0)
     tint_cam.inputs[1].default_value = tint
     links.new(blur_mix.outputs["Result"], tint_cam.inputs[0])
 
     bg_cam = nodes.new("ShaderNodeBackground")
     bg_cam.name = _NODE_BG_CAM
-    bg_cam.location = (-20.0, -80.0)
+    bg_cam.location = (40.0, -140.0)
     bg_cam.inputs["Strength"].default_value = max(0.0, float(strength_val))
     links.new(tint_cam.outputs["Vector"], bg_cam.inputs["Color"])
 
     bg_solid = nodes.new("ShaderNodeBackground")
     bg_solid.name = _NODE_BG_SOLID
-    bg_solid.location = (-20.0, -260.0)
+    bg_solid.location = (40.0, -300.0)
     bg_solid.inputs["Color"].default_value = (*color_rgb, 1.0)
     bg_solid.inputs["Strength"].default_value = 1.0
 
     light_path = nodes.new("ShaderNodeLightPath")
     light_path.name = _NODE_LIGHT_PATH
-    light_path.location = (-20.0, 380.0)
+    light_path.location = (40.0, 380.0)
 
     cam_mix = nodes.new("ShaderNodeMixShader")
     cam_mix.name = _NODE_CAM_MIX
-    cam_mix.location = (220.0, 120.0)
+    cam_mix.location = (260.0, 120.0)
     links.new(light_path.outputs["Is Camera Ray"], cam_mix.inputs["Fac"])
     links.new(bg_light.outputs["Background"], cam_mix.inputs[1])
 
     output = nodes.new("ShaderNodeOutputWorld")
     output.name = _NODE_OUTPUT
-    output.location = (440.0, 120.0)
+    output.location = (480.0, 120.0)
     links.new(cam_mix.outputs["Shader"], output.inputs["Surface"])
 
     _update_camera_branch(world)
 
 
 def _rebuild_world_nodes(world: bpy.types.World, scene: bpy.types.Scene) -> None:
-    """Upgrade a legacy or map sky world in-place to support tint and camera background modes."""
+    """Upgrade a legacy standalone HDRI world in-place to support tint and camera background modes."""
+    if not is_standalone_hdri(world):
+        return
     img = _image(world)
     if img is None:
         return
@@ -614,12 +740,6 @@ def _rebuild_world_nodes(world: bpy.types.World, scene: bpy.types.Scene) -> None
 def apply(scene: bpy.types.Scene, sky: Sky) -> bpy.types.World:
     """Put this sky on the scene, packed and ready to render."""
     previous = scene.world
-    prev_film_prop_present = False
-    prev_film_val = False
-    if previous is not None and previous.get(HDRI_WORLD_PROP) and HDRI_PREV_FILM_TRANSPARENT_PROP in previous.keys():
-        prev_film_prop_present = True
-        prev_film_val = bool(previous[HDRI_PREV_FILM_TRANSPARENT_PROP])
-        scene.render.film_transparent = prev_film_val
 
     world = bpy.data.worlds.get(world_name(sky.label))
     if world is None or not world.get(HDRI_WORLD_PROP):
@@ -667,8 +787,7 @@ def apply(scene: bpy.types.Scene, sky: Sky) -> bpy.types.World:
     )
 
     scene.world = world
-    if prev_film_prop_present and previous is not world and HDRI_PREV_FILM_TRANSPARENT_PROP in previous.keys():
-        del previous[HDRI_PREV_FILM_TRANSPARENT_PROP]
+    sync_film_transparent(scene)
     if previous is not None and previous is not world and previous.get(HDRI_WORLD_PROP) and previous.users == 0:
         old_images = _all_images(previous)
         bpy.data.worlds.remove(previous)
@@ -679,17 +798,17 @@ def apply(scene: bpy.types.Scene, sky: Sky) -> bpy.types.World:
 
 
 def remove(scene: bpy.types.Scene) -> bool:
-    """Take the active CS2 sky off the scene and restore what was there before."""
+    """Take the active standalone CS2/custom HDRI off the scene and restore what was there before."""
     world = scene.world if scene is not None else None
-    if not is_cs2_sky_world(world):
+    if not is_standalone_hdri(world):
         return False
     if HDRI_PREV_FILM_TRANSPARENT_PROP in world.keys():
-        scene.render.film_transparent = bool(world[HDRI_PREV_FILM_TRANSPARENT_PROP])
         del world[HDRI_PREV_FILM_TRANSPARENT_PROP]
     previous_name = str(world.get(HDRI_PREV_WORLD_PROP, ""))
     previous = bpy.data.worlds.get(previous_name) if previous_name else None
     scene.world = previous if previous is not None and previous is not world else None
-    if world.get(HDRI_WORLD_PROP) and world.users == 0:
+    sync_film_transparent(scene)
+    if world.users == 0:
         images = _all_images(world)
         bpy.data.worlds.remove(world)
         for img in images:
@@ -759,6 +878,10 @@ def ensure_thumbnail(
 def _load_image(sky: Sky) -> bpy.types.Image:
     """The sky's EXR/HDR, packed so the .blend keeps it without the cache."""
     image = bpy.data.images.load(sky.file, check_existing=True)
+    if int(image.size[0]) <= 0 or int(image.size[1]) <= 0:
+        if image.users == 0:
+            bpy.data.images.remove(image)
+        raise hdri_core.SkyError(f"Could not decode HDRI image: {sky.file}")
     image.name = f"CS2 HDRI {sky.label}"
     try:
         image.colorspace_settings.name = "Linear Rec.709"

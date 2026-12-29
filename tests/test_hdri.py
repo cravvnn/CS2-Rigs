@@ -535,3 +535,12 @@ def test_extract_map_vpk_sky_uses_game_csgo_dir(tmp_path):
     )
     assert sky.key == "pool_day"
     assert seen_packages == [csgo_dir / "maps" / "ar_pool_day.vpk", csgo_dir / "maps" / "ar_pool_day.vpk"]
+
+
+def test_custom_hdri_key_matches_scan_slug(tmp_path):
+    p = tmp_path / "My Studio (Warm).hdr"
+    p.write_bytes(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 4\n" + b"\x00" * 32)
+    assert hdri.custom_hdri_key(p) == "custom_my_studio_warm"
+    found = hdri.scan_custom_hdris(tmp_path)
+    assert len(found) == 1
+    assert found[0].key == hdri.custom_hdri_key(p)

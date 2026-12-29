@@ -430,6 +430,12 @@ def available(
     return skies
 
 
+def custom_hdri_key(path: Path | str) -> str:
+    """Deterministic catalogue/thumbnail key for a custom local .exr/.hdr file."""
+    slug = re.sub(r"[^a-z0-9]+", "_", Path(path).stem.lower()).strip("_") or "hdri"
+    return f"custom_{slug}"
+
+
 def scan_custom_hdris(folder: Path | None) -> list[Skybox]:
     """Scan a user folder for custom `.exr` and `.hdr` environment maps."""
     if folder is None:
@@ -449,8 +455,7 @@ def scan_custom_hdris(folder: Path | None) -> list[Skybox]:
             continue
         words = [word for word in re.split(r"[^0-9A-Za-z]+", path.stem) if word]
         label = " ".join(_pretty(word) for word in words) or path.stem
-        slug = re.sub(r"[^a-z0-9]+", "_", path.stem.lower()).strip("_") or "hdri"
-        base_key = f"custom_{slug}"
+        base_key = custom_hdri_key(path)
         key = base_key
         index = 2
         while key in used:
