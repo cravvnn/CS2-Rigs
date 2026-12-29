@@ -16,11 +16,12 @@ from bpy_extras.io_utils import ImportHelper
 
 from . import attachments as attachment_mod
 from . import campath as campath_mod
-from . import clip_browser, clip_previews, eyes, fp_rig, gloves, hdri, importer, loadouts, mapcrop as mapcrop_mod, maplive as maplive_mod, mapnav, maps, nla, paint, patches, props as props_mod, rig, session, stickers, studio, studio_browser, updater, viewmodel, weapon_rig
+from . import clip_browser, clip_previews, combat_vfx, eyes, fp_rig, gloves, hdri, importer, loadouts, mapcrop as mapcrop_mod, maplive as maplive_mod, mapnav, maps, nla, paint, patches, props as props_mod, rig, session, stickers, studio, studio_browser, updater, vfx_browser, viewmodel, weapon_rig
 from .core import attachments as attachments_core
 from .core import cache as cache_mod
 from .core import campath as campath_core
 from .core import clipdata as clipdata_mod
+from .core import combat_vfx as vfx_core
 from .core import hdri as hdri_core
 from .core import log as log_mod
 from .core import catalog as catalog_mod
@@ -86,6 +87,12 @@ _syncing_attachment = False
 _syncing_hdri = False
 _syncing_prop = False
 _syncing_live = False
+_syncing_vfx = False
+_vfx_preset_items: list[tuple[str, str, str]] = [
+    (vfx_core.PRESETS[key].key, vfx_core.PRESETS[key].label, vfx_core.PRESETS[key].description)
+    for key in vfx_core.PRESET_ORDER
+]
+_vfx_mode_items: list[tuple[str, str, str]] = list(vfx_core.MODES)
 _sticker_slot_items: list[tuple[str, str, str]] = [
     (str(i), f"Slot {i + 1}", f"Weapon sticker slot {i + 1}")
     for i in range(stickers_mod.MAX_SLOTS)
@@ -799,6 +806,112 @@ def _on_cable_sag_changed(self, context) -> None:
     props_mod.set_defusers_sag(context, self.cs2rig_cable_sag)
 
 
+def _vfx_state_from_wm(wm, weapon_key: str) -> vfx_core.VfxState:
+    return vfx_core.VfxState(
+        weapon_key=weapon_key,
+        preset=str(wm.cs2rig_vfx_preset),
+        mode=str(wm.cs2rig_vfx_mode),
+        fire_frame=int(wm.cs2rig_vfx_fire_frame),
+        burst_count=int(wm.cs2rig_vfx_burst_count),
+        shot_phase=float(wm.cs2rig_vfx_shot_phase),
+        intensity=float(wm.cs2rig_vfx_intensity),
+        scale=float(wm.cs2rig_vfx_scale),
+        floor_z=float(wm.cs2rig_vfx_floor_z),
+        seed=int(wm.cs2rig_vfx_seed),
+        suppressed=bool(wm.cs2rig_vfx_suppressed),
+        muzzle_on=bool(wm.cs2rig_vfx_muzzle),
+        light_on=bool(wm.cs2rig_vfx_light),
+        shells_on=bool(wm.cs2rig_vfx_shells),
+        tracer_on=bool(wm.cs2rig_vfx_tracer),
+        smoke_on=bool(wm.cs2rig_vfx_smoke),
+    )
+
+
+def _sync_vfx_controls(context) -> None:
+    """Sync the Combat VFX sliders to the active weapon's stored state (zero converter I/O)."""
+    global _syncing_vfx
+    if context is None or getattr(context, "window_manager", None) is None:
+        return
+    wm = context.window_manager
+    target = importer.find_weapon_target(context)
+    st = combat_vfx.fx_state(target) if target is not None else None
+    if st is None:
+        return
+    _syncing_vfx = True
+    try:
+        wm.cs2rig_vfx_preset = st.preset if st.preset in vfx_core.PRESETS else "authentic"
+        wm.cs2rig_vfx_mode = st.mode if st.mode in (vfx_core.MODE_FREEZE, vfx_core.MODE_BURST) else vfx_core.MODE_FREEZE
+        wm.cs2rig_vfx_fire_frame = max(1, int(st.fire_frame))
+        wm.cs2rig_vfx_burst_count = max(1, min(20, int(st.burst_count)))
+        wm.cs2rig_vfx_shot_phase = max(0.0, min(1.0, float(st.shot_phase)))
+        wm.cs2rig_vfx_intensity = max(0.0, min(5.0, float(st.intensity)))
+        wm.cs2rig_vfx_scale = max(0.2, min(3.0, float(st.scale)))
+        wm.cs2rig_vfx_floor_z = float(st.floor_z)
+        wm.cs2rig_vfx_seed = int(st.seed)
+        wm.cs2rig_vfx_suppressed = bool(st.suppressed)
+        wm.cs2rig_vfx_muzzle = bool(st.muzzle_on)
+        wm.cs2rig_vfx_light = bool(st.light_on)
+        wm.cs2rig_vfx_shells = bool(st.shells_on)
+        wm.cs2rig_vfx_tracer = bool(st.tracer_on)
+        wm.cs2rig_vfx_smoke = bool(st.smoke_on)
+    finally:
+        _syncing_vfx = False
+
+
+def _on_vfx_preset_changed(self, context) -> None:
+    """Apply a newly selected Combat VFX preset to the controls and rebuild live if FX is active."""
+    global _syncing_vfx
+    if _syncing_vfx or context is None:
+        return
+    target = importer.find_weapon_target(context)
+    root = importer.weapon_root(target) if target is not None else None
+    wkey = importer.weapon_key(root) if root is not None else "ak47"
+    try:
+        profile = session.get().vfx_profile(wkey)
+    except RuntimeError:
+        profile = vfx_core.fallback_profile(wkey)
+    current = _vfx_state_from_wm(self, wkey)
+    updated = vfx_core.apply_preset_to_state(current, profile, str(self.cs2rig_vfx_preset))
+    _syncing_vfx = True
+    try:
+        self.cs2rig_vfx_mode = updated.mode
+        self.cs2rig_vfx_burst_count = max(1, min(20, updated.burst_count))
+        self.cs2rig_vfx_shot_phase = updated.shot_phase
+        self.cs2rig_vfx_intensity = updated.intensity
+        self.cs2rig_vfx_scale = updated.scale
+        self.cs2rig_vfx_suppressed = updated.suppressed
+        self.cs2rig_vfx_muzzle = updated.muzzle_on
+        self.cs2rig_vfx_light = updated.light_on
+        self.cs2rig_vfx_shells = updated.shells_on
+        self.cs2rig_vfx_tracer = updated.tracer_on
+        self.cs2rig_vfx_smoke = updated.smoke_on
+    finally:
+        _syncing_vfx = False
+    if root is not None and combat_vfx.has_fx(root):
+        try:
+            combat_vfx.apply_fx(context, session.get(), root, updated)
+        except Exception as exc:
+            log_mod.logger.exception("updating combat VFX preset failed")
+            self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update Combat VFX."
+
+
+def _on_vfx_setting_changed(self, context) -> None:
+    """Rebuild active Combat VFX live when any toggle or slider changes."""
+    if _syncing_vfx or context is None:
+        return
+    target = importer.find_weapon_target(context)
+    root = importer.weapon_root(target) if target is not None else None
+    if root is None or not combat_vfx.has_fx(root):
+        return
+    wkey = importer.weapon_key(root) or "ak47"
+    state = _vfx_state_from_wm(self, wkey)
+    try:
+        combat_vfx.apply_fx(context, session.get(), root, state)
+    except Exception as exc:
+        log_mod.logger.exception("updating combat VFX settings failed")
+        self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update Combat VFX."
+
+
 def _sync_prop_controls(context) -> None:
     """Point the Props dropdown, C4 code and Cable Sag slider at the prop being acted on."""
     global _syncing_prop
@@ -1265,6 +1378,7 @@ def _sync_to_scene(context: bpy.types.Context) -> None:
             wm.cs2rig_wear, wm.cs2rig_seed = skin[1], skin[2]
         _sync_sticker_controls(context)
         _sync_attachment_controls(context)
+        _sync_vfx_controls(context)
     elif armature is not None:
         _sync_attachment_controls(context)
     if props_mod.find_prop(context) is not None:
@@ -1308,6 +1422,7 @@ def _on_file_loaded(*_args) -> None:
             maplive_mod.sync_lightmaps(context.scene)
             _sync_live_controls(context)
             _sync_studio_controls(context)
+            _sync_vfx_controls(context)
             _sync_hdri_controls(context)
     except Exception:  # never stop a file from opening
         log_mod.logger.exception("filling the lists after opening a file failed")
@@ -4327,6 +4442,99 @@ class CS2RIG_OT_delete_studio_preset(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class CS2RIG_OT_apply_combat_vfx(bpy.types.Operator):
+    bl_idname = "cs2rig.apply_combat_vfx"
+    bl_label = "Add Shot FX"
+    bl_description = "Add or update muzzle flash, fire light, 3D ejected shells, bullet tracer and barrel smoke on the active weapon"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        root = importer.weapon_root(target) if target is not None else None
+        return root is not None and combat_vfx.is_firearm(importer.weapon_key(root))
+
+    @_reports_errors
+    def execute(self, context):
+        wm = context.window_manager
+        target = importer.find_weapon_target(context)
+        root = importer.weapon_root(target)
+        if root is None:
+            _report_error(self, context, "Select or hold a firearm first.")
+            return {"CANCELLED"}
+        wkey = importer.weapon_key(root)
+        sess = session.get()
+        profile = sess.vfx_profile(wkey)
+        if combat_vfx.has_fx(root):
+            state = _vfx_state_from_wm(wm, wkey)
+        else:
+            fire_frame = combat_vfx.sync_fire_frame(context, root)
+            base = vfx_core.default_state(profile, fire_frame=fire_frame, preset=str(wm.cs2rig_vfx_preset))
+            state = vfx_core.VfxState(
+                weapon_key=base.weapon_key,
+                preset=base.preset,
+                mode=str(wm.cs2rig_vfx_mode),
+                fire_frame=fire_frame,
+                burst_count=base.burst_count if str(wm.cs2rig_vfx_mode) == base.mode else max(1, int(wm.cs2rig_vfx_burst_count)),
+                shot_phase=base.shot_phase,
+                intensity=base.intensity,
+                scale=base.scale,
+                floor_z=float(wm.cs2rig_vfx_floor_z),
+                seed=int(wm.cs2rig_vfx_seed),
+                suppressed=base.suppressed,
+                muzzle_on=base.muzzle_on,
+                light_on=base.light_on,
+                shells_on=base.shells_on,
+                tracer_on=base.tracer_on,
+                smoke_on=base.smoke_on,
+            )
+        combat_vfx.apply_fx(context, sess, root, state)
+        _sync_vfx_controls(context)
+        self.report({"INFO"}, f"Applied Combat VFX ({vfx_core.get_preset(state.preset).label}) to {profile.label}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_remove_combat_vfx(bpy.types.Operator):
+    bl_idname = "cs2rig.remove_combat_vfx"
+    bl_label = "Remove FX"
+    bl_description = "Remove all Combat VFX from the active weapon"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        return target is not None and combat_vfx.has_fx(target)
+
+    @_reports_errors
+    def execute(self, context):
+        target = importer.find_weapon_target(context)
+        combat_vfx.remove_fx(target)
+        self.report({"INFO"}, "Removed Combat VFX.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_sync_vfx_fire_frame(bpy.types.Operator):
+    bl_idname = "cs2rig.sync_vfx_fire_frame"
+    bl_label = "Sync to Fire Clip"
+    bl_description = "Set Fire Frame from the active shooting clip on the agent or weapon"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        root = importer.weapon_root(target) if target is not None else None
+        return root is not None and combat_vfx.is_firearm(importer.weapon_key(root))
+
+    @_reports_errors
+    def execute(self, context):
+        wm = context.window_manager
+        target = importer.find_weapon_target(context)
+        frame = combat_vfx.sync_fire_frame(context, target)
+        wm.cs2rig_vfx_fire_frame = frame
+        self.report({"INFO"}, f"Synced Combat VFX fire frame to frame {frame}.")
+        return {"FINISHED"}
+
+
 def _draw_update(layout) -> None:
     """The top row: whether a newer CS2 Rigs is out. Updating is always the user's choice."""
     if updater.status == "available":
@@ -4966,6 +5174,53 @@ def _draw_attachments(
                 body.label(text=f"Slot {applied.slot + 1}: {applied.label or applied.name}", icon="CHECKMARK")
 
 
+def _combat_vfx_header(target: bpy.types.Object | None) -> str:
+    st = combat_vfx.fx_state(target)
+    if st is None:
+        return "Off"
+    label = vfx_core.get_preset(st.preset).label
+    if st.mode == vfx_core.MODE_BURST:
+        return f"{label} · {st.burst_count}x"
+    return f"{label} · Freeze"
+
+
+def _draw_combat_vfx(layout, context, target: bpy.types.Object | None, wkey: str) -> None:
+    body = _section(layout, "cs2rig_combat_vfx", "Combat VFX", _combat_vfx_header(target), default_closed=True)
+    if body is None:
+        return
+    body.use_property_split = True
+    wm = context.window_manager
+    body.operator("cs2rig.browse_combat_vfx", icon="VIEWZOOM")
+    body.prop(wm, "cs2rig_vfx_preset")
+    body.prop(wm, "cs2rig_vfx_mode")
+    active = combat_vfx.has_fx(target)
+    row = body.row(align=True)
+    row.operator("cs2rig.apply_combat_vfx", text="Update FX" if active else "Add Shot FX", icon="LIGHT_SUN")
+    if active:
+        row.operator("cs2rig.remove_combat_vfx", text="", icon="X")
+    if not active:
+        return
+    body.separator()
+    body.prop(wm, "cs2rig_vfx_muzzle")
+    body.prop(wm, "cs2rig_vfx_light")
+    body.prop(wm, "cs2rig_vfx_shells")
+    body.prop(wm, "cs2rig_vfx_tracer")
+    body.prop(wm, "cs2rig_vfx_smoke")
+    if wkey in ("m4a1_silencer", "usp_silencer"):
+        body.prop(wm, "cs2rig_vfx_suppressed")
+    body.separator()
+    if wm.cs2rig_vfx_mode == vfx_core.MODE_FREEZE:
+        body.prop(wm, "cs2rig_vfx_shot_phase", slider=True)
+    else:
+        body.prop(wm, "cs2rig_vfx_fire_frame")
+        body.prop(wm, "cs2rig_vfx_burst_count")
+        body.prop(wm, "cs2rig_vfx_floor_z")
+        body.operator("cs2rig.sync_vfx_fire_frame", icon="TIME")
+    body.prop(wm, "cs2rig_vfx_intensity", slider=True)
+    body.prop(wm, "cs2rig_vfx_scale", slider=True)
+    body.prop(wm, "cs2rig_vfx_seed")
+
+
 def _draw_gloves(layout, context, armature: bpy.types.Object) -> None:
     body = _section(layout, "cs2rig_gloves", "Gloves", _gloves_header(armature), default_closed=True)
     if body is None:
@@ -5499,6 +5754,8 @@ class CS2RIG_PT_main(bpy.types.Panel):
                 applied_patches=applied_patches,
                 patch_slots=patch_slots,
             )
+        if has_weapon and combat_vfx.is_firearm(wkey):
+            _draw_combat_vfx(layout, context, eff_weapon, wkey)
         if armature is not None:
             _draw_gloves(layout, context, armature)
             _draw_animation(layout, context, armature, held_wkey=held_wkey)
@@ -5613,6 +5870,9 @@ _classes = (
     CS2RIG_OT_save_studio_preset,
     CS2RIG_OT_load_studio_preset,
     CS2RIG_OT_delete_studio_preset,
+    CS2RIG_OT_apply_combat_vfx,
+    CS2RIG_OT_remove_combat_vfx,
+    CS2RIG_OT_sync_vfx_fire_frame,
     CS2RIG_PT_main,
 )
 
@@ -5626,6 +5886,7 @@ def register():
         _exit_hooked = True
     clip_browser.register()
     studio_browser.register()
+    vfx_browser.register()
     attachment_mod.register_handlers()
     if _forget_glove_job not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_forget_glove_job)
@@ -6391,11 +6652,125 @@ def register():
         precision=2,
         update=_on_pov_slider_changed,
     )
+    wm.cs2rig_vfx_preset = EnumProperty(
+        name="FX Preset",
+        description="Combat VFX firing style preset",
+        items=_vfx_preset_items,
+        default="authentic",
+        update=_on_vfx_preset_changed,
+    )
+    wm.cs2rig_vfx_mode = EnumProperty(
+        name="FX Mode",
+        description="Freeze Frame for instant stills/thumbnails, or Animated Burst synced to the weapon's real CS2 RPM",
+        items=_vfx_mode_items,
+        default=vfx_core.MODE_FREEZE,
+        update=_on_vfx_setting_changed,
+    )
+    wm.cs2rig_vfx_fire_frame = IntProperty(
+        name="Fire Frame",
+        description="Frame on which the shot or burst begins",
+        min=1,
+        max=100000,
+        default=1,
+        update=_on_vfx_setting_changed,
+    )
+    wm.cs2rig_vfx_burst_count = IntProperty(
+        name="Burst Count",
+        description="Number of rounds in an Animated Burst (capped at 20)",
+        min=1,
+        max=20,
+        default=1,
+        update=_on_vfx_setting_changed,
+    )
+    wm.cs2rig_vfx_shot_phase = FloatProperty(
+        name="Shot Phase",
+        description="Mid-shot freeze progression (0 = ignition, 1 = shell & tracer further out). Updates live",
+        min=0.0,
+        max=1.0,
+        default=0.18,
+        precision=2,
+        update=_on_vfx_setting_changed,
+    )
+    wm.cs2rig_vfx_intensity = FloatProperty(
+        name="Intensity",
+        description="Overall brightness multiplier for muzzle flash, fire light, tracer and smoke. Updates live",
+        min=0.0,
+        max=5.0,
+        soft_max=2.5,
+        default=1.0,
+        precision=2,
+        update=_on_vfx_setting_changed,
+    )
+    wm.cs2rig_vfx_scale = FloatProperty(
+        name="Scale",
+        description="Overall scale multiplier for muzzle flash, shell casings, tracer and smoke. Updates live",
+        min=0.2,
+        max=3.0,
+        soft_min=0.5,
+        soft_max=2.0,
+        default=1.0,
+        precision=2,
+        update=_on_vfx_setting_changed,
+    )
+    wm.cs2rig_vfx_floor_z = FloatProperty(
+        name="Floor Z",
+        description="World Z height where ejected 3D shells bounce and settle, in metres",
+        min=-1000.0,
+        max=1000.0,
+        default=0.0,
+        precision=2,
+        update=_on_vfx_setting_changed,
+    )
+    wm.cs2rig_vfx_seed = IntProperty(
+        name="Seed",
+        description="Random seed for flash rotation, shell tumble and shotgun pellet spread. Updates live",
+        min=0,
+        max=10000,
+        default=0,
+        update=_on_vfx_setting_changed,
+    )
+    wm.cs2rig_vfx_suppressed = BoolProperty(
+        name="Suppressed",
+        description="Fire from the suppressor tip (muzzle_flash2) with subtle flash and elevated smoke",
+        default=True,
+        update=_on_vfx_setting_changed,
+    )
+    wm.cs2rig_vfx_muzzle = BoolProperty(
+        name="Muzzle Flash",
+        description="Show the multi-angle 3D muzzle flash mesh",
+        default=True,
+        update=_on_vfx_setting_changed,
+    )
+    wm.cs2rig_vfx_light = BoolProperty(
+        name="Fire Light",
+        description="Cast dynamic muzzle fire light across the weapon, hands, agent and scene",
+        default=True,
+        update=_on_vfx_setting_changed,
+    )
+    wm.cs2rig_vfx_shells = BoolProperty(
+        name="Ejected Shells",
+        description="Spawn real CS2 3D tumbling shell casings from the ejection port",
+        default=True,
+        update=_on_vfx_setting_changed,
+    )
+    wm.cs2rig_vfx_tracer = BoolProperty(
+        name="Bullet Tracer",
+        description="Show bullet tracer, shotgun pellet fan, AWP vapor wisp or Zeus electric arc",
+        default=True,
+        update=_on_vfx_setting_changed,
+    )
+    wm.cs2rig_vfx_smoke = BoolProperty(
+        name="Barrel Smoke",
+        description="Show soft lit gunsmoke wisps drifting from the barrel",
+        default=True,
+        update=_on_vfx_setting_changed,
+    )
     wm.cs2rig_error = StringProperty(name="Last Error")
 
 
 def unregister():
     global _exit_hooked, _map_job, _preview_job, _glove_job, _finish_job
+    vfx_browser.unregister()
     studio_browser.unregister()
     clip_browser.unregister()
     attachment_mod.unregister_handlers()
@@ -6421,6 +6796,21 @@ def unregister():
     wm = bpy.types.WindowManager
     for name in (
         "cs2rig_error",
+        "cs2rig_vfx_smoke",
+        "cs2rig_vfx_tracer",
+        "cs2rig_vfx_shells",
+        "cs2rig_vfx_light",
+        "cs2rig_vfx_muzzle",
+        "cs2rig_vfx_suppressed",
+        "cs2rig_vfx_seed",
+        "cs2rig_vfx_floor_z",
+        "cs2rig_vfx_scale",
+        "cs2rig_vfx_intensity",
+        "cs2rig_vfx_shot_phase",
+        "cs2rig_vfx_burst_count",
+        "cs2rig_vfx_fire_frame",
+        "cs2rig_vfx_mode",
+        "cs2rig_vfx_preset",
         "cs2rig_lightmap_strength",
         "cs2rig_lightmap_on",
         "cs2rig_lightmap_8k",

@@ -702,6 +702,9 @@ def remove_weapon(target: bpy.types.Object) -> None:
     attachments_mod.remove_charm(target)
     attachments_mod.remove_stat_trak(target)
     attachments_mod.remove_name_tag(target)
+    from . import combat_vfx as combat_vfx_mod
+
+    combat_vfx_mod.remove_fx(root)
     from . import stickers as stickers_mod
 
     stickers_mod.strip_sticker_materials(root)

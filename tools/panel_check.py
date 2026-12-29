@@ -37,6 +37,8 @@ ENUM_ITEMS = {
     "cs2rig_holster_weapon": lambda: cs2_rigs._weapon_items,
     "cs2rig_prop": lambda: cs2_rigs._prop_items,
     "cs2rig_patch_slot": lambda: cs2_rigs._patch_slots_for(bpy.context),
+    "cs2rig_vfx_preset": lambda: cs2_rigs._vfx_preset_items,
+    "cs2rig_vfx_mode": lambda: cs2_rigs._vfx_mode_items,
 }
 
 
@@ -574,7 +576,7 @@ assert "Next: import an agent or a weapon." in no_agent["texts"]
 wm.cs2rig_weapon = "ak47"
 assert bpy.ops.cs2rig.import_weapon() == {"FINISHED"}
 solo_stock = draw("standalone weapon, stock", context)
-assert {"Agent", "Weapon", "Loadouts", "Stickers", "Attachments", "Props", "Map", "Studio", "Tools"} == set(visible_sections(solo_stock)), visible_sections(solo_stock)
+assert {"Agent", "Weapon", "Loadouts", "Stickers", "Attachments", "Combat VFX", "Props", "Map", "Studio", "Tools"} == set(visible_sections(solo_stock)), visible_sections(solo_stock)
 assert "Acting on AK-47" in solo_stock["texts"], solo_stock["texts"]
 assert "Next: choose a finish and press Apply Finish." in solo_stock["texts"], solo_stock["texts"]
 assert {"cs2rig.import_weapon", "cs2rig.remove_weapon", "cs2rig.apply_skin", "cs2rig.remove_skin", "cs2rig.apply_sticker", "cs2rig.remove_sticker", "cs2rig.attach_charm", "cs2rig.remove_charm", "cs2rig.attach_stattrak", "cs2rig.attach_nametag"} <= set(solo_stock["operators"])
@@ -742,7 +744,7 @@ wm.cs2rig_pov_preset = "classic"
 
 draw_full(context)
 full = draw("agent, weapon, finish, gloves, controls and map", context)
-expected_order = ["Agent", "Weapon", "Loadouts", "Stickers", "Attachments", "Gloves", "Animation", "Pose Controls", "Props", "Map", "Studio", "Tools"]
+expected_order = ["Agent", "Weapon", "Loadouts", "Stickers", "Attachments", "Combat VFX", "Gloves", "Animation", "Pose Controls", "Props", "Map", "Studio", "Tools"]
 assert visible_sections(full) == expected_order, visible_sections(full)
 # Open headers show only the section title (no summary clutter).
 for sec_id, expected_title in (
@@ -751,6 +753,7 @@ for sec_id, expected_title in (
     ("cs2rig_loadouts", "Loadouts"),
     ("cs2rig_stickers", "Stickers"),
     ("cs2rig_attachments", "Attachments"),
+    ("cs2rig_combat_vfx", "Combat VFX"),
     ("cs2rig_gloves", "Gloves"),
     ("cs2rig_animation", "Animation"),
     ("cs2rig_pose", "Pose Controls"),
@@ -912,7 +915,25 @@ assert closed["sections"]["cs2rig_agent"]["header_texts"] == ["Agent", "Cmdr. Da
 assert closed["sections"]["cs2rig_weapon"]["header_texts"] == ["Weapon", "AK-47 · Bloodsport"]
 assert closed["sections"]["cs2rig_stickers"]["header_texts"] == ["Stickers", "None"]
 assert closed["sections"]["cs2rig_attachments"]["header_texts"] == ["Attachments", "None"]
+assert closed["sections"]["cs2rig_combat_vfx"]["header_texts"] == ["Combat VFX", "Off"]
 assert closed["sections"]["cs2rig_gloves"]["header_texts"] == ["Gloves", "Driver Gloves | Crimson Weave"]
+
+# Combat VFX panel state: add freeze shot FX, switch to burst mode, verify header and teardown.
+wm.cs2rig_vfx_preset = "authentic"
+wm.cs2rig_vfx_mode = "freeze"
+assert bpy.ops.cs2rig.apply_combat_vfx() == {"FINISHED"}
+vfx_freeze = draw("combat VFX active, freeze mode", context)
+assert {"cs2rig.browse_combat_vfx", "cs2rig.apply_combat_vfx", "cs2rig.remove_combat_vfx"} <= set(vfx_freeze["operators"])
+assert {"cs2rig_vfx_preset", "cs2rig_vfx_mode", "cs2rig_vfx_shot_phase", "cs2rig_vfx_intensity", "cs2rig_vfx_scale", "cs2rig_vfx_muzzle", "cs2rig_vfx_shells"} <= set(vfx_freeze["names"])
+vfx_freeze_closed = draw("combat VFX active, freeze closed", context, all_closed=True)
+assert vfx_freeze_closed["sections"]["cs2rig_combat_vfx"]["header_texts"] == ["Combat VFX", "CS2 Authentic · Freeze"], vfx_freeze_closed["sections"]["cs2rig_combat_vfx"]
+wm.cs2rig_vfx_mode = "burst"
+wm.cs2rig_vfx_burst_count = 3
+vfx_burst = draw("combat VFX active, burst mode", context)
+assert {"cs2rig_vfx_fire_frame", "cs2rig_vfx_burst_count", "cs2rig_vfx_floor_z"} <= set(vfx_burst["names"])
+assert "cs2rig.sync_vfx_fire_frame" in vfx_burst["operators"]
+assert bpy.ops.cs2rig.remove_combat_vfx() == {"FINISHED"}
+assert not cs2_rigs.combat_vfx.has_fx(cs2_rigs.importer.find_weapon_target(context))
 assert closed["sections"]["cs2rig_animation"]["header_texts"] == ["Animation", "run_n_rifle"]
 assert closed["sections"]["cs2rig_pose"]["header_texts"] == ["Pose Controls", "On"]
 assert closed["sections"]["cs2rig_props"]["header_texts"] == ["Props", "None"]
