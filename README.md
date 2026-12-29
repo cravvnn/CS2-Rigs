@@ -19,7 +19,7 @@
 
 Import any CT or T agent with a 71-control full-body rig (or first-person viewmodel arms with a 52-control pose rig and calibrated POV camera), apply any finish with render-time pearlescence, gloves with cloth sheen and anisotropy, glitter/holo/foil/lenticular stickers, charms, StatTrak, Name Tags, agent patches or utility props — or paste a `!gen` code to build a loadout in one click — chain the game's own animation clips, and drop the scene into a real CS2 map with live view-distance cropping, spawns, camera paths, real skies and lighting. Everything is converted from the game files on your disk, offline.
 
-**Current release: 0.8.0-alpha · Windows x64 · Blender 5.3.**
+**Current release: 0.8.1-alpha · Windows x64 · Blender 5.3.**
 
 > **Alpha.** Expect rough edges and report what breaks. CS2 Rigs only reads the
 > game files on disk. It never opens, injects into or talks to the running game.
@@ -76,7 +76,7 @@ Import any CT or T agent with a 71-control full-body rig (or first-person viewmo
 
 1. Download `CS2_Rigs_<version>_Windows_x64.zip` from [Releases](https://github.com/cravvnn/CS2-Rigs/releases). Don't unzip it.
 2. Drag the zip into Blender, or use **Edit > Preferences > Get Extensions > Install from Disk**.
-3. In the 3D View press **N** and open the **CS2 Rigs** tab. Press **Download Converter** (65 MB, once). Blender's
+3. In the 3D View press **N** and open the **CS2 Rigs** tab. Press **Download Converter** (65 MB, once — future converter updates download automatically in the background). Blender's
    online access must be allowed under **Preferences > System**.
 4. Press **Read Game Files**. The first time it reads the game's catalogue and finishes, which takes about half a minute.
    After that, opening a saved file fills the lists and matches them to the agent in it.
@@ -99,7 +99,7 @@ The game is found through Steam. If it is somewhere unusual, set **Game Folder**
 ## Features
 
 - **Agents & first-person arms.** All 80 third-person agents (with **Auto-Add Pose Controls** enabled by default) plus first-person viewmodel arms with agent sleeves, custom gloves, a calibrated Source 2 POV camera, and a 52-control first-person IK/FK + finger pose rig.
-- **Weapons, part controls & props.** Every weapon and knife (held, standalone, or stacked on **Back / Hip / Belt** holsters) with non-destructive **Part Controls** for magazines, bolts, slides, triggers, silencers and knife blades; all 143 charms (with live **Pattern `0–100000`** recoloring and Sticker Slab charms displaying real wrapped stickers inside), native dot-matrix StatTrak LEDs, engraved Name Tags, Dual Berettas left-hand tracking, **Agent Patches**, and standalone **Props** (C4 with live `7355608` LED readout, grenades, defuse kit, handheld defuser with live cables & **Defuse Pose**, Zeus x27 and chicken).
+- **Weapons, part controls & props.** Every weapon and knife (held, standalone, or stacked on **Back / Hip / Belt** holsters) with non-destructive **Part Controls** for magazines, bolts, slides, triggers, silencers and knife blades; all 143 charms (with live **Pattern `0–100000`** recoloring, live gravity hang & pendulum **Physics** with keyframe baking, and Sticker Slab charms displaying real wrapped stickers inside), native dot-matrix StatTrak LEDs, engraved Name Tags, Dual Berettas left-hand tracking, **Agent Patches**, and standalone **Props** (C4 with live `7355608` LED readout, grenades, defuse kit, handheld defuser with live cables & **Defuse Pose**, Zeus x27 and chicken).
 - **Render-time shader fidelity.** Real pearlescence for Printstream and anodized Doppler/Gamma Doppler finishes, glitter micro-flake / holo / foil / lenticular sticker shaders across 11,918 kits, cloth sheen and anisotropic gloss for gloves, `!gen` / `!gengl` code paste & copy, and complete **Loadout Presets** capturing the full agent + weapon + attachments + patches setup.
 - **Animation clips & NLA chaining.** Every third-person and viewmodel game clip with a visual Clip Browser, **Append to NLA** clip chaining with smooth crossfades, and an **In-Place** horizontal root-motion lock.
 - **Full-body & first-person pose controls.** 71 controls on third-person agents (root, pelvis, spine, neck, head, IK/FK arms and legs, 38 finger curls, clamped eye tracking with **Eye Target Locked to World** and **Eye Blink**, weapon/hand follow switches) and 52 controls on first-person arms, both with **Rig Mode / Clip Mode** pose capture.
@@ -124,7 +124,7 @@ In **Agent**, press **Import First-Person** to bring in the game's viewmodel arm
 
 - **Finishes & Gloves:** 1,384 weapon/knife finishes (with searchable Doppler `(Ruby)`, `(Sapphire)`, `(Black Pearl)`, `(Emerald)` and `(Phase 1–4)` labels) and all 94 glove finishes are built from the game's own pattern, wear, grime and normal textures with matching pattern seeds (Case Hardened, Fade, etc.). Older finishes automatically switch the weapon to its legacy body.
 - **Stickers:** Pick a slot (1–5), search across all 11,918 stickers and press **Apply Sticker**. Stickers are layered live in the shader on native weapon UVs so **Scrape**, **Offset X/Y**, **Scale** and **Rotation** update immediately and survive finish swaps and save/reopen.
-- **Weapon `!gen` & Loadout Presets:** Paste codes or links from `cs-gencodes.com`, `skinweb.io` (`G2:...`), `cs2inspects.com` (`!g` / `!gens` / `!i`), or `steam://rungame/730/.../+csgo_econ_action_preview` right inside **Weapon** and press **Apply !gen** to import the weapon and apply its finish, wear, seed, all 5 custom-placed stickers (including 5-slot suppressor and legacy anchors), charm (with wrapped Sticker Slab sticker at its exact model position), StatTrak, name tag, or gloves in one click. Use **Copy !gen** to export the active weapon, and **Loadouts** to **Save / Load** full named loadout presets (including stacked holstered weapons with their finishes, stickers, charms and moved positions).
+- **Weapon `!gen` & Loadout Presets:** Paste codes or links from `cs-gencodes.com`, `skinweb.io` (`G2:...`), `cs2inspects.com` (`!g` / `!gens` / `!i`), or `steam://rungame/730/.../+csgo_econ_action_preview` right inside **Weapon** and press **Apply !gen** (or **Import Standalone** / **Holster !gen** to place a `!gen` weapon directly in the scene or onto **Back / Hip / Belt** without changing your agent's pose) to import the weapon and apply its finish, wear, seed, all 5 custom-placed stickers (including 5-slot suppressor and legacy anchors), charm (with wrapped Sticker Slab sticker at its exact model position), StatTrak, name tag, or gloves in one click. Use **Copy !gen** to export the active weapon, and **Loadouts** to **Save / Load** full named loadout presets (including stacked holstered weapons with their finishes, stickers, charms and moved positions).
 
 <table>
   <tr>
@@ -137,7 +137,7 @@ In **Agent**, press **Import First-Person** to bring in the game's viewmodel arm
 
 Open **Attachments** on any held, first-person or standalone weapon:
 
-- **Charms:** hang any of the 143 CS2 charms on the weapon's real keychain point with live **Pattern (`0–100000`)** recoloring, **Offset X/Y/Z** and **Scale** — and when using a **Sticker Slab**, pick any CS2 sticker with the **Slab Sticker** selector (or import it automatically from `!gen`/`!gens`/`steam://`) to render it inside the case.
+- **Charms:** hang any of the 143 CS2 charms on the weapon's real keychain point with live **Pattern (`0–100000`)** recoloring, **Offset X/Y/Z**, **Scale**, and live gravity + pendulum **Physics** (**Bake Physics** / **Reset Hang**) — and when using a **Sticker Slab**, pick any CS2 sticker with the **Slab Sticker** selector (or import it automatically from `!gen`/`!gens`/`steam://`) to render it inside the case.
 - **StatTrak:** mount the game's real StatTrak module with its native glowing `0–999,999` dot-matrix LED display.
 - **Name Tag:** mount the game's plaque with live engraved custom text (up to 20 characters).
 - **Stackable Holstered Weapons (in Weapon):** hang or move customized weapons onto a third-person agent's real **Back**, **Hip** or **Belt** holster points, stack multiple weapons per slot, click any holstered weapon to move it or edit its finish/`!gen`/stickers/charms, and save the full stack inside **Loadouts** presets.
@@ -176,7 +176,7 @@ Choose a map and press **Add Map** (3–5 minutes and ~1 GB the first time, seco
 - **Live Environment Controls:** Switch 1-click **Time of Day** presets (`Default`, `Golden Hour`, `Overcast`, `Night`), rotate **Sun Azimuth** in sync with the HDR sky, toggle real CS2 **Distance Fog** (`env_gradient_fog` / `env_cubemap_fog`), dial live **Wetness & Puddles** right through linked map materials, and toggle or scale speed (`0.1x–4.0x`) on real animated `prop_dynamic` fans, flags, cloth, vents and seagulls.
 - **Cropping, Teleport & Map Cameras:** Use **Crop Around View**, **Live View** real-time distance streaming (works in Walk/Fly mode and Camera View), **Crop to Location**, and **Teleport** to any CT/T/deathmatch spawn, bombsite, map camera or callout.
 - **Camera Paths:** **Import Camera Path** imports HLAE `.xml`/`.bvh` and SourceMVM `.campath.json` camera paths keyframed at the scene's FPS with matching Source Hor+ FOV.
-- **Studio & CS2 HDRIs:** open **Studio** to light any scene with 21 standalone CS2 skies (live **HDRI Strength** and **HDRI Rotation**) or a one-click 3-point **Studio** (`Studio`, `Dark` or `Rim`), seamless backdrop, framed camera and turntable.
+- **Studio & CS2 HDRIs:** open **Studio** to light any scene with 21 standalone CS2 skies (live **HDRI Strength** and **HDRI Rotation**) or a one-click 3-point **Studio** (`Studio`, `Dark` or `Rim`) with 360° glossy softbox reflections for Gold stickers and metallic finishes, seamless backdrop, framed camera and turntable.
 
 <table>
   <tr>
@@ -188,7 +188,7 @@ Choose a map and press **Add Map** (3–5 minutes and ~1 GB the first time, seco
 ### Cache, updates and logs
 
 - **Cache:** converted files live in `%LOCALAPPDATA%\cs2-rigs\cache` (one folder per game version) and built maps live in `%LOCALAPPDATA%\cs2-rigs\maps` so game updates don't strand built maps.
-- **Updates:** with Blender online access enabled, CS2 Rigs checks GitHub once on startup and offers one-click updates in the panel.
+- **Updates:** with Blender online access enabled, CS2 Rigs checks GitHub once on startup, offers one-click add-on updates in the panel, and downloads pinned `Source2Viewer-CLI` updates quietly in the background (with automatic offline fallback to a previously installed converter).
 - **Logs:** every step writes to `cs2-rigs.log`; open it anytime via **Open Log Folder** in **Tools**.
 
 ## Compatibility
@@ -212,7 +212,7 @@ Include the CS2 Rigs version, what you chose and pressed, and `cs2-rigs.log` (**
 
 ## Development
 
-`cs2_rigs/core` has no Blender imports and is covered by 741 unit tests in `tests/` (plus 4 formal TLA+ state models in `specs/`):
+`cs2_rigs/core` has no Blender imports and is covered by 757 unit tests in `tests/` (plus 4 formal TLA+ state models in `specs/`):
 
     .venv\Scripts\python -m pytest -q tests
 
