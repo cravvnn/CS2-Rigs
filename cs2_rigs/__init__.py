@@ -887,7 +887,7 @@ def _on_vfx_preset_changed(self, context) -> None:
         self.cs2rig_vfx_smoke = updated.smoke_on
     finally:
         _syncing_vfx = False
-    if root is not None and combat_vfx.has_fx(root):
+    if root is not None and not importer.is_holstered_weapon(root) and combat_vfx.has_fx(root):
         try:
             combat_vfx.apply_fx(context, session.get(), root, updated)
         except Exception as exc:
@@ -901,7 +901,7 @@ def _on_vfx_setting_changed(self, context) -> None:
         return
     target = importer.find_weapon_target(context)
     root = importer.weapon_root(target) if target is not None else None
-    if root is None or not combat_vfx.has_fx(root):
+    if root is None or importer.is_holstered_weapon(root) or not combat_vfx.has_fx(root):
         return
     wkey = importer.weapon_key(root) or "ak47"
     state = _vfx_state_from_wm(self, wkey)
@@ -4452,7 +4452,11 @@ class CS2RIG_OT_apply_combat_vfx(bpy.types.Operator):
     def poll(cls, context):
         target = importer.find_weapon_target(context)
         root = importer.weapon_root(target) if target is not None else None
-        return root is not None and combat_vfx.is_firearm(importer.weapon_key(root))
+        return (
+            root is not None
+            and not importer.is_holstered_weapon(root)
+            and combat_vfx.is_firearm(importer.weapon_key(root))
+        )
 
     @_reports_errors
     def execute(self, context):
@@ -4523,7 +4527,11 @@ class CS2RIG_OT_sync_vfx_fire_frame(bpy.types.Operator):
     def poll(cls, context):
         target = importer.find_weapon_target(context)
         root = importer.weapon_root(target) if target is not None else None
-        return root is not None and combat_vfx.is_firearm(importer.weapon_key(root))
+        return (
+            root is not None
+            and not importer.is_holstered_weapon(root)
+            and combat_vfx.is_firearm(importer.weapon_key(root))
+        )
 
     @_reports_errors
     def execute(self, context):
@@ -5754,7 +5762,7 @@ class CS2RIG_PT_main(bpy.types.Panel):
                 applied_patches=applied_patches,
                 patch_slots=patch_slots,
             )
-        if has_weapon and combat_vfx.is_firearm(wkey):
+        if has_weapon and not holstered_target and combat_vfx.is_firearm(wkey):
             _draw_combat_vfx(layout, context, eff_weapon, wkey)
         if armature is not None:
             _draw_gloves(layout, context, armature)

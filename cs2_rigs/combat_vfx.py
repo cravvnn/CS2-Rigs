@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import random
+import uuid
 from pathlib import Path
 
 import bpy
@@ -36,13 +37,28 @@ _NON_FIREARM_PREFIXES = (
     "bayonet",
     "c4",
     "hegrenade",
+    "fraggrenade",
     "flashbang",
     "smokegrenade",
     "molotov",
     "incgrenade",
+    "incendiarygrenade",
     "decoy",
+    "healthshot",
     "defuser",
     "chicken",
+    "snowball",
+    "bumpmine",
+    "breachcharge",
+    "tagrenade",
+    "tablet",
+    "fists",
+    "melee",
+    "axe",
+    "hammer",
+    "spanner",
+    "shield",
+    "zone_repulsor",
 )
 
 
@@ -51,17 +67,63 @@ def is_firearm(weapon_key: str) -> bool:
     key = (weapon_key or "").strip().lower()
     if not key:
         return False
+    if key in vfx_core.FIREARM_KEYS:
+        return True
     return not any(key.startswith(prefix) for prefix in _NON_FIREARM_PREFIXES)
 
 
+def _vfx_child_count(candidate: bpy.types.Object, owner_id: str) -> int:
+    return sum(
+        1
+        for child in candidate.children_recursive
+        if child.get(targets.ROLE_PROP) == VFX_ROLE and child.get(VFX_OWNER_PROP) == owner_id
+    )
+
+
+def _retag_vfx_children(root: bpy.types.Object, old_owner: str, new_owner: str) -> None:
+    """Retag VFX children directly parented to `root` when a Shift+D duplicate separates from its original."""
+    for child in root.children_recursive:
+        if child.get(targets.ROLE_PROP) == VFX_ROLE and child.get(VFX_OWNER_PROP) == old_owner:
+            child[VFX_OWNER_PROP] = new_owner
+
+
 def _owner(root: bpy.types.Object) -> str:
-    """Stable unique owner ID for `root`, handling Shift+D duplicates without clobbering originals."""
+    """Stable unique owner ID for `root`, preserving original FX ownership across Shift+D duplicates."""
     old = importer.peek_instance_id(root)
+    if old:
+        peers = [
+            obj
+            for obj in bpy.data.objects
+            if obj is not root and obj.library is None and obj.get(targets.INSTANCE_PROP) == old
+        ]
+        if peers:
+            candidates = [root, *peers]
+            owned_cols = [col for col in bpy.data.collections if col.get(VFX_OWNER_PROP) == old]
+            col_names = [col.name for col in owned_cols]
+
+            def _ownership_score(obj: bpy.types.Object) -> tuple[int, int, int]:
+                child_n = _vfx_child_count(obj, old)
+                col_match = 1 if any(cn.startswith(f"{obj.name} Combat FX") for cn in col_names) else 0
+                # Prefer the original root (without Blender's .001 duplicate suffix) on equal scores.
+                no_dup_suffix = 0 if (len(obj.name) > 4 and obj.name[-4] == "." and obj.name[-3:].isdigit()) else 1
+                return (child_n, col_match, no_dup_suffix)
+
+            keeper = max(candidates, key=_ownership_score)
+            for other in candidates:
+                if other is keeper:
+                    continue
+                fresh = uuid.uuid4().hex
+                other[targets.INSTANCE_PROP] = fresh
+                if _vfx_child_count(other, old) > 0:
+                    _retag_vfx_children(other, old, fresh)
+                elif VFX_STATE_PROP in other.keys():
+                    # Duplicate without its own FX objects should not falsely claim the original's FX.
+                    del other[VFX_STATE_PROP]
+            return str(root.get(targets.INSTANCE_PROP, ""))
+
     new = importer.instance_id(root)
     if old and new != old:
-        for child in root.children_recursive:
-            if child.get(VFX_OWNER_PROP) == old and child.get(targets.ROLE_PROP) == VFX_ROLE:
-                child[VFX_OWNER_PROP] = new
+        _retag_vfx_children(root, old, new)
     return new
 
 
@@ -218,8 +280,8 @@ def _parent_fx_to_socket(
         attachments._parent_to_bone(obj, root, bone_name, local_mat)
     else:
         obj.parent = root
-        obj.matrix_parent_inverse.identity()
-        obj.matrix_basis = local_mat
+        obj.matrix_parent_inverse = local_mat
+        obj.matrix_basis.identity()
 
 
 # ---------------------------------------------------------------------------
@@ -334,7 +396,7 @@ def _make_additive_material(
     v_repeat: float = 1.0,
     alpha_power: float = 1.0,
     desaturate: bool = False,
-    facing_fade: float = 0.0,
+    facing_fade: bool = False,
 ) -> bpy.types.Material:
     """Additive VFX shader (Cycles + Blender 5.3 EEVEE parity, shadow-ray gated)."""
     mat = bpy.data.materials.new(_unique_name(name, bpy.data.materials))
@@ -410,7 +472,7 @@ def _make_additive_material(
         tree.links.new(taper_sock, masked.inputs["Scale"])
         emissive_rgb = masked.outputs["Vector"]
 
-    if facing_fade > 0.0:
+    if facing_fade:
         # Smoothstep grazing-angle cutoff: 0.0 at side profile (|N·I| <= 0.35), 1.0 head-on (|N·I| >= 0.78),
         # so perpendicular muzzle star discs never show up as thin vertical blades from the side.
         lw = tree.nodes.new("ShaderNodeLayerWeight")
@@ -675,7 +737,7 @@ def _build_muzzle_flash_object(
             (0.45, 0.85, 1.0),
             base_strength * 1.45,
             desaturate=True,
-            facing_fade=1.6,
+            facing_fade=True,
         )
         mat_glow = _make_additive_material(
             f"{root.name} Zeus Glow",
@@ -756,7 +818,7 @@ def _build_muzzle_flash_object(
             img_star,
             eff.flash_color,
             base_strength * 1.20,
-            facing_fade=1.6,
+            facing_fade=True,
         )
         mat_flare = _make_additive_material(
             f"{root.name} Muzzle Flare",
@@ -764,7 +826,7 @@ def _build_muzzle_flash_object(
             img_flare,
             hot_core_color,
             base_strength * 0.90,
-            facing_fade=1.5,
+            facing_fade=True,
         )
         mat_glow = _make_additive_material(
             f"{root.name} Muzzle Glow",
@@ -1198,6 +1260,20 @@ def _import_shell_mesh(
         if prev_active is not None:
             try:
                 context.view_layer.objects.active = prev_active
+                if prev_mode != "OBJECT":
+                    target_mode = prev_mode
+                    if target_mode.startswith("EDIT_"):
+                        target_mode = "EDIT"
+                    elif target_mode == "PAINT_WEIGHT":
+                        target_mode = "WEIGHT_PAINT"
+                    elif target_mode == "PAINT_VERTEX":
+                        target_mode = "VERTEX_PAINT"
+                    elif target_mode == "PAINT_TEXTURE":
+                        target_mode = "TEXTURE_PAINT"
+                    try:
+                        bpy.ops.object.mode_set(mode=target_mode)
+                    except RuntimeError:
+                        pass
             except ReferenceError:
                 pass
 
@@ -1341,6 +1417,8 @@ def _spawn_burst_shells(
         return []
 
     created: list[bpy.types.Object] = []
+    prev_frame = context.scene.frame_current
+    prev_subframe = context.scene.frame_subframe
     try:
         for ev in events[:_MAX_BURST_SHELLS]:
             sock_name = vfx_core.shell_socket_name(profile, barrel=ev.barrel)
@@ -1348,12 +1426,14 @@ def _spawn_burst_shells(
             if resolved is None:
                 continue
             pt, attach_mat = resolved
+            start_frame = int(round(ev.fire_frame))
+            # Evaluate the weapon's live pose/world matrix at this exact shot frame so moving rigs never drift.
+            context.scene.frame_set(start_frame)
             world_mat = _live_socket_world_matrix(root, pt.parent_bone, attach_mat)
             origin = world_mat.translation
             eject_dir = (world_mat.to_3x3() @ Vector((0.0, -1.0, 0.0))).normalized()
             up_dir = (world_mat.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized()
 
-            start_frame = int(round(ev.fire_frame))
             kfs = vfx_core.simulate_shell_trajectory(
                 (origin.x, origin.y, origin.z),
                 (eject_dir.x, eject_dir.y, eject_dir.z),
@@ -1396,6 +1476,7 @@ def _spawn_burst_shells(
             _tag_action(shell_obj, owner)
             created.append(shell_obj)
     finally:
+        context.scene.frame_set(prev_frame, subframe=prev_subframe)
         shell_mesh.use_fake_user = False
         if shell_mesh.users == 0:
             bpy.data.meshes.remove(shell_mesh)
@@ -1570,11 +1651,42 @@ def remove_fx(target: bpy.types.Object | None) -> bool:
 
     had_anything = bool(objects or collections or VFX_STATE_PROP in root.keys())
 
+    # Collect directly referenced datablocks before deleting objects so duplicated Shift+D
+    # datablocks (whose VFX_OWNER_PROP may still point at the original owner) also clean up with 0 leaks.
+    direct_meshes: set[bpy.types.Mesh] = set()
+    direct_lights: set[bpy.types.Light] = set()
+    direct_materials: set[bpy.types.Material] = set()
+    direct_images: set[bpy.types.Image] = set()
+    direct_actions: set[bpy.types.Action] = set()
+
+    for obj in objects:
+        if obj.animation_data is not None and obj.animation_data.action is not None:
+            direct_actions.add(obj.animation_data.action)
+        data = obj.data
+        if isinstance(data, bpy.types.Mesh):
+            direct_meshes.add(data)
+            if data.animation_data is not None and data.animation_data.action is not None:
+                direct_actions.add(data.animation_data.action)
+            for mat in data.materials:
+                if mat is None:
+                    continue
+                direct_materials.add(mat)
+                if mat.node_tree is not None:
+                    if mat.node_tree.animation_data is not None and mat.node_tree.animation_data.action is not None:
+                        direct_actions.add(mat.node_tree.animation_data.action)
+                    for node in mat.node_tree.nodes:
+                        if node.type == "TEX_IMAGE" and node.image is not None:
+                            direct_images.add(node.image)
+        elif isinstance(data, bpy.types.Light):
+            direct_lights.add(data)
+            if data.animation_data is not None and data.animation_data.action is not None:
+                direct_actions.add(data.animation_data.action)
+
     # Unlink and remove owned objects first so datablock user counts drop to 0.
     for obj in objects:
         bpy.data.objects.remove(obj, do_unlink=True)
 
-    # Remove owned collections.
+    # Remove owned collections (only when owned by `owner` and not a scene root).
     scene_roots = {sc.collection for sc in bpy.data.scenes}
     for col in collections:
         if col not in scene_roots:
@@ -1583,17 +1695,37 @@ def remove_fx(target: bpy.types.Object | None) -> bool:
             except ReferenceError:
                 pass
 
-    # Remove 0-user owned meshes, lights, materials, images first so their actions drop to 0 users.
-    for mesh in [m for m in bpy.data.meshes if m.get(VFX_OWNER_PROP) == owner and m.users == 0]:
-        bpy.data.meshes.remove(mesh)
-    for light in [l for l in bpy.data.lights if l.get(VFX_OWNER_PROP) == owner and l.users == 0]:
-        bpy.data.lights.remove(light)
-    for mat in [m for m in bpy.data.materials if m.get(VFX_OWNER_PROP) == owner and m.users == 0]:
-        bpy.data.materials.remove(mat)
-    for img in [i for i in bpy.data.images if i.get(VFX_OWNER_PROP) == owner and i.users == 0]:
-        bpy.data.images.remove(img)
-    for action in [a for a in bpy.data.actions if a.get(VFX_OWNER_PROP) == owner and a.users == 0]:
-        bpy.data.actions.remove(action)
+    # Remove 0-user meshes, lights, materials, images, and actions (both owner-tagged and directly referenced).
+    for mesh in list(direct_meshes | {m for m in bpy.data.meshes if m.get(VFX_OWNER_PROP) == owner}):
+        try:
+            if mesh.users == 0:
+                bpy.data.meshes.remove(mesh)
+        except ReferenceError:
+            pass
+    for light in list(direct_lights | {l for l in bpy.data.lights if l.get(VFX_OWNER_PROP) == owner}):
+        try:
+            if light.users == 0:
+                bpy.data.lights.remove(light)
+        except ReferenceError:
+            pass
+    for mat in list(direct_materials | {m for m in bpy.data.materials if m.get(VFX_OWNER_PROP) == owner}):
+        try:
+            if mat.users == 0:
+                bpy.data.materials.remove(mat)
+        except ReferenceError:
+            pass
+    for img in list(direct_images | {i for i in bpy.data.images if i.get(VFX_OWNER_PROP) == owner}):
+        try:
+            if img.users == 0:
+                bpy.data.images.remove(img)
+        except ReferenceError:
+            pass
+    for action in list(direct_actions | {a for a in bpy.data.actions if a.get(VFX_OWNER_PROP) == owner}):
+        try:
+            if action.users == 0:
+                bpy.data.actions.remove(action)
+        except ReferenceError:
+            pass
 
     if VFX_STATE_PROP in root.keys():
         del root[VFX_STATE_PROP]
@@ -1610,6 +1742,8 @@ def apply_fx(
     root = importer.weapon_root(target)
     if root is None:
         raise RuntimeError("Select a held or standalone weapon first.")
+    if importer.is_holstered_weapon(root):
+        raise RuntimeError("Combat VFX is only available on held or standalone firearms (not holstered weapons).")
 
     wkey = importer.weapon_key(root) or state.weapon_key
     if not is_firearm(wkey):

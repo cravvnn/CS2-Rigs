@@ -269,7 +269,7 @@ def _draw_vfx_stage_graphic(
     smoke_on: bool,
     taser: bool = False,
     pellets: int = 1,
-    telemetry: list[str] = (),
+    telemetry: tuple[str, ...] | list[str] = (),
 ) -> None:
     """Clean, pure-black (0,0,0,1) gridless Combat FX visualization + telemetry."""
     mx = stage.x + stage.w * 0.28
@@ -533,6 +533,9 @@ def _apply_item(context: bpy.types.Context, browser: VfxBrowser, item: vb.VfxIte
         if root is None:
             browser.message = "Select or hold a firearm first."
             return False
+        if importer.is_holstered_weapon(root):
+            browser.message = "Combat VFX is only available on held or standalone firearms (not holstered)."
+            return False
 
         wkey = importer.weapon_key(root)
         if not combat_vfx.is_firearm(wkey):
@@ -685,7 +688,7 @@ class CS2RIG_OT_browse_combat_vfx(bpy.types.Operator):
             step = 3 * lay.row * (-1 if event.type == "WHEELUPMOUSE" else 1)
             if event.type == "TRACKPADPAN":
                 step = event.mouse_prev_y - event.mouse_y
-            if kind == "tree":
+            if kind in {"tree", "tree_bar"}:
                 browser.tree_scroll = vb.clamp_scroll(browser.tree_scroll + step, len(browser.tree), lay.row, lay.tree)
             else:
                 browser.list_scroll = vb.clamp_scroll(browser.list_scroll + step, len(browser.visible), lay.row, lay.list)

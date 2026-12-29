@@ -16,8 +16,8 @@ from mathutils import Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cs2_rigs  # noqa: E402
-from cs2_rigs import combat_vfx, importer, session, studio, vfx_browser  # noqa: E402
-from cs2_rigs.core import combat_vfx as vfx_core  # noqa: E402
+from cs2_rigs import attachments, combat_vfx, importer, session, studio, vfx_browser  # noqa: E402
+from cs2_rigs.core import combat_vfx as vfx_core, targets  # noqa: E402
 
 
 def _setup_cycles(scene: bpy.types.Scene, *, samples: int = 32, res_x: int = 960, res_y: int = 540) -> None:
@@ -372,7 +372,7 @@ def main() -> None:
     print("DUAL BERETTAS OK: 2 alternating barrels verified")
 
     # ------------------------------------------------------------------
-    # 6. Nova Shotgun (Multi-pellet spread + red hull) + Proof Render
+    # 6. Nova Shotgun (Multi-pellet spread + 12-gauge hull) + Proof Render
     # ------------------------------------------------------------------
     ctx = _reset_scene()
     wm = ctx.window_manager
@@ -395,7 +395,7 @@ def main() -> None:
         _render_to(ctx.scene, render_dir / "nova_shotgun_cycles.png")
     importer.remove_weapon(nova_root)
     _assert_zero_vfx_orphans()
-    print(f"NOVA OK: {nova_prof.num_pellets}-pellet spread + red hull verified")
+    print(f"NOVA OK: {nova_prof.num_pellets}-pellet spread + 12-gauge hull verified")
 
     # ------------------------------------------------------------------
     # 7. Zeus x27 (Electric cyan arc + sparks, 0 shells!) + Proof Render
@@ -495,6 +495,127 @@ def main() -> None:
     importer.remove_weapon(fp_ak)
     _assert_zero_vfx_orphans()
     print("FP VIEWMODEL AK-47 OK")
+
+    # ------------------------------------------------------------------
+    # 10. Adversarial Regressions: non-firearms, holstered, POSE mode, Shift+D (both orders), moving burst
+    # ------------------------------------------------------------------
+    for non_firearm in ("knife", "bayonet", "incendiarygrenade", "healthshot", "c4", "hegrenade", "flashbang", "smokegrenade", "molotov", "decoy"):
+        assert not combat_vfx.is_firearm(non_firearm), f"{non_firearm} must not be a firearm"
+
+    # Holstered firearm must be rejected by poll/apply_fx and cleaned cleanly if removed.
+    ctx = _reset_scene()
+    wm = ctx.window_manager
+    wm.cs2rig_auto_rig = True
+    wm.cs2rig_agent = "ctm_sas/ctm_sas_variantf"
+    assert bpy.ops.cs2rig.import_agent() == {"FINISHED"}
+    agent_arm = importer.find_character_rig(ctx)
+    wm.cs2rig_holster_weapon = "ak47"
+    wm.cs2rig_holster_slot = "primary"
+    assert bpy.ops.cs2rig.holster_weapon() == {"FINISHED"}
+    holst_roots = attachments.holstered_roots(agent_arm)
+    assert holst_roots
+    h_root = holst_roots[0]
+    for o in ctx.selected_objects:
+        o.select_set(False)
+    h_root.select_set(True)
+    ctx.view_layer.objects.active = h_root
+    assert not bpy.ops.cs2rig.apply_combat_vfx.poll(), "apply_combat_vfx poll must reject holstered weapons"
+    try:
+        combat_vfx.apply_fx(ctx, sess, h_root, vfx_core.default_state(ak_profile))
+        raise AssertionError("apply_fx should reject holstered weapon")
+    except RuntimeError:
+        pass
+    attachments.remove_holstered_instance(agent_arm, h_root)
+    _assert_zero_vfx_orphans()
+
+    # POSE mode must be preserved when applying / updating Combat VFX on an agent's held weapon!
+    for o in ctx.selected_objects:
+        o.select_set(False)
+    agent_arm.select_set(True)
+    ctx.view_layer.objects.active = agent_arm
+    wm.cs2rig_weapon = "ak47"
+    assert bpy.ops.cs2rig.attach_weapon() == {"FINISHED"}
+    agent_arm.select_set(True)
+    ctx.view_layer.objects.active = agent_arm
+    bpy.ops.object.mode_set(mode="POSE")
+    assert ctx.mode == "POSE"
+    assert bpy.ops.cs2rig.apply_combat_vfx() == {"FINISHED"}
+    assert ctx.mode == "POSE", f"apply_combat_vfx kicked user out of POSE mode into {ctx.mode}"
+    wm.cs2rig_vfx_intensity = 1.3
+    assert ctx.mode == "POSE", f"live VFX slider kicked user out of POSE mode into {ctx.mode}"
+    bpy.ops.object.mode_set(mode="OBJECT")
+    importer.remove_weapon(importer.weapon_root(agent_arm))
+    _assert_zero_vfx_orphans()
+
+    # Shift+D orig-first & dup-first (with VFX children) must leave 0 orphans!
+    ctx = _reset_scene()
+    wm = ctx.window_manager
+    wm.cs2rig_weapon = "ak47"
+    assert bpy.ops.cs2rig.import_weapon() == {"FINISHED"}
+    orig_ak = importer.weapon_root(importer.find_weapon_target(ctx))
+    burst_st = vfx_core.default_state(ak_profile, fire_frame=1, preset="burst")
+    combat_vfx.apply_fx(ctx, sess, orig_ak, burst_st)
+    # Orig-first: duplicate weapon-only, then remove_fx(orig).
+    for o in ctx.selected_objects:
+        o.select_set(False)
+    orig_ak.select_set(True)
+    for ch in orig_ak.children_recursive:
+        if ch.get(targets.ROLE_PROP) != combat_vfx.VFX_ROLE:
+            ch.select_set(True)
+    ctx.view_layer.objects.active = orig_ak
+    bpy.ops.object.duplicate(linked=False)
+    dup_ak = ctx.view_layer.objects.active
+    assert dup_ak is not orig_ak
+    assert combat_vfx.remove_fx(orig_ak)
+    _assert_zero_vfx_orphans()
+    assert not combat_vfx.has_fx(dup_ak)
+    importer.remove_weapon(dup_ak)
+
+    # Dup-first with VFX children selected alongside weapon: remove_fx(dup) must leave 0 leaked datablocks and keep orig intact.
+    combat_vfx.apply_fx(ctx, sess, orig_ak, burst_st)
+    for o in ctx.selected_objects:
+        o.select_set(False)
+    orig_ak.select_set(True)
+    for ch in orig_ak.children_recursive:
+        ch.select_set(True)
+    ctx.view_layer.objects.active = orig_ak
+    bpy.ops.object.duplicate(linked=False)
+    dup_ak2 = ctx.view_layer.objects.active
+    assert dup_ak2 is not orig_ak
+    assert combat_vfx.remove_fx(dup_ak2)
+    assert combat_vfx.has_fx(orig_ak) and len(_fx_parts(orig_ak)["shell"]) == 5
+    # Verify 0 zero-user meshes/lights/actions leaked by dup_ak2.
+    assert not [m for m in bpy.data.meshes if m.users == 0 and m.get(combat_vfx.VFX_OWNER_PROP)]
+    assert not [l for l in bpy.data.lights if l.users == 0 and l.get(combat_vfx.VFX_OWNER_PROP)]
+    assert not [a for a in bpy.data.actions if a.users == 0 and a.get(combat_vfx.VFX_OWNER_PROP)]
+    importer.remove_weapon(dup_ak2)
+    importer.remove_weapon(orig_ak)
+    _assert_zero_vfx_orphans()
+
+    # Moving-weapon animated burst: shell spawn must follow the gun at each shot's fire_frame!
+    ctx = _reset_scene()
+    wm = ctx.window_manager
+    wm.cs2rig_weapon = "ak47"
+    assert bpy.ops.cs2rig.import_weapon() == {"FINISHED"}
+    mov_ak = importer.weapon_root(importer.find_weapon_target(ctx))
+    mov_ak.location = Vector((0.0, 0.0, 0.0))
+    mov_ak.keyframe_insert("location", frame=1)
+    mov_ak.location = Vector((5.0, 0.0, 0.0))
+    mov_ak.keyframe_insert("location", frame=40)
+    ctx.scene.frame_set(1)
+    mov_st = vfx_core.default_state(ak_profile, fire_frame=40, preset="single_anim")
+    combat_vfx.apply_fx(ctx, sess, mov_ak, mov_st)
+    assert ctx.scene.frame_current == 1, "apply_fx must restore playhead frame"
+    ctx.scene.frame_set(40)
+    mov_shells = _fx_parts(mov_ak)["shell"]
+    assert len(mov_shells) == 1
+    sock_m = combat_vfx._resolve_socket(sess, mov_ak, "shell_eject")
+    expected_pos = combat_vfx._live_socket_world_matrix(mov_ak, sock_m[0].parent_bone, sock_m[1]).translation
+    drift = (mov_shells[0].location - expected_pos).length
+    assert drift < 0.05, f"Moving-rig burst shell drifted {drift:.3f}m from ejection port at frame 40!"
+    importer.remove_weapon(mov_ak)
+    _assert_zero_vfx_orphans()
+    print("ADVERSARIAL REGRESSIONS OK (non-firearms, holstered, POSE mode, Shift+D both orders, moving burst)")
 
     print("COMBAT VFX CHECK ALL PASSED")
 

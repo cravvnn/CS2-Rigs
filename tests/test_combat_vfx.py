@@ -378,6 +378,16 @@ def test_presets_and_state_roundtrip():
     assert st_shells.smoke_on is False
     assert st_shells.shells_on is True
 
+    # Unsilenced weapons must not turn on `suppressed` when applying the suppressed preset.
+    st_ak_sup = vfx.apply_preset_to_state(st_ak, ak, "suppressed")
+    assert st_ak_sup.suppressed is False
+    assert st_ak_sup.tracer_on is False
+    st_m4s_sup = vfx.apply_preset_to_state(st_m4s, m4s, "suppressed")
+    assert st_m4s_sup.suppressed is True
+    assert "ak47" in vfx.FIREARM_KEYS
+    assert "incendiarygrenade" not in vfx.FIREARM_KEYS
+    assert "healthshot" not in vfx.FIREARM_KEYS
+
     raw = st_burst.to_json()
     restored = vfx.VfxState.from_json(raw)
     assert restored == st_burst

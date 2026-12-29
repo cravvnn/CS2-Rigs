@@ -119,6 +119,8 @@ _WEAPON_LABELS: dict[str, str] = {
     "xm1014": "XM1014",
 }
 
+FIREARM_KEYS: frozenset[str] = frozenset(_WEAPON_LABELS.keys())
+
 _WEAPON_SHELL_OVERRIDES: dict[str, str] = {
     "deagle": SHELL_DEAGLE,
     "revolver": SHELL_DEAGLE,
@@ -1243,10 +1245,12 @@ def apply_preset_to_state(
 ) -> VfxState:
     """Return a new `VfxState` with `preset_key` applied while preserving weapon/frame/floor/seed."""
     p = get_preset(preset_key)
-    if p.suppressed is not None:
-        suppressed = p.suppressed if profile.silencer_type != "integrated" else True
+    if profile.silencer_type == "integrated":
+        suppressed = True
+    elif profile.silencer_type == "detachable":
+        suppressed = p.suppressed if p.suppressed is not None else True
     else:
-        suppressed = profile.silencer_type in ("detachable", "integrated")
+        suppressed = False
     if p.tracer_on is not None:
         tracer_on = p.tracer_on
     else:

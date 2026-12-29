@@ -1856,8 +1856,10 @@ def remove_holstered_instance(agent: bpy.types.Object | None, root_or_id) -> boo
     remove_charm(root)
     remove_stat_trak(root)
     remove_name_tag(root)
+    from . import combat_vfx as combat_vfx_mod
     from . import stickers as stickers_mod
 
+    combat_vfx_mod.remove_fx(root)
     stickers_mod.strip_sticker_materials(root)
     c4_owner = ""
     if root.get(HOLSTER_KEY_PROP) == "c4":
