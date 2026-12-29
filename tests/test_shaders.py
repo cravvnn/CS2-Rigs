@@ -89,6 +89,41 @@ def test_strength_is_bounded_and_monotonic():
     assert values[-1] == pytest.approx(1.0)
 
 
+def test_shift_character_hue_grey_identity_periodicity_and_doppler():
+    import math
+
+    # Pure greys, black, and white remain bit-exact at any angle.
+    for grey in ((0.0, 0.0, 0.0), (0.25, 0.25, 0.25), (1.0, 1.0, 1.0)):
+        assert shaders.shift_character_hue(grey, -0.35) == pytest.approx(grey, abs=1e-6)
+        assert shaders.shift_character_hue(grey, 1.2) == pytest.approx(grey, abs=1e-6)
+
+    # Saturated colors (colorRange == 1) have exact 0-radian identity and 2*pi periodicity.
+    saturated = (0.0, 0.8, 0.35)
+    assert shaders.shift_character_hue(saturated, 0.0) == pytest.approx(saturated, abs=1e-6)
+    assert shaders.shift_character_hue(saturated, 2.0 * math.pi) == pytest.approx(saturated, abs=1e-6)
+    shifted = shaders.shift_character_hue(saturated, -0.35)
+    assert shaders.shift_character_hue(saturated, -0.35 + 2.0 * math.pi) == pytest.approx(shifted, abs=1e-6)
+    # Gamma Doppler (-0.35 rad) rotates emerald green smoothly without washing out;
+    # +0.35 rad rotates in the opposite direction (green -> cyan).
+    assert shifted != pytest.approx(saturated, abs=1e-3)
+    assert shifted[1] > 0.5 and shifted[0] > saturated[0]
+    shifted_pos = shaders.shift_character_hue(saturated, 0.35)
+    assert shifted_pos[2] > saturated[2]
+
+    # Regime selection and metalness transition bias.
+    printstream = shaders.pearlescent(PRINTSTREAM)
+    assert printstream.raw_scale == 20.0
+    assert printstream.use_hue_shift is False
+
+    gamma = shaders.pearlescent({"F_PAINT_STYLE": 4, "g_flPearlescentScale": -0.35})
+    assert gamma.raw_scale == -0.35
+    assert gamma.use_hue_shift is True
+
+    assert shaders.metalness_transition_bias({}) == 2.0
+    assert shaders.metalness_transition_bias({"g_flMetalnessTransitionBias": 1.5}) == 1.5
+    assert shaders.metalness_transition_bias({"g_flMetalnessTransitionBias": -1.0}) == 2.0
+
+
 GLITTER = {
     "g_tSticker0": "items/assets/stickers/community/fruits_veggies/glitter_aceberry_albedo_texture.vtex",
     "g_tSfxMaskSticker0": "items/assets/stickers/community/fruits_veggies/glitter_aceberry_glitter_mask.vtex",
@@ -135,7 +170,7 @@ def test_glitter_spec_reads_the_real_mask_normal_and_tint():
     # The VFX evaluates Expression(1 - this) on g_flTintSaturateSticker0 (vmat 0.0 -> 1.0).
     assert spec["tint_saturate"] == pytest.approx(1.0)
     assert st.sticker_finish_kind(spec) == "Glitter"
-    assert st.GLITTER_TILE_SCALE == 1.75
+    assert st.GLITTER_TILE_SCALE == 2.5
     assert st.GLITTER_METALLIC == 0.5
 
 

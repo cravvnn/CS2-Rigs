@@ -814,24 +814,30 @@ def build_sticker_layer_nodegroup(
             term3 = vscale(vmath("ADD", hi, hi4), 3.0)  # (hi + hi.yzx^4) * 4 * 0.75
             return vmath("ADD", term3, splat(base_scalar))
 
-        def glitter_flakes(tex):
+        def glitter_flakes(tex, *, scale_by_z: bool):
             sep = nodes.new("ShaderNodeSeparateColor")
             links.new(tex.outputs["Color"], sep.inputs["Color"])
             gx = math_node("SUBTRACT", math_node("ADD", sep.outputs["Red"], sep.outputs["Green"]), 1.00392162799835205)
-            # Glitter normals are NOT y-negated in CS2, so in Blender's +V tangent frame y = G - R.
+            # In Blender's +V tangent frame, gy = G - R already matches DecodeGlitterNormal's y-flip.
             gy = math_node("SUBTRACT", sep.outputs["Green"], sep.outputs["Red"])
             gz = math_node("SUBTRACT", math_node("SUBTRACT", 1.0, math_node("ABSOLUTE", gx)), math_node("ABSOLUTE", gy))
             n = vmath("NORMALIZE", combine_xyz(gx, gy, gz))
-            n_z = separate_xyz(n)["Z"]
-            facet_ts = vscale(n, n_z)  # n * n.z
-            facet = tangent_normal_map(encode_normal(facet_ts), uv1_name)
+            if scale_by_z:
+                n_z = separate_xyz(n)["Z"]
+                flake_ts = vscale(n, n_z)
+            else:
+                flake_ts = n
+            facet = tangent_normal_map(encode_normal(flake_ts), uv1_name)
             reflected = vmath("REFLECT", geom.outputs["Incoming"], facet)
             sine = vmath("SINE", vscale(reflected, 12.0))
             spark = vmath("MULTIPLY", glitter_spark(sine), splat(tex.outputs["Alpha"]))
-            return spark, n
+            return spark, flake_ts
 
-        flake_a, glint_n = glitter_flakes(glitter_sample(uv_a, "Closest"))
-        flake_b, _ = glitter_flakes(glitter_sample(uv_b, "Linear"))
+        # Layer 1: filtered read, scaled by z; Layer 2: LOD 0 offset read, unscaled by z.
+        tex_a = glitter_sample(uv_a, "Linear")
+        tex_b = glitter_sample(uv_b, "Closest")
+        flake_a, glint_n_a = glitter_flakes(tex_a, scale_by_z=True)
+        flake_b, glint_n_b = glitter_flakes(tex_b, scale_by_z=False)
         spark = vmath("MAXIMUM", flake_a, flake_b)
         # Glitter emission = spark * fitted dielectric albedo * sfxBoost * (1 - sfx.A)
         if (
@@ -846,14 +852,21 @@ def build_sticker_layer_nodegroup(
         else:
             glitter_base = fit_albedo(albedo_raw, 0.0, (1.0, 1.0, 1.0), 0.0, 1.0, False, automatic_pbr)
         glitter_emission = vscale(vscale(vmath("MULTIPLY", spark, glitter_base), sfx_boost), glitter_amount)
-        # CS2 nudges the surface normal xy by the facet normal (0.04 * glitter coverage).
-        glint_xyz = separate_xyz(glint_n)
-        glint_perturb = vscale(combine_xyz(glint_xyz["X"], glint_xyz["Y"], 0.0), math_node("MULTIPLY", glitter_amount, 0.04))
+        # Both glitter layers tilt the sticker normal xy by tilt = 0.04 * glitterAmount
+        # (layer 2 weighted by offsetFlakeTexel.a, matching csgo_sticker_ps.slang).
+        tilt = math_node("MULTIPLY", glitter_amount, 0.04)
+        glint_a_xyz = separate_xyz(glint_n_a)
+        glint_b_xyz = separate_xyz(glint_n_b)
+        perturb_a = vscale(combine_xyz(glint_a_xyz["X"], glint_a_xyz["Y"], 0.0), tilt)
+        perturb_b = vscale(
+            combine_xyz(glint_b_xyz["X"], glint_b_xyz["Y"], 0.0),
+            math_node("MULTIPLY", tilt, tex_b.outputs["Alpha"]),
+        )
+        glint_perturb = vmath("ADD", perturb_a, perturb_b)
 
-    # Sticker tangent normal (+ glitter facet perturbation) -> world space via UV1 tangents
+    # Sticker tangent normal (+ glitter facet perturbation); radial edge tilt is applied after wear alpha
     ts_normal = vmath("ADD", sticker_ts, glint_perturb) if glint_perturb is not None else sticker_ts
     ts_normal = vmath("NORMALIZE", ts_normal)
-    sticker_normal = tangent_normal_map(encode_normal(ts_normal), uv1_name)
 
     # ------------------------------------------------------------------
     # 9. Exact CS2 scrape / wear math with paper backing reveal
@@ -904,6 +917,17 @@ def build_sticker_layer_nodegroup(
     )
     final_rgb = mix_color(albedo_shaded, rgb_darkened, has_wear)
     final_alpha = math_node("MULTIPLY", base_alpha, mix_float(1.0, peel_alpha, has_wear))
+
+    # Translucent and worn edges tilt the normal radially from the sticker center
+    # (csgo_sticker_ps.slang: normal.xy = mix(stickerCoord - vec2(0.5), normal.xy, alpha)).
+    # V is negated to match Blender's +V tangent frame.
+    ts_xyz = separate_xyz(ts_normal)
+    edge_x = math_node("SUBTRACT", su_c, 0.5)
+    edge_y = math_node("SUBTRACT", 0.5, sv_c)
+    tilted_x = mix_float(edge_x, ts_xyz["X"], final_alpha)
+    tilted_y = mix_float(edge_y, ts_xyz["Y"], final_alpha)
+    ts_normal_tilted = vmath("NORMALIZE", combine_xyz(tilted_x, tilted_y, ts_xyz["Z"]))
+    sticker_normal = tangent_normal_map(encode_normal(ts_normal_tilted), uv1_name)
 
     if not is_metallic and not preserve_rough:
         rough_thresh = map_smoothstep(eff_wear, 0.0, 0.35)

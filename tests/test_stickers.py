@@ -348,3 +348,8 @@ def test_merge_body_slots_keeps_higher_legacy_anchors_without_breaking_remap():
         merged,
     )
     assert 0 <= remapped[0].slot < st.MAX_SLOTS
+
+
+def test_sticker_glitter_constants_match_vrf():
+    assert st.GLITTER_TILE_SCALE == 2.5
+    assert st.GLITTER_METALLIC == 0.5

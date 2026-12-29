@@ -294,6 +294,8 @@ def _pearl_group() -> bpy.types.ShaderNodeTree:
     iface.new_socket("Metallic Only", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 0.0
     iface.new_socket("Saturation", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 0.65
     iface.new_socket("Phase", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 0.0
+    iface.new_socket("Raw Scale", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 0.0
+    iface.new_socket("Hue Shift Mode", in_out="INPUT", socket_type="NodeSocketFloat").default_value = 0.0
     iface.new_socket("Color", in_out="OUTPUT", socket_type="NodeSocketColor")
     iface.new_socket("Coat Weight", in_out="OUTPUT", socket_type="NodeSocketFloat")
     iface.new_socket("Coat Tint", in_out="OUTPUT", socket_type="NodeSocketColor")
@@ -301,7 +303,7 @@ def _pearl_group() -> bpy.types.ShaderNodeTree:
 
     nodes, links = ng.nodes, ng.links
     gin, gout = nodes.new("NodeGroupInput"), nodes.new("NodeGroupOutput")
-    gin.location, gout.location = (-900, 0), (900, 0)
+    gin.location, gout.location = (-900, 0), (1100, 0)
 
     def math_node(op: str, a=None, b=None, clamp: bool = False):
         node = nodes.new("ShaderNodeMath")
@@ -316,6 +318,23 @@ def _pearl_group() -> bpy.types.ShaderNodeTree:
                 links.new(value, node.inputs[index])
         return node.outputs[0]
 
+    def vmath_node(op: str, a=None, b=None, scale=None):
+        node = nodes.new("ShaderNodeVectorMath")
+        node.operation = op
+        for index, value in enumerate((a, b)):
+            if value is None:
+                continue
+            if isinstance(value, (tuple, list)):
+                node.inputs[index].default_value = tuple(float(v) for v in value)
+            else:
+                links.new(value, node.inputs[index])
+        if scale is not None:
+            if isinstance(scale, (int, float)):
+                node.inputs["Scale"].default_value = float(scale)
+            else:
+                links.new(scale, node.inputs["Scale"])
+        return node.outputs["Value"] if op == "DOT_PRODUCT" else node.outputs["Vector"]
+
     def madd(value, multiplier, addend):
         node = nodes.new("ShaderNodeMath")
         node.operation = "MULTIPLY_ADD"
@@ -326,6 +345,51 @@ def _pearl_group() -> bpy.types.ShaderNodeTree:
                 links.new(item, node.inputs[index])
         return node.outputs[0]
 
+    def mix_rgba(a, b, factor):
+        node = nodes.new("ShaderNodeMix")
+        node.data_type = "RGBA"
+        node.blend_type = "MIX"
+        node.clamp_factor = True
+        if isinstance(factor, (int, float)):
+            node.inputs["Factor"].default_value = float(factor)
+        else:
+            links.new(factor, node.inputs["Factor"])
+        if isinstance(a, (tuple, list)):
+            node.inputs["A"].default_value = tuple(float(v) for v in a)
+        else:
+            links.new(a, node.inputs["A"])
+        if isinstance(b, (tuple, list)):
+            node.inputs["B"].default_value = tuple(float(v) for v in b)
+        else:
+            links.new(b, node.inputs["B"])
+        return node.outputs["Result"]
+
+    def mix_float(a, b, factor):
+        node = nodes.new("ShaderNodeMix")
+        node.data_type = "FLOAT"
+        node.clamp_factor = True
+        if isinstance(factor, (int, float)):
+            node.inputs["Factor"].default_value = float(factor)
+        else:
+            links.new(factor, node.inputs["Factor"])
+        if isinstance(a, (int, float)):
+            node.inputs["A"].default_value = float(a)
+        else:
+            links.new(a, node.inputs["A"])
+        if isinstance(b, (int, float)):
+            node.inputs["B"].default_value = float(b)
+        else:
+            links.new(b, node.inputs["B"])
+        return node.outputs["Result"]
+
+    # Shared mask gate: metallic-only finishes leave non-metallic parts (rubber handles) untouched.
+    inverse_metal = math_node("SUBTRACT", 1.0, gin.outputs["Base Metallic"])
+    gate = madd(inverse_metal, math_node("MULTIPLY", gin.outputs["Metallic Only"], -1.0), 1.0)
+    masked = math_node("MULTIPLY", gin.outputs["Mask"], gate, clamp=True)
+
+    # ------------------------------------------------------------------
+    # Regime 1: High-scale dielectric iridescent coat (Printstream)
+    # ------------------------------------------------------------------
     weight = nodes.new("ShaderNodeLayerWeight")
     weight.inputs["Blend"].default_value = 0.5
     weight.location = (-700, 240)
@@ -337,8 +401,6 @@ def _pearl_group() -> bpy.types.ShaderNodeTree:
     phase = math_node("ADD", directed, gin.outputs["Phase"])
     hue = math_node("FRACT", phase)
 
-    # A colour ramp gives the pearl a full, saturated spectrum; Hue/Saturation
-    # cannot add saturation to a white input, which would leave the sheen grey.
     ramp = nodes.new("ShaderNodeValToRGB")
     ramp.location = (160, 300)
     ramp.color_ramp.interpolation = "EASE"
@@ -357,43 +419,73 @@ def _pearl_group() -> bpy.types.ShaderNodeTree:
         element.position = position
         element.color = colour
     links.new(hue, ramp.inputs["Fac"])
-    spectrum = nodes.new("ShaderNodeMix")
-    spectrum.data_type = "RGBA"
-    spectrum.blend_type = "MIX"
-    spectrum.clamp_factor = True
-    spectrum.location = (380, 300)
-    spectrum.inputs["A"].default_value = (1.0, 1.0, 1.0, 1.0)
-    links.new(ramp.outputs["Color"], spectrum.inputs["B"])
-    links.new(gin.outputs["Saturation"], spectrum.inputs["Factor"])
+    spectrum = mix_rgba((1.0, 1.0, 1.0, 1.0), ramp.outputs["Color"], gin.outputs["Saturation"])
 
-    inverse_metal = math_node("SUBTRACT", 1.0, gin.outputs["Base Metallic"])
-    gate = madd(inverse_metal, math_node("MULTIPLY", gin.outputs["Metallic Only"], -1.0), 1.0)
-    masked = math_node("MULTIPLY", gin.outputs["Mask"], gate, clamp=True)
     effect = math_node("MULTIPLY", math_node("MULTIPLY", gin.outputs["Strength"], masked), curve, clamp=True)
-
-    luma = nodes.new("ShaderNodeRGBToBW")
-    luma.location = (180, 40)
-    links.new(gin.outputs["Base Color"], luma.inputs["Color"])
-    luma_weight = math_node("POWER", math_node("MAXIMUM", luma.outputs["Val"], 0.0), 0.75, clamp=True)
+    luma_node = nodes.new("ShaderNodeRGBToBW")
+    luma_node.location = (180, 40)
+    links.new(gin.outputs["Base Color"], luma_node.inputs["Color"])
+    luma_weight = math_node("POWER", math_node("MAXIMUM", luma_node.outputs["Val"], 0.0), 0.75, clamp=True)
     color_factor = math_node("MULTIPLY", math_node("MULTIPLY", effect, luma_weight, clamp=True), 0.38, clamp=True)
-    tinted = nodes.new("ShaderNodeMix")
-    tinted.data_type = "RGBA"
-    tinted.blend_type = "MIX"
-    tinted.clamp_factor = True
-    tinted.location = (420, 120)
-    links.new(color_factor, tinted.inputs["Factor"])
-    links.new(gin.outputs["Base Color"], tinted.inputs["A"])
-    links.new(spectrum.outputs["Result"], tinted.inputs["B"])
+    irid_color = mix_rgba(gin.outputs["Base Color"], spectrum, color_factor)
+    irid_coat = math_node("MULTIPLY", effect, 0.85, clamp=True)
+    irid_thickness = madd(hue, 520.0, 180.0)
+    irid_thickness = math_node("MULTIPLY", irid_thickness, math_node("MULTIPLY", gin.outputs["Strength"], masked))
+    irid_thickness = math_node("MULTIPLY", irid_thickness, curve)
 
-    coat = math_node("MULTIPLY", effect, 0.85, clamp=True)
-    thickness = madd(hue, 520.0, 180.0)
-    thickness = math_node("MULTIPLY", thickness, math_node("MULTIPLY", gin.outputs["Strength"], masked))
-    thickness = math_node("MULTIPLY", thickness, curve)
+    # ------------------------------------------------------------------
+    # Regime 2: VRF csgo_weapon.frag.slang + ShiftCharacterHue (Doppler,
+    # Gamma Doppler, Marble Fade, chromatic/metallic finishes)
+    # angle = g_flPearlescentScale * (1.0 - dot(V, N)) * mask
+    # ------------------------------------------------------------------
+    geom = nodes.new("ShaderNodeNewGeometry")
+    geom.location = (-700, -340)
+    dot_vn = math_node("MAXIMUM", math_node("MINIMUM", vmath_node("DOT_PRODUCT", geom.outputs["Incoming"], geom.outputs["Normal"]), 1.0), 0.0)
+    one_minus_vn = math_node("SUBTRACT", 1.0, dot_vn)
+    shift_angle = math_node("MULTIPLY", math_node("MULTIPLY", gin.outputs["Raw Scale"], one_minus_vn), masked)
 
-    links.new(tinted.outputs["Result"], gout.inputs["Color"])
-    links.new(coat, gout.inputs["Coat Weight"])
-    links.new(spectrum.outputs["Result"], gout.inputs["Coat Tint"])
-    links.new(thickness, gout.inputs["Thin Film Thickness"])
+    grey_axis = (0.5773502691896258, 0.5773502691896258, 0.5773502691896258)
+    cos_a = math_node("COSINE", shift_angle)
+    sin_a = math_node("SINE", shift_angle)
+    one_minus_cos = math_node("SUBTRACT", 1.0, cos_a)
+
+    # Rodrigues rotation: c * cos(a) + cross(axis, c) * sin(a) + axis * dot(axis, c) * (1 - cos(a))
+    term1 = vmath_node("SCALE", gin.outputs["Base Color"], scale=cos_a)
+    term2 = vmath_node("SCALE", vmath_node("CROSS_PRODUCT", grey_axis, gin.outputs["Base Color"]), scale=sin_a)
+    dot_axis = vmath_node("DOT_PRODUCT", grey_axis, gin.outputs["Base Color"])
+    term3 = vmath_node("SCALE", grey_axis, scale=math_node("MULTIPLY", dot_axis, one_minus_cos))
+    rotated = vmath_node("ADD", vmath_node("ADD", term1, term2), term3)
+
+    # Neutral-grey protection: weight = pow((max(R,G,B) - min(R,G,B)) / max(max(R,G,B), 1e-6), 0.125)
+    sep_rgb = nodes.new("ShaderNodeSeparateColor")
+    links.new(gin.outputs["Base Color"], sep_rgb.inputs["Color"])
+    c_max = math_node("MAXIMUM", sep_rgb.outputs["Red"], math_node("MAXIMUM", sep_rgb.outputs["Green"], sep_rgb.outputs["Blue"]))
+    c_min = math_node("MINIMUM", sep_rgb.outputs["Red"], math_node("MINIMUM", sep_rgb.outputs["Green"], sep_rgb.outputs["Blue"]))
+    c_range = math_node("DIVIDE", math_node("SUBTRACT", c_max, c_min), math_node("MAXIMUM", c_max, 1e-6), clamp=True)
+    chroma_weight = math_node("POWER", c_range, 0.125, clamp=True)
+
+    # Rec. 709 luma matching VRF GetLuma (0.2125, 0.7154, 0.0721)
+    luma_vrf = vmath_node("DOT_PRODUCT", gin.outputs["Base Color"], (0.2125, 0.7154, 0.0721))
+    luma_rgb = nodes.new("ShaderNodeCombineColor")
+    links.new(luma_vrf, luma_rgb.inputs["Red"])
+    links.new(luma_vrf, luma_rgb.inputs["Green"])
+    links.new(luma_vrf, luma_rgb.inputs["Blue"])
+
+    shifted_raw = mix_rgba(luma_rgb.outputs["Color"], rotated, chroma_weight)
+    shifted_pos = vmath_node("MAXIMUM", shifted_raw, (0.0, 0.0, 0.0))
+    hue_shift_color = mix_rgba(gin.outputs["Base Color"], shifted_pos, masked)
+
+    # Select regime via Hue Shift Mode (0 = Printstream iridescent coat, 1 = VRF ShiftCharacterHue)
+    mode = gin.outputs["Hue Shift Mode"]
+    out_color = mix_rgba(irid_color, hue_shift_color, mode)
+    out_coat = mix_float(irid_coat, 0.0, mode)
+    out_coat_tint = mix_rgba(spectrum, (1.0, 1.0, 1.0, 1.0), mode)
+    out_thickness = mix_float(irid_thickness, 0.0, mode)
+
+    links.new(out_color, gout.inputs["Color"])
+    links.new(out_coat, gout.inputs["Coat Weight"])
+    links.new(out_coat_tint, gout.inputs["Coat Tint"])
+    links.new(out_thickness, gout.inputs["Thin Film Thickness"])
     return ng
 
 
@@ -482,6 +574,10 @@ def _apply_pearlescence(
     group.inputs["Direction"].default_value = float(spec.direction)
     group.inputs["Strength"].default_value = float(spec.effective_strength)
     group.inputs["Metallic Only"].default_value = 1.0 if spec.metallic_only else 0.0
+    if "Raw Scale" in group.inputs:
+        group.inputs["Raw Scale"].default_value = float(spec.raw_scale)
+    if "Hue Shift Mode" in group.inputs:
+        group.inputs["Hue Shift Mode"].default_value = 1.0 if spec.use_hue_shift else 0.0
     # Anodized coats (Doppler, Marble Fade) keep more of their base colour than
     # the Printstream's white pearl, so their spectrum is mixed in a little softer.
     group.inputs["Saturation"].default_value = 0.68 if spec.style in (composite.ANODIZED, composite.ANODIZED_MULTI, composite.ANODIZED_AIR) else 0.78

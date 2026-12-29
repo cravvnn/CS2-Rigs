@@ -15,6 +15,7 @@ material gets the shared `CS2_Live_Wetness` node group.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import sys
@@ -110,7 +111,23 @@ def _read_extras(path: Path | None) -> dict | None:
     return data if isinstance(data, dict) and data.get("version") in EXTRAS_VERSIONS else None
 
 
+def _set_allocator_soft_limit(limit_bytes: int = 2 << 30) -> bool:
+    """Hint tbbmalloc to return freed arenas to the OS during large map builds."""
+    try:
+        root = Path(bpy.app.binary_path).parent
+        dll = next(root.rglob("tbbmalloc.dll"), None)
+        if dll is None:
+            return False
+        lib = ctypes.CDLL(str(dll))
+        lib.scalable_allocation_mode.argtypes = [ctypes.c_int, ctypes.c_size_t]
+        lib.scalable_allocation_mode.restype = ctypes.c_int
+        return lib.scalable_allocation_mode(1, int(limit_bytes)) == 0
+    except Exception:
+        return False
+
+
 def build(glb: Path, out: Path, name: str, extras_path: Path | None = None) -> dict[str, int]:
+    _set_allocator_soft_limit()
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.gltf(filepath=str(glb), import_shading="NORMALS", disable_bone_shape=True)
     scene = bpy.context.scene
@@ -410,7 +427,12 @@ def _mix_socket(sockets, identifier: str):
 
 
 def _make_wetness_group() -> bpy.types.ShaderNodeTree:
-    """Build the single shared ShaderNodeTree that drives every wet map surface."""
+    """Build the single shared ShaderNodeTree that drives every wet map surface.
+
+    Implements VRF wetness.slang DarkenWetAlbedo, puddle roughness (0.02), and
+    water dielectric reflectance (0.035 -> Specular IOR Level 0.4375), while
+    remaining exact mathematical identity when cs2_wetness == 0.0.
+    """
     group = bpy.data.node_groups.new(WETNESS_GROUP_NAME, "ShaderNodeTree")
     group.use_fake_user = True
     interface = group.interface
@@ -419,12 +441,14 @@ def _make_wetness_group() -> bpy.types.ShaderNodeTree:
         ("Roughness", "NodeSocketFloat"),
         ("Normal", "NodeSocketVector"),
         ("Coat Weight", "NodeSocketFloat"),
+        ("Specular IOR Level", "NodeSocketFloat"),
     )
     defaults = {
         "Base Color": (0.8, 0.8, 0.8, 1.0),
         "Roughness": 0.5,
         "Normal": (0.0, 0.0, 1.0),
         "Coat Weight": 0.0,
+        "Specular IOR Level": 0.5,
     }
     for name, kind in sockets:
         socket = interface.new_socket(name=name, in_out="INPUT", socket_type=kind)
@@ -442,7 +466,7 @@ def _make_wetness_group() -> bpy.types.ShaderNodeTree:
     group_in.location = (-1020, 0)
     group_out = nodes.new("NodeGroupOutput")
     group_out.name = "Wetness Outputs"
-    group_out.location = (900, 0)
+    group_out.location = (960, 0)
 
     # wet = clamp(View Layer "cs2_wetness", 0, 1)
     attribute = nodes.new("ShaderNodeAttribute")
@@ -512,45 +536,92 @@ def _make_wetness_group() -> bpy.types.ShaderNodeTree:
     links.new(wet_floor.outputs[0], puddle.inputs[1])
     puddle_fac = puddle.outputs[0]
 
-    # Base Color: Mix(RGBA, MULTIPLY, Factor=wet*0.5, A=Base Color, B=0.65 grey)
-    darken_factor = nodes.new("ShaderNodeMath")
-    darken_factor.name = "Wetness Darken Factor"
-    darken_factor.operation = "MULTIPLY"
-    darken_factor.location = (-200, 480)
-    links.new(wet, darken_factor.inputs[0])
-    darken_factor.inputs[1].default_value = 0.5
-    base_mix = nodes.new("ShaderNodeMix")
-    base_mix.name = "Wetness Base Color"
-    base_mix.data_type = "RGBA"
-    base_mix.blend_type = "MULTIPLY"
-    base_mix.clamp_factor = True
-    base_mix.location = (240, 420)
-    links.new(darken_factor.outputs[0], _mix_socket(base_mix.inputs, "Factor_Float"))
-    links.new(group_in.outputs["Base Color"], _mix_socket(base_mix.inputs, "A_Color"))
-    _mix_socket(base_mix.inputs, "B_Color").default_value = (0.65, 0.65, 0.65, 1.0)
-    links.new(_mix_socket(base_mix.outputs, "Result_Color"), group_out.inputs["Base Color"])
+    # Base Color: VRF wetness.slang DarkenWetAlbedo
+    # mix(albedo, pow(max(albedo, 0), 1.3) * 0.8, clamp(pow(max(albedo, 0), 0.25) * wet * roughness * 8.0, 0, 1))
+    wet_rough = nodes.new("ShaderNodeMath")
+    wet_rough.name = "Wetness Wet Roughness Scale"
+    wet_rough.operation = "MULTIPLY"
+    wet_rough.location = (-420, 560)
+    links.new(wet, wet_rough.inputs[0])
+    links.new(group_in.outputs["Roughness"], wet_rough.inputs[1])
+    wet_rough_8 = nodes.new("ShaderNodeMath")
+    wet_rough_8.name = "Wetness Darken Scale"
+    wet_rough_8.operation = "MULTIPLY"
+    wet_rough_8.location = (-220, 560)
+    links.new(wet_rough.outputs[0], wet_rough_8.inputs[0])
+    wet_rough_8.inputs[1].default_value = 8.0
 
-    # Roughness: Mix(FLOAT, puddle, Mix(FLOAT, wet*0.85, Roughness, 0.08), 0.015)
+    alb_sep = nodes.new("ShaderNodeSeparateColor")
+    alb_sep.name = "Wetness Albedo Split"
+    alb_sep.location = (-420, 400)
+    links.new(group_in.outputs["Base Color"], alb_sep.inputs["Color"])
+    alb_comb = nodes.new("ShaderNodeCombineColor")
+    alb_comb.name = "Wetness Base Color"
+    alb_comb.location = (560, 420)
+    for idx, ch in enumerate(("Red", "Green", "Blue")):
+        y = 520 - idx * 110
+        pos = nodes.new("ShaderNodeMath")
+        pos.operation = "MAXIMUM"
+        pos.location = (-200, y)
+        links.new(alb_sep.outputs[ch], pos.inputs[0])
+        pos.inputs[1].default_value = 0.0
+
+        pow_dark = nodes.new("ShaderNodeMath")
+        pow_dark.operation = "POWER"
+        pow_dark.location = (0, y + 30)
+        links.new(pos.outputs[0], pow_dark.inputs[0])
+        pow_dark.inputs[1].default_value = 1.3
+
+        dark_val = nodes.new("ShaderNodeMath")
+        dark_val.operation = "MULTIPLY"
+        dark_val.location = (180, y + 30)
+        links.new(pow_dark.outputs[0], dark_val.inputs[0])
+        dark_val.inputs[1].default_value = 0.8
+
+        pow_fac = nodes.new("ShaderNodeMath")
+        pow_fac.operation = "POWER"
+        pow_fac.location = (0, y - 30)
+        links.new(pos.outputs[0], pow_fac.inputs[0])
+        pow_fac.inputs[1].default_value = 0.25
+
+        fac_mul = nodes.new("ShaderNodeMath")
+        fac_mul.operation = "MULTIPLY"
+        fac_mul.use_clamp = True
+        fac_mul.location = (180, y - 30)
+        links.new(pow_fac.outputs[0], fac_mul.inputs[0])
+        links.new(wet_rough_8.outputs[0], fac_mul.inputs[1])
+
+        ch_mix = nodes.new("ShaderNodeMix")
+        ch_mix.data_type = "FLOAT"
+        ch_mix.clamp_factor = True
+        ch_mix.location = (360, y)
+        links.new(fac_mul.outputs[0], _mix_socket(ch_mix.inputs, "Factor_Float"))
+        links.new(alb_sep.outputs[ch], _mix_socket(ch_mix.inputs, "A_Float"))
+        links.new(dark_val.outputs[0], _mix_socket(ch_mix.inputs, "B_Float"))
+        links.new(_mix_socket(ch_mix.outputs, "Result_Float"), alb_comb.inputs[ch])
+    links.new(alb_comb.outputs["Color"], group_out.inputs["Base Color"])
+
+    # Roughness: Mix(FLOAT, puddle, Mix(FLOAT, wet*0.85, Roughness, 0.08), 0.02)
     rough_factor = nodes.new("ShaderNodeMath")
     rough_factor.name = "Wetness Rough Factor"
     rough_factor.operation = "MULTIPLY"
-    rough_factor.location = (-200, 180)
+    rough_factor.location = (-200, 120)
     links.new(wet, rough_factor.inputs[0])
     rough_factor.inputs[1].default_value = 0.85
     rough_inner = nodes.new("ShaderNodeMix")
     rough_inner.name = "Wetness Wet Roughness"
     rough_inner.data_type = "FLOAT"
-    rough_inner.location = (40, 200)
+    rough_inner.location = (40, 120)
     links.new(rough_factor.outputs[0], _mix_socket(rough_inner.inputs, "Factor_Float"))
     links.new(group_in.outputs["Roughness"], _mix_socket(rough_inner.inputs, "A_Float"))
     _mix_socket(rough_inner.inputs, "B_Float").default_value = 0.08
     rough_outer = nodes.new("ShaderNodeMix")
     rough_outer.name = "Wetness Puddle Roughness"
     rough_outer.data_type = "FLOAT"
-    rough_outer.location = (460, 180)
+    rough_outer.location = (460, 120)
     links.new(puddle_fac, _mix_socket(rough_outer.inputs, "Factor_Float"))
     links.new(_mix_socket(rough_inner.outputs, "Result_Float"), _mix_socket(rough_outer.inputs, "A_Float"))
-    _mix_socket(rough_outer.inputs, "B_Float").default_value = 0.015
+    _mix_socket(rough_outer.inputs, "B_Float").default_value = 0.02
     links.new(_mix_socket(rough_outer.outputs, "Result_Float"), group_out.inputs["Roughness"])
 
     # Normal: Mix(VECTOR, Factor=puddle, A=Normal, B=Geometry.Normal) in WORLD space
@@ -577,6 +648,17 @@ def _make_wetness_group() -> bpy.types.ShaderNodeTree:
     links.new(group_in.outputs["Coat Weight"], coat_max.inputs[0])
     links.new(coat_factor.outputs[0], coat_max.inputs[1])
     links.new(coat_max.outputs[0], group_out.inputs["Coat Weight"])
+
+    # Specular IOR Level: pull toward water reflectance 0.035 (0.035 / 0.08 = 0.4375) when wet
+    spec_mix = nodes.new("ShaderNodeMix")
+    spec_mix.name = "Wetness Specular IOR Level"
+    spec_mix.data_type = "FLOAT"
+    spec_mix.clamp_factor = True
+    spec_mix.location = (460, -700)
+    links.new(wet, _mix_socket(spec_mix.inputs, "Factor_Float"))
+    links.new(group_in.outputs["Specular IOR Level"], _mix_socket(spec_mix.inputs, "A_Float"))
+    _mix_socket(spec_mix.inputs, "B_Float").default_value = 0.4375
+    links.new(_mix_socket(spec_mix.outputs, "Result_Float"), group_out.inputs["Specular IOR Level"])
     return group
 
 
@@ -609,7 +691,7 @@ def _inject_wetness(material: bpy.types.Material, group: bpy.types.ShaderNodeTre
     node.node_tree = group
     node.location = (principled.location.x - 260.0, principled.location.y)
     links = tree.links
-    for socket_name in ("Base Color", "Roughness", "Normal", "Coat Weight"):
+    for socket_name in ("Base Color", "Roughness", "Normal", "Coat Weight", "Specular IOR Level"):
         target = principled.inputs.get(socket_name)
         source_in = node.inputs.get(socket_name)
         source_out = node.outputs.get(socket_name)
@@ -644,6 +726,12 @@ def _inject_wetness(material: bpy.types.Material, group: bpy.types.ShaderNodeTre
             constant = tree.nodes.new("ShaderNodeValue")
             constant.name = "Wetness Input Coat Weight"
             constant.location = (principled.location.x - 500.0, principled.location.y - 240.0)
+            constant.outputs[0].default_value = float(target.default_value)
+            links.new(constant.outputs[0], source_in)
+        elif socket_name == "Specular IOR Level":
+            constant = tree.nodes.new("ShaderNodeValue")
+            constant.name = "Wetness Input Specular IOR Level"
+            constant.location = (principled.location.x - 500.0, principled.location.y - 360.0)
             constant.outputs[0].default_value = float(target.default_value)
             links.new(constant.outputs[0], source_in)
         else:

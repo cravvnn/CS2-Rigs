@@ -18,12 +18,12 @@ from pathlib import Path
 
 from .converter import CLI_NAME
 
-CLI_VERSION = "21.1"
+CLI_VERSION = "21.2"
 _RELEASE_URL = "https://github.com/ValveResourceFormat/ValveResourceFormat/releases/download"
 # asset name -> SHA-256, from the release's published digests
 _ASSETS = {
-    "win32": ("cli-windows-x64.zip", "cd01665e4d31d70c1081546a697eb5654f30718000fef1a2bb0654ae044d659e"),
-    "linux": ("cli-linux-x64.zip", "6c76b646485977480b9f25bcf5026c30856f70e5d138a1eb127b52d768156843"),
+    "win32": ("cli-windows-x64.zip", "baf2c34a5d6a7b8424a9f67444823871bdf585f3a3be8d1bd1c2e92974da41ba"),
+    "linux": ("cli-linux-x64.zip", "e097d2d69854fa28d2ae7bd3698de23fc922f64a89037abedb3ed8b34527f8ba"),
 }
 
 

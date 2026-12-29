@@ -34,7 +34,7 @@ DEFAULT_NORMAL_ROUGHNESS = "materials/default/default_normal_tga_4c6e7391.vtex"
 DEFAULT_GLITTER_NORMAL = "materials/default/stickers/squares_glitter_normal_tga_25145674.vtex"
 GLITTER_SCALE_MIN = 0.05
 GLITTER_SCALE_MAX = 2.0  # g_flGlitterScaleSticker0 is a 0..2 slider in csgo_weapon_sticker.vfx
-GLITTER_TILE_SCALE = 1.75  # PC shader multiplier on g_flGlitterScaleSticker0
+GLITTER_TILE_SCALE = 2.5  # csgo_sticker_ps.slang: float scale = 2.5 * g_flGlitterScaleSticker0
 GLITTER_METALLIC = 0.5  # glitter coverage contributes 0.5 metallic factor in CS2
 SFX_BOOST_MIN = 0.0
 SFX_BOOST_MAX = 64.0  # g_flSfxColorBoostSticker0 is a 0..64 slider
