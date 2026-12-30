@@ -16,7 +16,7 @@ from pathlib import Path
 from . import proc, vpk
 
 CATALOGUE_VERSION = 1
-PROP_LIB_VERSION = 1
+PROP_LIB_VERSION = 2
 
 ALL_NODE = "all"
 THEMES_NODE = "themes"

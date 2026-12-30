@@ -94,12 +94,14 @@ class PropThumbWorker:
         self._idle_timeout = float(idle_timeout)
 
         self._lock = threading.Lock()
+        self._daemon_lock = threading.Lock()
         self._wake = threading.Event()
         self._cancel = False
         self._hi_queue: OrderedDict[str, pb.WorldProp] = OrderedDict()
         self._lo_queue: OrderedDict[str, pb.WorldProp] = OrderedDict()
         self._in_flight: set[str] = set()
         self._failed: set[str] = set()
+        self._crash_retries: dict[str, int] = {}
         self._tracker = proc_mod.Tracker()
         self._process: subprocess.Popen | None = None
         self._cfg_file: Path | None = None
@@ -243,8 +245,11 @@ class PropThumbWorker:
             return None
 
     def _stop_daemon(self, *, graceful: bool = True) -> None:
-        proc = self._process
-        self._process = None
+        with self._daemon_lock:
+            proc = self._process
+            self._process = None
+            cfg = self._cfg_file
+            self._cfg_file = None
         if proc is not None:
             try:
                 if graceful and proc.poll() is None and proc.stdin is not None:
@@ -255,8 +260,16 @@ class PropThumbWorker:
                         proc.wait(timeout=5.0)
                     except (OSError, subprocess.TimeoutExpired):
                         proc_mod.kill_tree(proc)
-                else:
+                        try:
+                            proc.wait(timeout=2.0)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                elif proc.poll() is None:
                     proc_mod.kill_tree(proc)
+                    try:
+                        proc.wait(timeout=2.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
             finally:
                 for stream in (proc.stdin, proc.stdout):
                     if stream is not None:
@@ -265,10 +278,11 @@ class PropThumbWorker:
                         except OSError:
                             pass
                 proc_mod.discard(proc)
-        cfg = self._cfg_file
-        self._cfg_file = None
         if cfg is not None:
-            cfg.unlink(missing_ok=True)
+            try:
+                cfg.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _run(self) -> None:
         with proc_mod.tracked(self._tracker):
@@ -351,7 +365,10 @@ class PropThumbWorker:
                     if tname not in completed and not self._cancel:
                         target = self._thumb_dir / tname
                         if not (target.is_file() and target.stat().st_size > 0):
-                            self._failed.add(tname)
+                            retries = self._crash_retries.get(tname, 0) + 1
+                            self._crash_retries[tname] = retries
+                            if retries >= 3:
+                                self._failed.add(tname)
 
 
 @dataclass

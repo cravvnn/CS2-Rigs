@@ -1722,6 +1722,7 @@ def _build_fire_carpet(
             ldata[WORLD_FX_OWNER_PROP] = owner
             ldata["cs2rig_base_energy"] = float(base_pow)
             ldata["cs2rig_base_radius"] = float(base_rad)
+            ldata["cs2rig_min_radius"] = 0.05
             ldata.energy = base_pow * state.intensity
             ldata.color = lcol
             ldata.shadow_soft_size = max(0.05, base_rad * state.scale)
@@ -2331,6 +2332,7 @@ def _fast_update_utility(
     root: bpy.types.Object,
     owner: str,
     location: tuple[float, float, float] | Vector | None,
+    frame_current: float = 1.0,
 ) -> None:
     """In-place live update of Utility FX intensity, density, scale, and smoke tint with 0 rebuild."""
     if location is not None:
@@ -2371,7 +2373,8 @@ def _fast_update_utility(
             if scale_changed:
                 base_r = data.get("cs2rig_base_radius")
                 if base_r is not None:
-                    data.shadow_soft_size = max(0.01, float(base_r) * new_state.scale)
+                    min_r = float(data.get("cs2rig_min_radius", 0.01))
+                    data.shadow_soft_size = max(min_r, float(base_r) * new_state.scale)
             if int_changed:
                 if new_state.mode == wf_core.MODE_FREEZE:
                     base_e = data.get("cs2rig_base_energy")
@@ -2388,6 +2391,8 @@ def _fast_update_utility(
                                     kp.handle_left.y *= int_ratio
                                     kp.handle_right.y *= int_ratio
                                 fc.update()
+                                data.energy = max(0.0, float(fc.evaluate(frame_current)))
+                        data.update_tag()
                     else:
                         base_e = data.get("cs2rig_base_energy")
                         if base_e is not None:
@@ -2413,7 +2418,7 @@ def spawn_utility_fx(
         owner = _resolve_utility_owner(root)
         old_state = utility_fx_state(root)
         if _can_fast_update_utility(old_state, persisted, root, owner):
-            _fast_update_utility(old_state, persisted, root, owner, location)
+            _fast_update_utility(old_state, persisted, root, owner, location, frame_current=float(context.scene.frame_current))
             root[WORLD_FX_STATE_PROP] = persisted.to_json()
             return root
         col = next((c for c in bpy.data.collections if c.get(WORLD_FX_OWNER_PROP) == owner), None)

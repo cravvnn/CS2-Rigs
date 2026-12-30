@@ -518,7 +518,53 @@ def main() -> None:
     assert len(bpy.data.libraries) == 0, f"Leaked libraries after link removal: {[l.filepath for l in bpy.data.libraries]}"
     print(f"TRACK-A LINK-TO-CACHE ({link_ms:.1f} ms): 0 local meshes, Shift+D safe, EXACT 0 ORPHANS!", flush=True)
 
-    # 6f. Persistent Warm Daemon smoke test (3 props over one stdin/stdout JSONL session)
+    # 6e2. Adversarial regressions: transformed-source instancing, snap_floor=False parity, corrupt .blend link recovery
+    import math as _math
+    scene.cursor.location = Vector((0.0, 0.0, 0.0))
+    p_src = world_props.import_world_prop(bpy.context, sess, crate_prop, at_cursor=True, snap_floor=True)
+    p_src.rotation_euler = (_math.radians(30.0), _math.radians(15.0), _math.radians(45.0))
+    p_src.scale = Vector((2.5, 2.5, 2.5))
+    bpy.context.view_layer.update()
+    scene.cursor.location = Vector((4.0, 2.0, 0.5))
+    p_clone = world_props.import_world_prop(bpy.context, sess, crate_prop, at_cursor=True, snap_floor=True)
+    clone_z = _lowest_world_z(bpy.context, p_clone)
+    assert abs(clone_z - 0.5) < 0.002, f"Transformed-source instancing broke floor snap: {clone_z:.5f}"
+    assert max(abs(p_clone.scale[i] - 1.0) for i in range(3)) < 1e-4, f"Inherited scale: {list(p_clone.scale)}"
+    assert world_props.remove_world_prop(p_src) and world_props.remove_world_prop(p_clone)
+
+    # Corrupt non-empty .blend recovery for link=True
+    blend_crate = world_props.prop_asset_blend_path(sess.cache.version_dir, crate_prop.model_path)
+    blend_crate.write_bytes(b"NOT_A_VALID_BLENDER_FILE_GARBAGE")
+    p_repaired = world_props.import_world_prop(bpy.context, sess, crate_prop, at_cursor=True, snap_floor=True, link=True)
+    assert p_repaired.instance_collection is not None and blend_crate.stat().st_size > 1024
+    assert world_props.remove_world_prop(p_repaired)
+    assert len(bpy.data.libraries) == 0
+
+    # snap_floor=False parity across cold .glb, append, auto-instance, and link=True
+    door_prop = next(
+        (p for p in items if "accesspanelskit01_style01_door" in p.model_path.lower()),
+        chosen[1][1],
+    )
+    door_blend = world_props.prop_asset_blend_path(sess.cache.version_dir, door_prop.model_path)
+    if door_blend.is_file():
+        door_blend.unlink()
+    scene.cursor.location = Vector((1.5, -1.0, 0.75))
+    d_cold = world_props.import_world_prop(bpy.context, sess, door_prop, at_cursor=True, snap_floor=False)
+    z_cold = _lowest_world_z(bpy.context, d_cold)
+    d_inst = world_props.import_world_prop(bpy.context, sess, door_prop, at_cursor=True, snap_floor=False)
+    z_inst = _lowest_world_z(bpy.context, d_inst)
+    assert world_props.remove_world_prop(d_cold) and world_props.remove_world_prop(d_inst)
+    d_app = world_props.import_world_prop(bpy.context, sess, door_prop, at_cursor=True, snap_floor=False)
+    z_app = _lowest_world_z(bpy.context, d_app)
+    assert world_props.remove_world_prop(d_app)
+    d_lnk = world_props.import_world_prop(bpy.context, sess, door_prop, at_cursor=True, snap_floor=False, link=True)
+    assert abs(float(d_lnk.location.z) - (0.75 + float(d_lnk.get(world_props.PROP_ASSET_ORIG_LOW_Z, 0.0)))) < 1e-4
+    assert world_props.remove_world_prop(d_lnk)
+    assert abs(z_inst - z_cold) < 0.002 and abs(z_app - z_cold) < 0.002, (z_cold, z_inst, z_app)
+    assert len(bpy.data.objects) == 0 and len(bpy.data.libraries) == 0
+    print(f"TRACK-A ADVERSARIAL REGRESSIONS OK (transform-isolated, corrupt-link repair, snap_floor=False z={z_cold:.4f}m)", flush=True)
+
+    # 6f. Persistent Warm Daemon smoke test (multi-item batch + single-item over one JSONL session)
     daemon_props = [chosen[0][1], chosen[1][1], chosen[2][1]]
     with tempfile.TemporaryDirectory(prefix="cs2rig_daemon_test_") as dtmp:
         dtmp_path = Path(dtmp)
@@ -572,8 +618,46 @@ def main() -> None:
             ready_ms = (time.perf_counter() - t_start) * 1000.0
             assert got_ready, "Warm daemon never emitted ready event"
 
-            per_item_ms: list[float] = []
-            for prop in daemon_props:
+            # Send first 2 props as a multi-item batch (exercises export_models_batch sidecar texture copy!)
+            batch_props = daemon_props[:2]
+            t_req = time.perf_counter()
+            dproc.stdin.write(
+                json.dumps(
+                    {
+                        "cmd": "render",
+                        "items": [
+                            {"model_path": p.model_path, "package": p.package, "thumb_name": pb.prop_thumb_name(p.model_path)}
+                            for p in batch_props
+                        ],
+                    }
+                )
+                + "\n"
+            )
+            dproc.stdin.flush()
+            want_batch = {pb.prop_thumb_name(p.model_path) for p in batch_props}
+            got_batch: set[str] = set()
+            for raw_line in dproc.stdout:
+                line = raw_line.strip()
+                if line.startswith("{"):
+                    ev = json.loads(line)
+                    if ev.get("event") == "done" and ev.get("thumb_name") in want_batch:
+                        assert ev.get("ok"), f"Warm daemon batch failed: {ev}"
+                        got_batch.add(ev["thumb_name"])
+                        if len(got_batch) >= len(want_batch):
+                            break
+            per_item_ms: list[float] = [(time.perf_counter() - t_req) * 1000.0]
+            for prop in batch_props:
+                tname = pb.prop_thumb_name(prop.model_path)
+                png = d_thumb_dir / tname
+                blend = world_props.prop_asset_blend_path(d_cache_dir, prop.model_path)
+                glb_dir = d_cache_dir / "world_props" / pb.prop_cache_digest(prop.model_path)
+                sidecars = list(glb_dir.rglob("*.png"))
+                assert png.is_file() and png.stat().st_size > 0, f"Daemon missing PNG: {png}"
+                assert blend.is_file() and blend.stat().st_size > 500_000, f"Batch .blend missing packed textures ({blend.stat().st_size} B): {blend}"
+                assert len(sidecars) > 0, f"Batch export lost sidecar PNG textures in {glb_dir}"
+
+            # Send 3rd prop as single-item high-priority request
+            for prop in daemon_props[2:]:
                 tname = pb.prop_thumb_name(prop.model_path)
                 t_req = time.perf_counter()
                 dproc.stdin.write(
@@ -608,10 +692,16 @@ def main() -> None:
             rc = dproc.wait(timeout=15)
             assert rc == 0, f"Warm daemon exited with non-zero code: {rc}"
             print(
-                f"TRACK-A WARM DAEMON: ready={ready_ms:.0f}ms, renders={[round(x) for x in per_item_ms]}ms (all 3 PNGs + .blend caches verified, rc=0)",
+                f"TRACK-A WARM DAEMON: ready={ready_ms:.0f}ms, batch2+single={[round(x) for x in per_item_ms]}ms (all 3 PNGs + textured .blend caches verified, rc=0)",
                 flush=True,
             )
         finally:
+            for stream in (dproc.stdin, dproc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
             if dproc.poll() is None:
                 dproc.kill()
                 dproc.wait()

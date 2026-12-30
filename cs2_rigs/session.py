@@ -803,102 +803,38 @@ class Session:
         unique = list(dict.fromkeys(str(p) for p in model_paths if p))
         if not unique:
             return {}
-        results: dict[str, Path] = {}
-        missing: list[tuple[str, str, Path, Path]] = []
-        seen_compiled: set[str] = set()
         compiled_by_orig: dict[str, str] = {}
-
+        compiled_list: list[str] = []
+        seen_compiled: set[str] = set()
         for orig in unique:
             norm = orig.replace("\\", "/")
             compiled = norm if norm.endswith("_c") else norm + "_c"
             compiled_by_orig[orig] = compiled
-            cached = self._vfx_shell_paths.get(compiled)
-            if cached is not None and cached.is_file():
-                results[orig] = cached
-                continue
-            stem = Path(compiled.removesuffix("_c")).stem
-            out_dir = self.cache.vfx_dir / "shells" / stem
-            target = exported_path(out_dir, compiled, ".glb")
-            if target.is_file():
-                self._vfx_shell_paths[compiled] = target
-                results[orig] = target
-                continue
             if compiled not in seen_compiled:
                 seen_compiled.add(compiled)
-                missing.append((orig, compiled, out_dir, target))
+                compiled_list.append(compiled)
 
-        if len(missing) == 1:
-            orig, compiled, _out_dir, _target = missing[0]
-            try:
-                results[orig] = self.vfx_shell_glb(orig)
-            except Exception:
-                pass
-        elif len(missing) > 1:
-            n_threads = min(8, os.cpu_count() or 4)
-            chunks: list[list[tuple[str, str, Path, Path]]] = []
-            current: list[tuple[str, str, Path, Path]] = []
-            current_len = 0
-            for item in missing:
-                item_len = len(item[1]) + (1 if current else 0)
-                if current and current_len + item_len > 4000:
-                    chunks.append(current)
-                    current = [item]
-                    current_len = len(item[1])
-                else:
-                    current.append(item)
-                    current_len += item_len
-            if current:
-                chunks.append(current)
+        def _shell_out_dir(compiled_path: str) -> Path:
+            stem = Path(compiled_path.removesuffix("_c")).stem
+            return self.cache.vfx_dir / "shells" / stem
 
-            shells_root = self.cache.vfx_dir / "shells"
-            shells_root.mkdir(parents=True, exist_ok=True)
-            for chunk in chunks:
-                staging = shells_root / proc_mod.staging_name(converter_mod.STAGING_PREFIX)
-                try:
-                    shutil.rmtree(staging, ignore_errors=True)
-                    staging.mkdir()
-                    self.converter._run(
-                        [
-                            "-i",
-                            str(self.install.main_package),
-                            "-o",
-                            str(staging),
-                            "-d",
-                            "-f",
-                            ",".join(item[1] for item in chunk),
-                            "--threads",
-                            str(n_threads),
-                            "--gltf_export_format",
-                            "glb",
-                            "--gltf_export_materials",
-                            "--gltf_textures_adapt",
-                        ],
-                        timeout=converter_mod.EXPORT_TIMEOUT,
-                    )
-                    for orig, compiled, _out_dir, target in chunk:
-                        staged = exported_path(staging, compiled, ".glb")
-                        if not staged.is_file():
-                            continue
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        tmp_file = proc_mod.temp_name(target)
-                        try:
-                            shutil.copy2(staged, tmp_file)
-                            proc_mod.replace_file(tmp_file, target)
-                            self._vfx_shell_paths[compiled] = target
-                        except OSError:
-                            tmp_file.unlink(missing_ok=True)
-                except Exception:
-                    pass
-                finally:
-                    shutil.rmtree(staging, ignore_errors=True)
+        try:
+            batch_res = self.converter.export_models_batch(
+                self.install.main_package,
+                compiled_list,
+                _shell_out_dir,
+                materials=True,
+            )
+        except Exception:
+            batch_res = {}
 
+        results: dict[str, Path] = {}
         for orig in unique:
-            if orig in results:
-                continue
             compiled = compiled_by_orig[orig]
-            cached = self._vfx_shell_paths.get(compiled)
-            if cached is not None and cached.is_file():
-                results[orig] = cached
+            found = batch_res.get(compiled)
+            if found is not None and found.is_file():
+                self._vfx_shell_paths[compiled] = found
+                results[orig] = found
                 continue
             try:
                 results[orig] = self.vfx_shell_glb(orig)

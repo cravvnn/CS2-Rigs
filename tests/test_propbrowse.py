@@ -383,3 +383,64 @@ def test_converter_export_models_batch(tmp_path: Path):
     assert p_bad not in res_fb
     assert len(calls) >= 2  # 1 failed batch + per-item fallbacks
 
+
+def _write_minimal_glb(path: Path, uris: list[str]) -> None:
+    doc = {"asset": {"version": "2.0"}, "images": [{"uri": u} for u in uris]}
+    raw_json = json.dumps(doc).encode("utf-8")
+    pad = (-len(raw_json)) % 4
+    raw_json += b" " * pad
+    total_len = 12 + 8 + len(raw_json)
+    header = struct.pack("<4sII", b"glTF", 2, total_len)
+    chunk = struct.pack("<I4s", len(raw_json), b"JSON")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(header + chunk + raw_json)
+
+
+def test_export_models_batch_preserves_glb_sidecar_textures_and_heals(tmp_path: Path):
+    pkg = tmp_path / "pak01_dir.vpk"
+    pkg.write_bytes(b"")
+    cli = tmp_path / "Source2Viewer-CLI.exe"
+    cli.write_bytes(b"")
+    conv = conv_mod.Converter(cli)
+
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], timeout: float) -> str:
+        calls.append(list(args))
+        out_idx = args.index("-o") + 1
+        f_idx = args.index("-f") + 1
+        out_dir = Path(args[out_idx])
+        for rel in [p for p in args[f_idx].split(",") if p]:
+            target = conv_mod.exported_path(out_dir, rel, ".glb")
+            stem = Path(rel.removesuffix("_c")).stem
+            tex_name = f"{stem}_color.png"
+            shared_name = "shared_detail.png"
+            _write_minimal_glb(target, [tex_name, shared_name])
+            (target.parent / tex_name).write_bytes(b"PNG-DATA-" + stem.encode("utf-8"))
+            (target.parent / shared_name).write_bytes(b"PNG-SHARED")
+        return ""
+
+    conv._run = fake_run  # type: ignore[method-assign]
+    cache_root = tmp_path / "cache" / "world_props"
+
+    def out_dir_fn(mp: str) -> Path:
+        return cache_root / pb.prop_cache_digest(mp)
+
+    m1 = "models/props_crates/barrel_a.vmdl_c"
+    m2 = "models/props_crates/barrel_b.vmdl_c"
+    res = conv.export_models_batch(pkg, [m1, m2], out_dir_fn, materials=True)
+    assert len(calls) == 1
+    assert set(res.keys()) == {m1, m2}
+    for m, stem in ((m1, "barrel_a"), (m2, "barrel_b")):
+        glb = res[m]
+        assert (glb.parent / f"{stem}_color.png").is_file()
+        assert (glb.parent / "shared_detail.png").is_file()
+
+    # Delete a sidecar PNG and confirm export_models_batch self-heals by re-exporting.
+    (res[m1].parent / "barrel_a_color.png").unlink()
+    calls.clear()
+    res2 = conv.export_models_batch(pkg, [m1, m2], out_dir_fn, materials=True)
+    assert len(calls) == 1
+    assert (res2[m1].parent / "barrel_a_color.png").is_file()
+
+

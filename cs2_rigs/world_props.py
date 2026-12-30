@@ -25,7 +25,12 @@ WORLD_PROP_COLLECTION = "CS2 Props"
 PROP_ASSET_COLLECTION = "CS2PropAsset"
 PROP_ASSET_BOUNDS_MIN = "cs2rig_prop_bounds_min"
 PROP_ASSET_BOUNDS_MAX = "cs2rig_prop_bounds_max"
+PROP_ASSET_ORIG_LOW_Z = "cs2rig_prop_orig_low_z"
 _NORM_LOC_PROP = "cs2rig_prop_norm_loc"
+_NORM_ROT_MODE_PROP = "cs2rig_prop_norm_rot_mode"
+_NORM_ROT_PROP = "cs2rig_prop_norm_rot"
+_NORM_SCALE_PROP = "cs2rig_prop_norm_scale"
+_NORM_BASIS_PROP = "cs2rig_prop_norm_basis"
 
 
 def is_world_prop(obj: bpy.types.Object | None) -> bool:
@@ -202,6 +207,50 @@ def _mesh_world_bounds(context: bpy.types.Context, objects: list[bpy.types.Objec
     return Vector((min_x, min_y, min_z)), Vector((max_x, max_y, max_z))
 
 
+def _get_rotation_values(obj: bpy.types.Object) -> list[float]:
+    if obj.rotation_mode == "QUATERNION":
+        q = obj.rotation_quaternion
+        return [float(q.w), float(q.x), float(q.y), float(q.z)]
+    if obj.rotation_mode == "AXIS_ANGLE":
+        return [float(v) for v in obj.rotation_axis_angle]
+    e = obj.rotation_euler
+    return [float(e.x), float(e.y), float(e.z)]
+
+
+def _set_rotation_values(obj: bpy.types.Object, mode: str, vals: list[float]) -> None:
+    obj.rotation_mode = mode
+    if mode == "QUATERNION" and len(vals) == 4:
+        obj.rotation_quaternion = (float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3]))
+    elif mode == "AXIS_ANGLE" and len(vals) == 4:
+        obj.rotation_axis_angle = (float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3]))
+    elif len(vals) >= 3:
+        obj.rotation_euler = (float(vals[0]), float(vals[1]), float(vals[2]))
+
+
+def _record_rest_metadata(
+    root: bpy.types.Object,
+    objects: list[bpy.types.Object],
+    *,
+    norm_loc: Vector,
+    norm_low: tuple[float, float, float],
+    norm_high: tuple[float, float, float],
+    orig_low_z: float,
+) -> None:
+    """Persist canonical rest transform & bounds metadata on `root` and its descendants."""
+    root[PROP_ASSET_BOUNDS_MIN] = list(norm_low)
+    root[PROP_ASSET_BOUNDS_MAX] = list(norm_high)
+    root[PROP_ASSET_ORIG_LOW_Z] = float(orig_low_z)
+    root[_NORM_LOC_PROP] = [float(norm_loc.x), float(norm_loc.y), float(norm_loc.z)]
+    root[_NORM_ROT_MODE_PROP] = str(root.rotation_mode)
+    root[_NORM_ROT_PROP] = _get_rotation_values(root)
+    root[_NORM_SCALE_PROP] = [float(root.scale.x), float(root.scale.y), float(root.scale.z)]
+    for obj in objects:
+        if obj is root:
+            continue
+        mb = obj.matrix_basis
+        obj[_NORM_BASIS_PROP] = [float(mb[r][c]) for r in range(4) for c in range(4)]
+
+
 def save_prop_asset_blend(
     objects: list[bpy.types.Object],
     target_blend: Path,
@@ -220,9 +269,10 @@ def save_prop_asset_blend(
 
     center_x = (low.x + high.x) * 0.5
     center_y = (low.y + high.y) * 0.5
-    norm_offset = Vector((-center_x, -center_y, -low.z))
+    orig_low_z = float(low.z)
+    norm_offset = Vector((-center_x, -center_y, -orig_low_z))
     norm_low = (float(low.x - center_x), float(low.y - center_y), 0.0)
-    norm_high = (float(high.x - center_x), float(high.y - center_y), float(high.z - low.z))
+    norm_high = (float(high.x - center_x), float(high.y - center_y), float(high.z - orig_low_z))
 
     obj_set = set(objects)
     roots = [obj for obj in objects if obj.parent is None or obj.parent not in obj_set]
@@ -231,15 +281,21 @@ def save_prop_asset_blend(
     asset_col = bpy.data.collections.new(PROP_ASSET_COLLECTION)
     asset_col[PROP_ASSET_BOUNDS_MIN] = list(norm_low)
     asset_col[PROP_ASSET_BOUNDS_MAX] = list(norm_high)
+    asset_col[PROP_ASSET_ORIG_LOW_Z] = orig_low_z
 
     try:
         for obj in objects:
             asset_col.objects.link(obj)
         for r, orig_loc in saved_locs:
             r.location = orig_loc + norm_offset
-            r[PROP_ASSET_BOUNDS_MIN] = list(norm_low)
-            r[PROP_ASSET_BOUNDS_MAX] = list(norm_high)
-            r[_NORM_LOC_PROP] = [float(r.location.x), float(r.location.y), float(r.location.z)]
+            _record_rest_metadata(
+                r,
+                objects,
+                norm_loc=r.location.copy(),
+                norm_low=norm_low,
+                norm_high=norm_high,
+                orig_low_z=orig_low_z,
+            )
 
         bpy.data.libraries.write(str(tmp_blend), {asset_col}, compress=False)
         proc.replace_file(tmp_blend, target)
@@ -297,14 +353,37 @@ def _clone_prop_hierarchy(
     collection: bpy.types.Collection,
     label: str,
 ) -> tuple[bpy.types.Object, list[bpy.types.Object]]:
-    """Clone `src_root` and its descendants sharing Mesh/Armature/Material/Image datablocks."""
+    """Clone `src_root` and its descendants sharing Mesh/Armature/Material/Image datablocks.
+
+    Restores canonical rest rotation, scale, and child basis matrices from persisted
+    asset metadata so user transforms on `src_root` never leak onto new instances.
+    """
     src_group = [src_root, *src_root.children_recursive]
     clone_map: dict[bpy.types.Object, bpy.types.Object] = {}
     for src in src_group:
         base_name = label if src is src_root else src.name.split(".")[0]
         cloned = bpy.data.objects.new(_unique_object_name(base_name), src.data)
         cloned.rotation_mode = src.rotation_mode
-        cloned.matrix_basis = src.matrix_basis.copy()
+        if src is src_root:
+            norm_rot_mode = src.get(_NORM_ROT_MODE_PROP)
+            norm_rot = src.get(_NORM_ROT_PROP)
+            norm_scale = src.get(_NORM_SCALE_PROP)
+            norm_loc = src.get(_NORM_LOC_PROP)
+            if norm_rot_mode and norm_rot is not None and norm_scale is not None:
+                _set_rotation_values(cloned, str(norm_rot_mode), [float(v) for v in norm_rot])
+                cloned.scale = Vector((float(norm_scale[0]), float(norm_scale[1]), float(norm_scale[2])))
+                if norm_loc is not None and len(norm_loc) == 3:
+                    cloned.location = Vector((float(norm_loc[0]), float(norm_loc[1]), float(norm_loc[2])))
+            else:
+                cloned.matrix_basis = src.matrix_basis.copy()
+        else:
+            norm_basis = src.get(_NORM_BASIS_PROP)
+            if norm_basis is not None and len(norm_basis) == 16:
+                vals = [float(v) for v in norm_basis]
+                cloned.matrix_basis = Matrix((vals[0:4], vals[4:8], vals[8:12], vals[12:16]))
+                cloned[_NORM_BASIS_PROP] = vals
+            else:
+                cloned.matrix_basis = src.matrix_basis.copy()
         if src.type == "EMPTY":
             cloned.empty_display_type = src.empty_display_type
             cloned.empty_display_size = src.empty_display_size
@@ -325,9 +404,19 @@ def _clone_prop_hierarchy(
                 new_mod.use_bone_envelopes = mod.use_bone_envelopes
 
     new_root = clone_map[src_root]
-    for prop_key in (PROP_ASSET_BOUNDS_MIN, PROP_ASSET_BOUNDS_MAX, _NORM_LOC_PROP):
+    for prop_key in (
+        PROP_ASSET_BOUNDS_MIN,
+        PROP_ASSET_BOUNDS_MAX,
+        _NORM_LOC_PROP,
+        _NORM_ROT_PROP,
+        _NORM_SCALE_PROP,
+    ):
         if prop_key in src_root:
             new_root[prop_key] = list(src_root[prop_key])
+    if PROP_ASSET_ORIG_LOW_Z in src_root:
+        new_root[PROP_ASSET_ORIG_LOW_Z] = float(src_root[PROP_ASSET_ORIG_LOW_Z])
+    if _NORM_ROT_MODE_PROP in src_root:
+        new_root[_NORM_ROT_MODE_PROP] = str(src_root[_NORM_ROT_MODE_PROP])
     return new_root, list(clone_map.values())
 
 
@@ -342,6 +431,8 @@ def _place_normalized_root(
     target_x = cursor.x if at_cursor else 0.0
     target_y = cursor.y if at_cursor else 0.0
     target_z = cursor.z if at_cursor else 0.0
+    if not snap_floor:
+        target_z += float(root.get(PROP_ASSET_ORIG_LOW_Z, 0.0))
     norm_loc = root.get(_NORM_LOC_PROP)
     if norm_loc is not None and len(norm_loc) == 3:
         base = Vector((float(norm_loc[0]), float(norm_loc[1]), float(norm_loc[2])))
@@ -490,6 +581,19 @@ def _import_glb_cold(
 
     if bounds is not None:
         low, high = bounds
+        center_x = (low.x + high.x) * 0.5
+        center_y = (low.y + high.y) * 0.5
+        orig_low_z = float(low.z)
+        norm_low = (float(low.x - center_x), float(low.y - center_y), 0.0)
+        norm_high = (float(high.x - center_x), float(high.y - center_y), float(high.z - orig_low_z))
+        _record_rest_metadata(
+            root,
+            objects,
+            norm_loc=root.location + Vector((-center_x, -center_y, -orig_low_z)),
+            norm_low=norm_low,
+            norm_high=norm_high,
+            orig_low_z=orig_low_z,
+        )
         try:
             save_prop_asset_blend(objects, blend_path, low, high)
         except OSError:
@@ -561,6 +665,7 @@ def _append_from_blend(
     appended_col = data_to.collections[0]
     bounds_min = list(appended_col[PROP_ASSET_BOUNDS_MIN]) if PROP_ASSET_BOUNDS_MIN in appended_col else None
     bounds_max = list(appended_col[PROP_ASSET_BOUNDS_MAX]) if PROP_ASSET_BOUNDS_MAX in appended_col else None
+    orig_low_z = float(appended_col[PROP_ASSET_ORIG_LOW_Z]) if PROP_ASSET_ORIG_LOW_Z in appended_col else None
     objects = list(appended_col.objects)
     for obj in objects:
         appended_col.objects.unlink(obj)
@@ -581,8 +686,18 @@ def _append_from_blend(
         root[PROP_ASSET_BOUNDS_MIN] = bounds_min
     if bounds_max is not None and PROP_ASSET_BOUNDS_MAX not in root:
         root[PROP_ASSET_BOUNDS_MAX] = bounds_max
+    if orig_low_z is not None and PROP_ASSET_ORIG_LOW_Z not in root:
+        root[PROP_ASSET_ORIG_LOW_Z] = orig_low_z
     if _NORM_LOC_PROP not in root:
         root[_NORM_LOC_PROP] = [float(root.location.x), float(root.location.y), float(root.location.z)]
+    if _NORM_ROT_MODE_PROP not in root or _NORM_ROT_PROP not in root or _NORM_SCALE_PROP not in root:
+        root[_NORM_ROT_MODE_PROP] = str(root.rotation_mode)
+        root[_NORM_ROT_PROP] = _get_rotation_values(root)
+        root[_NORM_SCALE_PROP] = [float(root.scale.x), float(root.scale.y), float(root.scale.z)]
+    for obj in objects:
+        if obj is not root and _NORM_BASIS_PROP not in obj:
+            mb = obj.matrix_basis
+            obj[_NORM_BASIS_PROP] = [float(mb[r][c]) for r in range(4) for c in range(4)]
 
     new_meshes = {m for m in bpy.data.meshes if m not in meshes_before}
     new_armatures = {a for a in bpy.data.armatures if a not in armatures_before}
@@ -625,19 +740,31 @@ def import_world_prop(
 
         # Fast Path 3: Optional Link-to-Cache mode (0 local meshes).
         if link:
-            if not (blend_path.is_file() and blend_path.stat().st_size > 0):
+            linked_col: bpy.types.Collection | None = None
+            if blend_path.is_file() and blend_path.stat().st_size > 0:
+                try:
+                    linked_col = _load_linked_collection(blend_path)
+                except (RuntimeError, OSError):
+                    try:
+                        blend_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            if linked_col is None:
                 _import_glb_cold(context, sess, prop, collection, blend_path, keep_in_scene=False)
                 if not (blend_path.is_file() and blend_path.stat().st_size > 0):
                     raise RuntimeError(f"Could not bake prop asset library for {prop.model_path}.")
-            linked_col = _load_linked_collection(blend_path)
+                linked_col = _load_linked_collection(blend_path)
             root = bpy.data.objects.new(_unique_object_name(prop.label), None)
             root.instance_type = "COLLECTION"
             root.instance_collection = linked_col
             collection.objects.link(root)
-            if at_cursor:
-                root.location = Vector((cursor.x, cursor.y, cursor.z))
-            else:
-                root.location = Vector((0.0, 0.0, 0.0))
+            orig_low_z = float(linked_col.get(PROP_ASSET_ORIG_LOW_Z, 0.0))
+            target_x = cursor.x if at_cursor else 0.0
+            target_y = cursor.y if at_cursor else 0.0
+            target_z = cursor.z if at_cursor else 0.0
+            if not snap_floor:
+                target_z += orig_low_z
+            root.location = Vector((target_x, target_y, target_z))
             root.update_tag()
             context.view_layer.update()
 
@@ -653,6 +780,7 @@ def import_world_prop(
                 root[PROP_ASSET_BOUNDS_MIN] = list(linked_col[PROP_ASSET_BOUNDS_MIN])
             if PROP_ASSET_BOUNDS_MAX in linked_col:
                 root[PROP_ASSET_BOUNDS_MAX] = list(linked_col[PROP_ASSET_BOUNDS_MAX])
+            root[PROP_ASSET_ORIG_LOW_Z] = orig_low_z
             return root
 
         # Fast Path 1: Automatic in-scene datablock instancing (< 0.1 ms).

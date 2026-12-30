@@ -243,9 +243,31 @@ def main() -> None:
             flush=True,
         )
     finally:
+        for stream in (proc.stdin, proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
         if proc.poll() is None:
             proc.kill()
+            proc.wait(timeout=5)
         cfg_path.unlink(missing_ok=True)
+
+    # 5. Mid-batch FxBatchJob.cancel() regression: must never raise PermissionError or leak handles.
+    cancel_dir = out_dir / "cancel_test_strips"
+    cancel_dir.mkdir(parents=True, exist_ok=True)
+    job = fx_previews.FxBatchJob(
+        bpy.app.binary_path,
+        cancel_dir,
+        [("utility", "smoke_grenade"), ("utility", "molotov"), ("weather", "rain"), ("weather", "snow")],
+    )
+    time.sleep(1.0)
+    job.cancel()
+    job._thread.join(timeout=15.0)
+    assert not job.running, "FxBatchJob thread did not stop after cancel()"
+    fx_previews.cancel_all()
+    print("FX BATCH CANCEL REGRESSION OK (0 PermissionError, clean thread stop)", flush=True)
 
     cs2_rigs.unregister()
     print("FX_PREVIEW_CHECK OK", flush=True)

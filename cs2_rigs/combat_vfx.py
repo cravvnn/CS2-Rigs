@@ -1766,6 +1766,7 @@ def _fast_update_fx(
     old_state: vfx_core.VfxState,
     new_state: vfx_core.VfxState,
     owned: list[bpy.types.Object],
+    frame_current: float = 1.0,
 ) -> None:
     """In-place live update of Combat VFX intensity & scale with zero object/mesh teardown."""
     new_int = max(0.0, float(new_state.intensity))
@@ -1819,6 +1820,8 @@ def _fast_update_fx(
                                     kp.handle_left.y *= int_ratio
                                     kp.handle_right.y *= int_ratio
                                 fc.update()
+                                light.energy = max(0.0, float(fc.evaluate(frame_current)))
+                        light.update_tag()
                     else:
                         base_e = light.get("cs2rig_base_energy")
                         if base_e is not None:
@@ -1851,7 +1854,7 @@ def apply_fx(
     old_state = fx_state(root)
     owned = _owned_objects(owner)
     if _can_fast_update(old_state, persisted, profile, owned):
-        _fast_update_fx(old_state, persisted, owned)
+        _fast_update_fx(old_state, persisted, owned, frame_current=float(context.scene.frame_current))
         root[VFX_STATE_PROP] = persisted.to_json()
         return persisted
 

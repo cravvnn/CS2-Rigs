@@ -89,6 +89,7 @@ class _WarmFxDaemon:
         self._process: subprocess.Popen | None = None
         self._cfg_file: Path | None = None
         self._closed = False
+        self._close_lock = threading.Lock()
 
     @property
     def alive(self) -> bool:
@@ -202,15 +203,18 @@ class _WarmFxDaemon:
         self.close()
         return remaining <= 0
 
-    def close(self) -> None:
-        self._closed = True
-        proc = self._process
-        self._process = None
-        if self._set_process is not None:
-            self._set_process(None)
+    def close(self, *, graceful: bool = True) -> None:
+        with self._close_lock:
+            self._closed = True
+            proc = self._process
+            self._process = None
+            cfg = self._cfg_file
+            self._cfg_file = None
+            if self._set_process is not None:
+                self._set_process(None)
         if proc is not None:
             try:
-                if proc.poll() is None and proc.stdin is not None:
+                if graceful and proc.poll() is None and proc.stdin is not None:
                     try:
                         proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
                         proc.stdin.flush()
@@ -221,11 +225,29 @@ class _WarmFxDaemon:
                         proc.wait(timeout=3.0)
                     except subprocess.TimeoutExpired:
                         proc_mod.kill_tree(proc)
+                        try:
+                            proc.wait(timeout=2.0)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                elif proc.poll() is None:
+                    proc_mod.kill_tree(proc)
+                    try:
+                        proc.wait(timeout=2.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
             finally:
+                for stream in (proc.stdin, proc.stdout):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
                 proc_mod.discard(proc)
-        if self._cfg_file is not None:
-            self._cfg_file.unlink(missing_ok=True)
-            self._cfg_file = None
+        if cfg is not None:
+            try:
+                cfg.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class FxPreviewWorker:
@@ -287,7 +309,7 @@ class FxPreviewWorker:
             self._queue.clear()
         self._wake.set()
         self._tracker.cancel()
-        self._daemon.close()
+        self._daemon.close(graceful=False)
         process = self._process
         if process is not None:
             proc_mod.kill_tree(process)
@@ -385,7 +407,7 @@ class FxBatchJob:
     def cancel(self) -> None:
         self._cancel = True
         self._tracker.cancel()
-        self._daemon.close()
+        self._daemon.close(graceful=False)
         process = self._process
         if process is not None:
             proc_mod.kill_tree(process)
@@ -396,22 +418,36 @@ class FxBatchJob:
     def _run(self) -> None:
         try:
             with proc_mod.tracked(self._tracker):
-                todo = [(k, v) for k, v in self._items if not has_strip(self._preview_dir, k, v)]
-                if not todo or self._cancel:
-                    return
+                max_restarts = 2
+                restarts = 0
+                while not self._cancel:
+                    todo = [(k, v) for k, v in self._items if not has_strip(self._preview_dir, k, v)]
+                    if not todo:
+                        return
+                    before_done = self.done
 
-                def _on_done(_k: str, _v: str, _ok: bool) -> None:
-                    self.done = min(self.total, self.done + 1)
+                    def _on_done(_k: str, _v: str, _ok: bool) -> None:
+                        self.done = min(self.total, self.done + 1)
 
-                self._daemon.render_items(
-                    todo,
-                    is_cancelled=lambda: self._cancel,
-                    on_done=_on_done,
-                )
+                    ok = self._daemon.render_items(
+                        todo,
+                        is_cancelled=lambda: self._cancel,
+                        on_done=_on_done,
+                    )
+                    if self._cancel:
+                        return
+                    remaining = [(k, v) for k, v in self._items if not has_strip(self._preview_dir, k, v)]
+                    if ok or not remaining:
+                        return
+                    if self.done == before_done:
+                        restarts += 1
+                    if restarts > max_restarts:
+                        self.error = f"Preview worker stopped with {len(remaining)} strip(s) unbuilt."
+                        return
         except Exception as exc:
             self.error = str(exc)
         finally:
-            self._daemon.close()
+            self._daemon.close(graceful=not self._cancel)
 
 
 _lock = threading.Lock()

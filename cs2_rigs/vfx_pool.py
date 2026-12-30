@@ -469,9 +469,12 @@ def sync_vfx_asset_library(sess: Session | None, *, force: bool = False) -> Path
                 bpy.data.materials.remove(mat)
             except ReferenceError:
                 pass
-        for ng in [ng for ng in bpy.data.node_groups if ng not in groups_before and ng.users == 0]:
+        for ng in [ng for ng in bpy.data.node_groups if ng not in groups_before]:
             try:
-                bpy.data.node_groups.remove(ng)
+                if ng.use_fake_user and ng.users == 1:
+                    ng.use_fake_user = False
+                if ng.users == 0:
+                    bpy.data.node_groups.remove(ng)
             except ReferenceError:
                 pass
         for img in temp_images:
@@ -495,9 +498,12 @@ def purge_unused_pool_datablocks() -> int:
         for coll in (bpy.data.meshes, bpy.data.materials, bpy.data.node_groups, bpy.data.images):
             for item in list(coll):
                 try:
-                    if item.get(VFX_POOL_PROP) and item.users == 0:
-                        coll.remove(item)
-                        pass_removed += 1
+                    if item.get(VFX_POOL_PROP):
+                        if coll is bpy.data.node_groups and item.use_fake_user and item.users == 1:
+                            item.use_fake_user = False
+                        if item.users == 0:
+                            coll.remove(item)
+                            pass_removed += 1
                 except ReferenceError:
                     pass
         removed += pass_removed

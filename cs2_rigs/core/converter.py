@@ -10,12 +10,15 @@ Facts this wrapper relies on, checked against CS2 1.42.0.2 with CLI 21.2:
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import unquote
 
 from . import proc, vpk
 from .vpk import PackageEntry
@@ -136,6 +139,104 @@ def _remove_abandoned(parent: Path) -> None:
                 continue
             if abandoned and old.is_dir():
                 shutil.rmtree(old, ignore_errors=True)
+
+
+def _glb_external_uris(glb_path: Path) -> list[str] | None:
+    """Return external non-data image URIs from a binary glTF 2.0 `.glb` JSON chunk, or None if not binary GLB."""
+    try:
+        with open(glb_path, "rb") as handle:
+            header = handle.read(12)
+            if len(header) < 12 or header[:4] != b"glTF":
+                return None
+            chunk_hdr = handle.read(8)
+            if len(chunk_hdr) < 8:
+                return None
+            chunk_len, chunk_type = struct.unpack("<I4s", chunk_hdr)
+            if chunk_type != b"JSON" or chunk_len > 64 * 1024 * 1024:
+                return None
+            raw = handle.read(chunk_len)
+        doc = json.loads(raw.decode("utf-8", errors="replace"))
+    except (OSError, ValueError, struct.error):
+        return None
+    if not isinstance(doc, dict):
+        return []
+    uris: list[str] = []
+    for entry in doc.get("images") or ():
+        if not isinstance(entry, dict):
+            continue
+        uri = entry.get("uri")
+        if isinstance(uri, str) and uri and not uri.startswith("data:"):
+            uris.append(unquote(uri))
+    return uris
+
+
+def _glb_sidecars_complete(glb_path: Path) -> bool:
+    """True when `glb_path` exists and every external image URI it references is present on disk."""
+    if not glb_path.is_file():
+        return False
+    uris = _glb_external_uris(glb_path)
+    if not uris:
+        return True
+    base = glb_path.parent
+    for uri in uris:
+        if not (base / uri).is_file():
+            return False
+    return True
+
+
+def _copy_glb_with_sidecars(staged: Path, target: Path, staging_root: Path, out_root: Path) -> None:
+    """Copy `staged` `.glb` and all its referenced sidecar textures atomically into `target.parent`."""
+    staging_res = staging_root.resolve()
+    out_res = out_root.resolve()
+    uris = _glb_external_uris(staged)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    if uris is None:
+        # Non-binary GLB (e.g. unit-test stub): preserve any sibling image files in `staged.parent`.
+        for sib in staged.parent.iterdir():
+            if not sib.is_file() or sib.suffix.lower() not in (".png", ".jpg", ".jpeg", ".exr", ".tga"):
+                continue
+            dst_sib = target.parent / sib.name
+            tmp_sib = proc.temp_name(dst_sib)
+            try:
+                shutil.copy2(sib, tmp_sib)
+                proc.replace_file(tmp_sib, dst_sib)
+            except OSError:
+                tmp_sib.unlink(missing_ok=True)
+                if not dst_sib.is_file():
+                    raise
+    else:
+        for uri in dict.fromkeys(uris):
+            src_img = (staged.parent / uri).resolve()
+            try:
+                src_img.relative_to(staging_res)
+            except ValueError:
+                continue
+            if not src_img.is_file():
+                continue
+            dst_img = (target.parent / uri).resolve()
+            try:
+                dst_img.relative_to(out_res)
+            except ValueError:
+                continue
+            dst_img.parent.mkdir(parents=True, exist_ok=True)
+            tmp_img = proc.temp_name(dst_img)
+            try:
+                shutil.copy2(src_img, tmp_img)
+                proc.replace_file(tmp_img, dst_img)
+            except OSError:
+                tmp_img.unlink(missing_ok=True)
+                if not dst_img.is_file():
+                    raise
+
+    tmp_glb = proc.temp_name(target)
+    try:
+        shutil.copy2(staged, tmp_glb)
+        proc.replace_file(tmp_glb, target)
+    except OSError:
+        tmp_glb.unlink(missing_ok=True)
+        if not target.is_file():
+            raise
 
 
 class Converter:
@@ -302,7 +403,7 @@ class Converter:
         22 characters to it.
         """
         result = exported_path(out_dir, path, suffix)
-        if result.is_file():
+        if result.is_file() and (suffix != ".glb" or _glb_sidecars_complete(result)):
             return result
         if sys.platform == "win32" and len(str(result)) > WINDOWS_MAX_PATH:
             raise ConverterError(_too_long(result))
@@ -320,10 +421,10 @@ class Converter:
             try:
                 staging.replace(out_dir)
             except OSError:
-                if result.is_file():
+                if result.is_file() and (suffix != ".glb" or _glb_sidecars_complete(result)):
                     pass  # another Blender finished the same conversion first
                 else:
-                    # The folder was there but held no finished file for us; add ours to it
+                    # The folder was there but held no finished file (or missing sidecars); add ours to it
                     # rather than deleting whatever another Blender may be writing.
                     shutil.copytree(staging, out_dir, dirs_exist_ok=True)
                     if not result.is_file():
@@ -365,7 +466,7 @@ class Converter:
         for path in unique:
             out_dir = Path(out_dir_fn(path))
             target = exported_path(out_dir, path, ".glb")
-            if target.is_file():
+            if target.is_file() and (not materials or _glb_sidecars_complete(target)):
                 results[path] = target
                 continue
             if sys.platform == "win32" and len(str(target)) > WINDOWS_MAX_PATH:
@@ -428,12 +529,7 @@ class Converter:
                         except ConverterError:
                             pass
                         continue
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    try:
-                        proc.replace_file(staged, target)
-                    except OSError:
-                        if not target.is_file():
-                            raise
+                    _copy_glb_with_sidecars(staged, target, staging, out_dir)
                     results[path] = target
             except (ConverterError, OSError):
                 chunk_failed = True
