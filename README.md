@@ -4,7 +4,7 @@
 
 # CS2 Rigs
 
-**Counter-Strike 2 agents, weapons, finishes, animations and maps in Blender — built offline from your own game install.**
+**Counter-Strike 2 agents, weapons, finishes, animations, VFX and maps in Blender — built offline from your own game install.**
 
 [![Download](https://img.shields.io/badge/Download-Releases-2ea44f?logo=github&logoColor=white)](https://github.com/cravvnn/CS2-Rigs/releases)
 [![Sponsor](https://img.shields.io/badge/Sponsor-db61a2?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/cravvnn)
@@ -17,60 +17,97 @@
 
 </div>
 
-Import any CT or T agent with a 71-control full-body rig (or first-person viewmodel arms with a 52-control pose rig and calibrated POV camera), apply any finish with render-time pearlescence, gloves with cloth sheen and anisotropy, glitter/holo/foil/lenticular stickers, charms, StatTrak, Name Tags, agent patches, weapon combat VFX, utility grenade FX, dynamic weather or any of 13,000+ in-game CS2 world props — or paste a `!gen` code to build a loadout in one click — chain the game's own animation clips, and drop the scene into a real CS2 map with live view-distance cropping, spawns, camera paths, real skies and lighting. Everything is converted from the game files on your disk, offline.
+Import any CT or T agent with a 71-control full-body rig (or first-person viewmodel arms with a 52-control pose rig and calibrated POV camera), browse 14,300+ real CS2 assets visually with in-game econ icons and shareable `CS2L1:` loadout codes, apply any finish with render-time pearlescence, gloves with exact wrist/watch/sleeve fitting, glitter/holo/foil/lenticular stickers, charms with live pendulum physics, StatTrak, Name Tags, agent patches, weapon combat VFX, agent-reactive utility grenades, dynamic weather with live character/weapon rain droplets and snow dusting, or any of 13,000+ in-game CS2 world props — chain the game's own animation clips, and drop the scene into any official or Steam Workshop CS2 map with clickable radar teleport/box-cropping, multi-layer terrain blends, VRF water/glass/snow shaders, hybrid lightmaps, per-lamp controls, and live skies. Everything is converted from the game files on your disk, offline, under an open MIT license.
 
-**Current release: 0.10.0-alpha · Windows x64 · Blender 5.3.**
+**Current release: 0.11.0-alpha · Windows x64 · Blender 5.3.**
 
 > **Alpha.** Expect rough edges and report what breaks. CS2 Rigs only reads the
 > game files on disk. It never opens, injects into or talks to the running game.
 > Not affiliated with or endorsed by Valve.
 
-[Showcase](#showcase) · [Quick start](#quick-start) · [Features](#features) · [Compatibility](#compatibility) · [Known issues](#known-issues) · [Support](#support) · [Credits](#credits)
+[Showcase](#showcase) · [Visual Browsers](#visual-browsers--workspace) · [Quick start](#quick-start) · [Features](#features) · [Compatibility](#compatibility) · [Known issues](#known-issues) · [Support](#support) · [Credits](#credits)
 
 ## Showcase
 
 <table>
   <tr>
+    <td width="50%"><img src="docs/showcase-asset-browser.png" alt="CS2 Rigs pure-black Visual Asset & Loadout Browser with real CS2 econ icons, live 3D loadout preview, 7-slot CT loadout strip and CS2L1 share code"></td>
+    <td width="50%"><img src="docs/showcase-radar-workshop.png" alt="Clickable CS2 Radar Minimap popout showing Dust II callout pins, orange drag-box crop around Bombsite A, and the live cropped Cycles diorama"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>Visual Asset & Loadout Browser</b> · Real CS2 econ icons across 14,300+ assets, 7-slot CT/T loadout & <code>CS2L1:</code> share codes</sub></td>
+    <td align="center"><sub><b>Clickable Radar Minimap & Workshop Maps</b> · Click to teleport, Shift+Drag box crop, Upper/Lower levels & Workshop maps</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/showcase-inferno-anubis.png" alt="Side-by-side Cycles showcase of de_inferno with 83 multi-layer blends and calibrated exposure alongside de_anubis with VRF fancy canal water and glass"></td>
     <td width="50%"><img src="docs/live-maps-hybrid.png" alt="Dust II with toggleable Hybrid Lightmaps, live wetness puddles and dynamic CT agent sun shadow"></td>
-    <td width="50%"><img src="docs/defuser-c4-cables.png" alt="CT agent holding the Defuse Multimeter with live gravity-hanging coiled cables plugged into the glowing 7355608 C4"></td>
   </tr>
   <tr>
-    <td align="center"><sub><b>Toggleable Hybrid Lightmaps & Live Wetness</b> · Real CS2 GI, live Sun shadows & puddles on linked maps</sub></td>
-    <td align="center"><sub><b>Handheld Defuser & Live C4 Cables</b> · In-hand multimeter with live Spline IK cables into the C4</sub></td>
+    <td align="center"><sub><b>Multi-Layer Blends, Calibrated Exposure & VRF Water</b> · <code>de_inferno</code> terrain blends, glass & <code>de_anubis</code> fancy canal water</sub></td>
+    <td align="center"><sub><b>Hybrid Lightmaps, Live Wetness & Per-Lamp Controls</b> · Real CS2 GI, live Sun shadows, puddles & Mute/Solo/Dim lamps</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/fp-rig.png" alt="First-person control rig posed with AK-47 | Inheritance, Sport Gloves | Vice and SAS sleeves"></td>
-    <td width="50%"><img src="docs/pearlescent-printstream.png" alt="Desert Eagle | Printstream with render-time pearlescence shader"></td>
+    <td width="50%"><img src="docs/showcase-rain-droplets.png" alt="D Squadron CT agent holding USP-S Printstream in CS2 de_train rain with glistening 3D beaded water droplets across the suppressor, slide, visor and wet gloves"></td>
+    <td width="50%"><img src="docs/showcase-snow-weather.png" alt="D Squadron Officer holding AK-47 Bloodsport in snowfall weather with live top-surface snow dusting on helmet, shoulders, vest and rifle"></td>
   </tr>
   <tr>
-    <td align="center"><sub><b>First-Person Control Rig & POV Camera</b> · 52 IK/FK & finger controls, sleeves & gloves</sub></td>
-    <td align="center"><sub><b>Render-Time Pearlescence</b> · Printstream & anodized Doppler iridescence</sub></td>
+    <td align="center"><sub><b>CS2 <code>de_train</code> Rain & Live Surface Droplets</b> · Glossy 3D beaded water droplets & wet sheen across agents and weapons</sub></td>
+    <td align="center"><sub><b>Live Snow Dusting & Dynamic Snowfall</b> · Non-destructive top-surface snow buildup across armor, cloth & weapons</sub></td>
   </tr>
   <tr>
+    <td width="50%"><img src="docs/showcase-combat-vfx.png" alt="Phoenix agent wearing Sport Gloves Slingshot firing AK-47 Bloodsport with CS2 muzzle flash, synced fire light, midair 3D brass shell casing and tracer"></td>
+    <td width="50%"><img src="docs/showcase-reactive-smoke-molotov.png" alt="CT agent on Dust II Bombsite A inside an agent-reactive billowing smoke grenade cutout next to a grounded Molotov"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>Weapon Combat VFX (All 35 Firearms)</b> · Real CS2 <code>.vtex_c</code> muzzle flashes, fire light, 3D brass shells & tracers</sub></td>
+    <td align="center"><sub><b>Agent-Reactive Smoke & Grounded Molotovs</b> · Live silhouette cutout tracking posed agents + ground-anchored flames</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/showcase-world-props-fog.png" alt="Crouched Frogman CT agent taking cover among 8 CS2 World Props with golden backlight cutting through Volumetric Fog"></td>
+    <td width="50%"><img src="docs/showcase-studio-looks.png" alt="Four-way Studio and HDRI comparison showing Rim Reflective Floor, Esports Preset, Inspect Softbox and Blurred CS2 HDRI"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>13,000+ CS2 World Props & Volumetric Fog</b> · Binary <code>.blend</code> cached props, auto-instancing & atmospheric fog shafts</sub></td>
+    <td align="center"><sub><b>Studio Lighting & 31 CS2 HDRIs</b> · 9 studio presets, reflective floor, shadow catcher, Kelvin tint & blurred backgrounds</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/showcase-gloves-fit.png" alt="Four-way glove fit comparison showing Little Kev Slingshot, Bloody Darryl Gold Bracelets, Crasswater Hand Wraps and D Squadron Sleeved Cuff"></td>
+    <td width="50%"><img src="docs/fp-rig.png" alt="First-person control rig posed with AK-47 Inheritance, Sport Gloves Vice and SAS sleeves"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>All 80 Agents & 94 Glove Finishes</b> · Exact bare-wrist, watch/bracelet & sleeved-cuff fit with cloth sheen & anisotropy</sub></td>
+    <td align="center"><sub><b>First-Person Control Rig & POV Camera</b> · 52 IK/FK & finger controls, agent sleeves, gloves & calibrated Source 2 FOV</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/pearlescent-printstream.png" alt="Desert Eagle Printstream with render-time pearlescence shader"></td>
     <td width="50%"><img src="docs/stickers-glitter-holo.png" alt="M4A4 with Glitter, Holo, Foil and Lenticular stickers layered on native UVs"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>Render-Time Pearlescence</b> · Printstream & anodized Doppler / Gamma Doppler iridescence</sub></td>
+    <td align="center"><sub><b>Glitter, Holo, Foil & Lenticular Stickers</b> · 11,938 stickers, Sticker Slabs & Pattern <code>0–100000</code> charms with physics</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/defuser-c4-cables.png" alt="CT agent holding the Defuse Multimeter with live gravity-hanging coiled cables plugged into the glowing 7355608 C4"></td>
     <td width="50%"><img src="docs/weapon-parts.png" alt="AK-47 with posed magazine and bolt alongside Butterfly Knife with part controls"></td>
   </tr>
   <tr>
-    <td align="center"><sub><b>Glitter, Holo, Foil & Lenticular Stickers</b> · 11,918 stickers with live UV transforms</sub></td>
-    <td align="center"><sub><b>Weapon Part Controls</b> · Magazines, bolts, slides, triggers, silencers & knife blades</sub></td>
-  </tr>
-  <tr>
-    <td width="50%"><img src="docs/c4-closeup.png" alt="C4 Explosive prop with glowing 7355608 dot-matrix LED readout"></td>
-    <td width="50%"><img src="docs/map-crop.png" alt="Dust II Bombsite A cropped cleanly to a 25 m diorama with real CS2 HDR sky"></td>
-  </tr>
-  <tr>
-    <td align="center"><sub><b>Utility Props & Live C4 LED</b> · C4, grenades, defuse kit, Zeus x27 & chicken</sub></td>
-    <td align="center"><sub><b>Map Area Cropping & Live View</b> · Crop Around View, Live View streaming & Map Locations</sub></td>
-  </tr>
-  <tr>
-    <td width="50%"><img src="docs/agent-patches.png" alt="FBI agent wearing Crazy Banana and Howl embroidered patches"></td>
-    <td width="50%"><img src="docs/eye-world-lock.png" alt="FBI agent with head turned while world-locked eyes stay fixed on the camera lens"></td>
-  </tr>
-  <tr>
-    <td align="center"><sub><b>Agent Patches</b> · Real outfit patch slots with embroidered normal relief</sub></td>
-    <td align="center"><sub><b>World-Locked Eyes & Auto-Rig</b> · Head turns freely while eyes stay pinned</sub></td>
+    <td align="center"><sub><b>Handheld Defuser & Live C4 Cables</b> · In-hand multimeter with live Spline IK cables into the <code>7355608</code> C4</sub></td>
+    <td align="center"><sub><b>Weapon Part Controls & Auto-Rig</b> · Posed magazines, bolts, slides, silencers, knife blades & world-locked eyes</sub></td>
   </tr>
 </table>
+
+## Visual Browsers & Workspace
+
+The **N > CS2 Rigs** panel is organized into **4 focused workspace modes** — **Char**, **Anim**, **FX**, and **World** — plus a 1-click **All** toggle for the full classic view, a smart context jump banner when you select an agent, weapon, map or lamp, and a top **Quick Browsers** strip launching 6 pure-black popout browsers right inside the 3D Viewport:
+
+| Popout Browser | What it does |
+| --- | --- |
+| **Assets & Loadout** | Visual grid of all **80** agents, **65** weapons, **2,154** weapon finishes, **94** gloves, **11,938** stickers and **143** charms using real CS2 econ icons from `pak01_dir.vpk`, a 7-slot CT/T Loadout board with 1-click **Hold** swapper, and `CS2L1:` share code copy/paste. |
+| **Clips** | Visual animation clip browser covering **2,589** third-person & viewmodel clips by category, with 1-click load and **Append to NLA** chaining. |
+| **Live FX** | Real looping 12-frame EEVEE animated previews for all 35 weapon combat VFX profiles, 5 utility grenades, and 6 dynamic weather presets. |
+| **World Props** | Instant search across **13,000+** in-game CS2 props by theme or map with lazy 3D previews, binary `.blend` caching, automatic instancing and **Link Cache** mode. |
+| **Looks & HDRIs** | Visual picker for 9 Cycles/EEVEE Studio lighting setups, saved custom studio looks, and 31 real CS2 HDRIs (plus your own `.exr`/`.hdr` folder). |
+| **Map Radar** | Clickable CS2 overhead radar with callout pins, camera & agent markers, **Upper / Lower** multi-level switching (`de_nuke`, `de_vertigo`, `de_train`, `ar_baggage`), click-to-teleport and **Shift+Drag** box cropping. |
 
 ## Quick start
 
@@ -80,10 +117,9 @@ Import any CT or T agent with a 71-control full-body rig (or first-person viewmo
    online access must be allowed under **Preferences > System**.
 4. Press **Read Game Files**. The first time it reads the game's catalogue and finishes, which takes about half a minute.
    After that, opening a saved file fills the lists and matches them to the agent in it.
-5. Choose an agent and press **Import Agent** (or **Import First-Person**), then **Hold Weapon**, **Apply Finish**, **Load Clip** and **Add Pose Controls**.
+5. Switch between **Char**, **Anim**, **FX**, and **World** (or open **Browse Assets** right from the top strip) to build your loadout, pose or chain clips, drop in FX, and stage a CS2 map or studio.
 
-The tab is split into **Agent**, **Weapon** *(with `!gen`, Part Controls & Holster on Agent)*, **Loadouts** *(saved presets)*, **Stickers**, **Attachments** *(with Slab Sticker & Agent Patch)*, **Gloves**, **Animation**, **POV Camera** *(first-person)*, **Pose Controls**, **FX** *(Combat VFX, Utility Grenades, Weather & Live FX Browser)*, **Props** *(Utility Props & 13,000+ World Prop Browser)*, **Map** *(with Cropping & Live View)*, **Studio** and **Tools**.
-Collapsed section headers show what is in them, such as the held weapon and its finish, and the top of the tab says
+Collapsed section headers show what is active (held weapon, finish, clip, map, weather), and the top of the tab says
 what to do next. A failed step stays at the top with **Open Log Folder** until the next step works.
 
 The game is found through Steam. If it is somewhere unusual, set **Game Folder** in the add-on preferences.
@@ -94,23 +130,23 @@ The game is found through Steam. If it is somewhere unusual, set **Game Folder**
 | Read Game Files | about 30 s, then instant |
 | Import an agent, hold a weapon or load a clip | a few seconds each, then from the cache |
 | Apply a finish | about 10 s, then from the cache |
-| Add a map | 3 to 5 minutes and about 1 GB, then seconds |
+| Add a map (official or Workshop) | 3 to 5 minutes and about 1 GB, then seconds |
 
 ## Features
 
-- **Agents & first-person arms.** All 80 third-person agents (with **Auto-Add Pose Controls** enabled by default, authentic `F_CLOTH_SHADING` cloth/skin materials, and translucent tinted glass for visors, aviator sunglasses and spectacles) plus first-person viewmodel arms with agent sleeves, custom gloves, a calibrated Source 2 POV camera, and a 52-control first-person IK/FK + finger pose rig.
-- **Weapons, part controls & props.** Every weapon and knife (held, standalone, or stacked on **Back / Hip / Belt** holsters) with non-destructive **Part Controls** for magazines, bolts, slides, triggers, silencers and knife blades; all 143 charms (with surface-aligned `KeychainMarkup` mounts including pistol rear slides, live **Pattern `0–100000`** recoloring, live gravity hang & pendulum **Physics** with keyframe baking, and Sticker Slab charms displaying real wrapped stickers inside), native dot-matrix StatTrak LEDs, engraved Name Tags, Dual Berettas left-hand tracking, **Agent Patches**, and standalone **Props** (C4 with live `7355608` LED readout, grenades, defuse kit, handheld defuser with live cables & **Defuse Pose**, Zeus x27 and all 6 CS2 chicken props).
-- **Render-time shader fidelity.** Real pearlescence for Printstream and anodized Doppler/Gamma Doppler finishes, glitter micro-flake / holo / foil / lenticular sticker shaders across 11,918 kits, cloth sheen and anisotropic gloss for gloves, `!gen` / `!gengl` code paste & copy, and complete **Loadout Presets** capturing the full agent + weapon + attachments + patches setup.
-- **Animation clips & NLA chaining.** Every third-person and viewmodel game clip with a visual Clip Browser, **Append to NLA** clip chaining with smooth crossfades, and an **In-Place** horizontal root-motion lock.
+- **Visual Asset & Loadout Browser + `CS2L1:` Share Codes.** Browse every agent, weapon, skin, glove, sticker and charm visually with real CS2 econ icons (`100%` match coverage), swap between a 7-slot CT/T loadout board in one click (automatically holstering/swapping held weapons), paste or copy `CS2L1:` community loadout codes, or paste `steam://` inspect links and `!gen` / `G2:` / `!gens` codes directly in **Inspect Link / !gen**.
+- **Agents, permanent glove fit & first-person arms.** All 80 third-person agents (with **Auto-Add Pose Controls**, Source 2 native LBS skinning, always-on twist bones, authentic `F_CLOTH_SHADING` cloth/skin shaders, and translucent tinted glass for visors, aviator sunglasses and spectacles), exact glove cuff/forearm fitting across all 8 glove families and 94 finishes (zero wrist spikes, zero sleeve collapse, pristine watches and bracelets on bare-wrist agents), plus first-person viewmodel arms with agent sleeves, calibrated Source 2 POV camera, and a 52-control pose rig.
+- **Weapons, part controls, charms & utility props.** Every weapon and knife (held, standalone, or stacked on **Back / Hip / Belt** holsters) with non-destructive **Part Controls** for magazines, bolts, slides, triggers, silencers and knife blades; all 143 charms (surface-aligned `KeychainMarkup` mounts including pistol rear slides, live **Pattern `0–100000`** recoloring, live gravity hang & pendulum **Physics** with keyframe baking, and **Sticker Slab** charms displaying real wrapped stickers inside), native dot-matrix StatTrak LEDs, engraved Name Tags, Dual Berettas left-hand tracking, **Agent Patches**, and standalone **Props** (C4 with live `7355608` LED readout, grenades, defuse kit, handheld defuser with live Spline IK cables & **Defuse Pose**, Zeus x27 and all 6 CS2 chicken props).
+- **Render-time shader fidelity.** VRF-matched pearlescence for Printstream and anodized Doppler/Gamma Doppler finishes, 2-layer glitter micro-flake / holo / foil / lenticular sticker shaders across 11,938 kits, cloth sheen and anisotropic gloss for gloves, and complete **Loadout Presets** capturing the full agent + weapon + attachments + holsters + patches setup.
+- **Animation clips & NLA chaining.** Every third-person and viewmodel game clip (**2,589** total) with a visual **Clip Browser**, **Append to NLA** clip chaining with smooth crossfades, and an **In-Place** horizontal root-motion lock.
 - **Full-body & first-person pose controls.** 71 controls on third-person agents (root, pelvis, spine, neck, head, IK/FK arms and legs, 38 finger curls, clamped eye tracking with **Eye Target Locked to World** and **Eye Blink**, weapon/hand follow switches) and 52 controls on first-person arms, both with **Rig Mode / Clip Mode** pose capture.
-- **Weapon Combat VFX, Utility FX & Weather System.** Game-accurate firing FX across all 35 CS2 firearms (parsed from `weapons.vdata_c`) with real CS2 `.vtex_c` muzzle flashes, tracers, AWP vapor wisps, shotgun spreads, continuous Zeus x27 arcs, barrel smoke, synced fire light, and 8 real 3D PBR shell casings (in both **Freeze Frame** and **Animated Burst** modes); 5 **Utility Grenade FX** (Volumetric & Sprite-Cloud Smoke Grenades with Neutral / CT / T tints, Molotov, blue-base CT Incendiary, HE Blast, and Flashbang); 6 Geometry-Nodes & Volumetric **Weather** presets (`Rain`, `Heavy Storm`, `Snowfall`, `Blizzard`, `Atmospheric Fog`, `Embers`) with live wind, rain ground splashes, and auto-wetness linking to Live Maps; a unified **Live FX Browser** popout playing real 12-frame animated EEVEE contact-sheet strips on a pure-black gridless stage; and shared binary `.blend` asset pooling + zero-rebuild live sliders (< 0.5 ms updates) across Cycles and EEVEE.
-- **Full CS2 World Prop Browser (13,000+ in-game props).** Indexes all 13,000+ CS2 world props across `pak01_dir.vpk` and map-exclusive packages (such as `ar_pool_day.vpk`) by theme and map, filters in under 10 ms, renders lazy 3D EEVEE previews on a pure-black gridless stage with a persistent warm background worker + smart neighbor prefetch, pre-bakes props into floor-zeroed binary `.blend` caches (~8 ms reload), automatically instances repeated placements in-scene (~0.4 ms/prop with shared VRAM), and offers an optional **Link Cache** toggle for lightweight custom-map scenes.
-- **Maps, live environments, hybrid lightmaps, cropping, studio & HDRIs.** Game maps with real HDR `.exr` skyboxes, calibrated lights, indoor cubemap probes, **Toggleable Hybrid Map Lightmaps** (CS2 `irradiance` + `directional_irradiance` + live Sun), **Live Environment** controls (Time of Day presets, synced Sun/sky rotation, real CS2 Distance Fog, animated `prop_dynamic` fans/flags/cloth, live Wetness & Puddles, and 3–4 s **Map Environment Only** mode), non-destructive **Crop Around View**, **Live View** real-time distance streaming, **Crop to Location**, spawn/bombsite/callout **Teleport**, **HLAE & SourceMVM camera path import**, plus a full **Studio & HDRI** suite with 9 lighting presets, 4 backdrop modes (including Cycles + EEVEE reflective floor & shadow catcher), 5 camera framings with DoF, saved custom studio looks, 31 CS2 HDRIs + custom `.exr`/`.hdr` folder support, and a visual **Look & HDRI Browser** popout.
+- **Weapon Combat VFX, Utility FX & Dynamic Weather.** Game-accurate firing FX across all 35 CS2 firearms (parsed from `weapons.vdata_c`) with real CS2 `.vtex_c` muzzle flashes, tracers, AWP vapor wisps, shotgun spreads, continuous Zeus x27 arcs, barrel smoke, synced fire light, and 8 real 3D PBR shell casings (**Freeze Frame** and **Animated Burst**); 5 **Utility Grenade FX** (Volumetric & Sprite-Cloud **Agent-Reactive Smoke Grenades** that dynamically carve a silhouette cutout around posed agents, **Grounded Molotovs** & blue-base CT Incendiaries anchored at `Z = 0`, HE Blast, and Flashbang); 6 Geometry-Nodes & Volumetric **Weather** presets (CS2 `de_train`-style `Rain` with ground splash rings, `Heavy Storm`, `Snowfall`, `Blizzard`, `Atmospheric Fog`, `Embers`) plus live non-destructive **Character & Weapon Surface Weather Shaders** (beaded water droplets & wet sheen + top-surface `N.z` snow dusting, exact pass-through at `0`); a unified **Live FX Browser** playing real 12-frame EEVEE animated strips; and binary `.blend` asset pooling + zero-rebuild live sliders (< 0.5 ms).
+- **Full CS2 World Prop Browser (13,000+ in-game props).** Indexes all 13,000+ CS2 world props across `pak01_dir.vpk` and map-exclusive packages (`ar_pool_day.vpk`, etc.) by theme and map, filters in under 10 ms, renders lazy 3D EEVEE previews on a pure-black gridless stage with a warm background worker, pre-bakes props into floor-zeroed binary `.blend` caches (~8 ms reload), auto-instances repeated placements (~0.4 ms/prop with shared VRAM), and supports **Link Cache** mode.
+- **Official & Workshop maps, radar minimap, VRF map shaders & studio.** Build any official CS2 map or subscribed **Steam Workshop** map (automatically scanning `workshop/content/730` including nested VPK skyboxes & custom VMATs) with calibrated CS2 tonemap exposure & EEVEE/Cycles indirect sky balance, `csgo_environment_blend` multi-layer terrain blending (`_TEXCOORD_4`), VRF `csgo_water_fancy` canal water, `csgo_glass` Fresnel & opaque parallax windows, passive snow glint sparkles, hard-edge/degenerate normal repair, **Toggleable Hybrid Map Lightmaps**, **Live Environment** controls (Time of Day, synced Sun/sky rotation, real CS2 Distance Fog, animated `prop_dynamic` fans/flags/cloth, live Wetness & Puddles, **Per-Lamp Mute / Solo / Dim** controls, and 3–4 s **Map Environment Only** mode), **Clickable Radar Minimap** with click-to-teleport & drag-box cropping, **Crop Around View**, **Live View** streaming, **HLAE & SourceMVM camera path import**, plus a full **Studio & HDRI** suite (9 presets, 4 Cycles/EEVEE backdrops, 5 camera framings with DoF, custom saved looks, 31 CS2 HDRIs + custom `.exr`/`.hdr` folder).
 
 ### Agents, clips and NLA chaining
 
-Press **Read Game Files**, choose an agent and press **Import Agent**. With the agent selected,
-search for a clip and press **Load Clip** (or open **Browse Clips** to preview clips visually by category).
+Press **Read Game Files**, choose an agent in **Char** (or pick visually in **Browse Assets**) and press **Import Agent**. In **Anim**, search for a clip and press **Load Clip** (or open **Browse Clips** to preview clips visually by category).
 
 **Hold Weapon** puts the chosen weapon on the agent's weapon bone and automatically loads its matching idle clip so it sits in the hands. A clip made for the held weapon also moves its parts: slides, bolts, magazines and knife blades. **Append to NLA** chains multiple clips end-to-end on Blender's NLA stack with configurable **Blend Frames** crossfades (syncing weapon-part clips too), and **In-Place** locks horizontal pelvis movement so run/walk loops stay centered on a turntable while keeping vertical bob and stride intact.
 
@@ -122,11 +158,11 @@ In **Agent**, press **Import First-Person** to bring in the game's viewmodel arm
 
 ![First-person arms with Sport Gloves | Vice and AK-47 | Inheritance](docs/fp-pov.png)
 
-### Finishes, gloves, stickers and `!gen` loadouts
+### Finishes, gloves, stickers, Inspect Links & `CS2L1:` loadouts
 
 - **Finishes & Gloves:** 1,384 weapon/knife finishes (with searchable Doppler `(Ruby)`, `(Sapphire)`, `(Black Pearl)`, `(Emerald)` and `(Phase 1–4)` labels) and all 94 glove finishes are built from the game's own pattern, wear, grime and normal textures with matching pattern seeds (Case Hardened, Fade, etc.). Older finishes automatically switch the weapon to its legacy body.
-- **Stickers:** Pick a slot (1–5), search across all 11,918 stickers and press **Apply Sticker**. Stickers are layered live in the shader on native weapon UVs so **Scrape**, **Offset X/Y**, **Scale** and **Rotation** update immediately and survive finish swaps and save/reopen.
-- **Weapon `!gen` & Loadout Presets:** Paste codes or links from `cs-gencodes.com`, `skinweb.io` (`G2:...`), `cs2inspects.com` (`!g` / `!gens` / `!i`), or `steam://rungame/730/.../+csgo_econ_action_preview` right inside **Weapon** and press **Apply !gen** (or **Import Standalone** / **Holster !gen** to place a `!gen` weapon directly in the scene or onto **Back / Hip / Belt** without changing your agent's pose) to import the weapon and apply its finish, wear, seed, all 5 custom-placed stickers (including 5-slot suppressor and legacy anchors), charm (with wrapped Sticker Slab sticker at its exact model position), StatTrak, name tag, or gloves in one click. Use **Copy !gen** to export the active weapon, and **Loadouts** to **Save / Load** full named loadout presets (including stacked holstered weapons with their finishes, stickers, charms and moved positions).
+- **Stickers:** Pick a slot (1–5), search across all 11,938 stickers (or browse visually in **Browse Assets**) and press **Apply Sticker**. Stickers are layered live in the shader on native weapon UVs so **Scrape**, **Offset X/Y**, **Scale** and **Rotation** update immediately and survive finish swaps, surface weather, and save/reopen.
+- **Inspect Link / `!gen` & `CS2L1:` Share Codes:** Paste `steam://rungame/730/.../+csgo_econ_action_preview` inspect links, codes from `cs-gencodes.com`, `skinweb.io` (`G2:...`), `cs2inspects.com` (`!g` / `!gens` / `!i`), or `CS2L1:` full-agent share codes right inside **Weapon** and press **Apply Link / !gen** (or **Import Standalone** / **Holster !gen**). Use **Copy Share Code** / **Paste Share Code** in **Loadouts** or the **Visual Asset Browser** to share complete agent + weapons + finishes + stickers + charms + gloves + patches loadouts as a single short string.
 
 <table>
   <tr>
@@ -139,10 +175,10 @@ In **Agent**, press **Import First-Person** to bring in the game's viewmodel arm
 
 Open **Attachments** on any held, first-person or standalone weapon:
 
-- **Charms:** hang any of the 143 CS2 charms on the weapon's real keychain point with live **Pattern (`0–100000`)** recoloring, **Offset X/Y/Z**, **Scale**, and live gravity + pendulum **Physics** (**Bake Physics** / **Reset Hang**) — and when using a **Sticker Slab**, pick any CS2 sticker with the **Slab Sticker** selector (or import it automatically from `!gen`/`!gens`/`steam://`) to render it inside the case.
+- **Charms:** hang any of the 143 CS2 charms on the weapon's real keychain point (including pistol rear slides) with live **Pattern (`0–100000`)** recoloring, **Offset X/Y/Z**, **Scale**, and live gravity + pendulum **Physics** (**Bake Physics** / **Reset Hang**) — and when using a **Sticker Slab**, pick any CS2 sticker with the **Slab Sticker** selector (or import it automatically from inspect links/`!gen`) to render it inside the case.
 - **StatTrak:** mount the game's real StatTrak module with its native glowing `0–999,999` dot-matrix LED display.
 - **Name Tag:** mount the game's plaque with live engraved custom text (up to 20 characters).
-- **Stackable Holstered Weapons (in Weapon):** hang or move customized weapons onto a third-person agent's real **Back**, **Hip** or **Belt** holster points, stack multiple weapons per slot, click any holstered weapon to move it or edit its finish/`!gen`/stickers/charms, and save the full stack inside **Loadouts** presets.
+- **Stackable Holstered Weapons (in Weapon):** hang or move customized weapons onto a third-person agent's real **Back**, **Hip** or **Belt** holster points, stack multiple weapons per slot, click any holstered weapon to move it or swap it into the hands in one click via the Loadout board, and save the full stack inside **Loadouts** presets or `CS2L1:` share codes.
 - **Dual Berettas:** the left pistol automatically tracks the agent's left hand across clips.
 
 <table>
@@ -159,7 +195,7 @@ Open **Attachments** on any held, first-person or standalone weapon:
 - **Body & limbs:** root, pelvis, spine, neck, head, arm and leg FK/IK controls with calibrated elbow and knee poles, and toe controls. Each limb has a 0 to 1 switch with seamless **IK** and **FK** snapping.
 - **Fingers & eyes:** 38 per-finger curl controls, an eye-aim target (`CTL_eye_target`) with anatomically clamped eyeball tracking, and an **Eye Blink** slider on agents with eye geometry.
 - **Rig Mode / Clip Mode:** loading a clip or appending to NLA enters **Clip Mode** so game clips play untouched on the raw skeleton; switching to **Rig Mode** captures the current clip or NLA frame onto the controls so you can pose on top of it.
-- **Follow switches & twists:** **Weapon Follows Right Hand** and **Left Hand Follows Weapon**, plus always-on forearm/wrist twist distribution.
+- **Follow switches & twists:** **Weapon Follows Right Hand** and **Left Hand Follows Weapon**, plus always-on forearm/wrist twist distribution and Source 2 native LBS skinning.
 
 **Select Controls** selects all `CTL_` bones in Pose Mode, and **Remove Pose Controls** restores the agent's original skeleton and eyeball weights cleanly.
 
@@ -170,28 +206,28 @@ Open **Attachments** on any held, first-person or standalone weapon:
   </tr>
 </table>
 
-### Maps, live environments, hybrid lightmaps, teleport & campaths
+### Maps, radar, VRF shaders, live environments & studio
 
-Choose a map and press **Add Map** (3–5 minutes and ~1 GB the first time, seconds after), or press **Add Map Environment** to drop just the map's real HDR `.exr` skybox, calibrated sun, interior lights, distance fog, 4 indoor cubemap probes and teleport spots in ~3–4 seconds with zero geometry build.
+Switch to **World**, filter **All / Official / Workshop**, choose a map and press **Add Map** (3–5 minutes and ~1 GB the first time, seconds after), or press **Add Map Environment** to drop just the map's real HDR `.exr` skybox, calibrated sun, exposure, interior lights, distance fog, 4 indoor cubemap probes and teleport spots in ~3–4 seconds with zero geometry build.
 
-- **Toggleable Hybrid Lightmaps:** Toggle **Baked Lightmaps** live on linked maps in Cycles and EEVEE (using CS2's real `irradiance` + `directional_irradiance` normal-aware shading + contact AO paired with Blender's live Sun so agents still cast crisp shadows), upgrade older cached maps in place in ~10 seconds, or flip **Off** for untouched custom lighting.
-- **Live Environment Controls:** Switch 1-click **Time of Day** presets (`Default`, `Golden Hour`, `Overcast`, `Night`), rotate **Sun Azimuth** in sync with the HDR sky, toggle real CS2 **Distance Fog** (`env_gradient_fog` / `env_cubemap_fog`), dial live **Wetness & Puddles** right through linked map materials, and toggle or scale speed (`0.1x–4.0x`) on real animated `prop_dynamic` fans, flags, cloth, vents and seagulls.
-- **Cropping, Teleport & Map Cameras:** Use **Crop Around View**, **Live View** real-time distance streaming (works in Walk/Fly mode and Camera View), **Crop to Location**, and **Teleport** to any CT/T/deathmatch spawn, bombsite, map camera or callout.
-- **Camera Paths:** **Import Camera Path** imports HLAE `.xml`/`.bvh` and SourceMVM `.campath.json` camera paths keyframed at the scene's FPS with matching Source Hor+ FOV.
-- **Studio & CS2 HDRIs:** open **Studio** (or the visual **Browse Looks & HDRIs** popout) to light any scene with 31 real CS2 HDRIs (21 skies, 9 hidden inspect/interior/sunset EXRs, `ar_pool_day`, plus your own custom `.exr`/`.hdr` folder) with live **Strength**, **Rotation**, **Kelvin Temperature**, and **Camera Background** (`HDRI`, `Blurred`, `Solid`, `Transparent`), or build a 1-click **Studio** with 9 presets (`Studio`, `Dark`, `Rim`, `Inspect`, `Showcase`, `Esports`, `Neon`, `Warm`, `High Key`), 4 backdrops (`Seamless Bowl`, `Reflective Floor`, `Shadow Catcher`, `Solid`), 5 camera framings with optional DoF, turntable, and reusable saved presets — matched across Cycles and EEVEE.
+- **VRF Map Shaders & Calibrated Exposure:** Automatically extracts `csgo_environment_blend` multi-layer terrain blends (`_TEXCOORD_4`), `csgo_water_fancy` reflective water, `csgo_glass` Fresnel glass & opaque parallax windows, passive snow glint sparkles, per-material tints/UV2s, calibrated tonemap exposure, and Cycles/EEVEE indirect sky balance — plus hard-edge & degenerate-face normal repair and in-place library upgrades.
+- **Toggleable Hybrid Lightmaps & Per-Lamp Controls:** Toggle **Baked Lightmaps** live on linked maps in Cycles and EEVEE (pairing CS2's `irradiance` + `directional_irradiance` + contact AO with Blender's live Sun), and select any map lamp in the viewport to **Mute**, **Solo**, or **Dim (`0–400%`)** individual fixtures live without editing the linked `.blend`.
+- **Clickable Radar Minimap, Cropping & Teleport:** Open **Radar Minimap** to inspect real CS2 overhead maps (with **Upper / Lower** level toggling on multi-floor maps), click anywhere to teleport the camera or agent straight onto the walkable floor, or **Shift+Drag** a box to crop the map instantly — alongside **Crop Around View**, **Live View** real-time streaming, **Crop to Location**, and **HLAE / SourceMVM camera path import**.
+- **Live Environment Controls:** Switch 1-click **Time of Day** presets (`Default`, `Golden Hour`, `Overcast`, `Night`), rotate **Sun Azimuth** in sync with the HDR sky, toggle real CS2 **Distance Fog**, dial live **Wetness & Puddles**, and control speed (`0.1x–4.0x`) on animated `prop_dynamic` fans, flags, cloth, vents and seagulls.
+- **Studio & CS2 HDRIs:** open **Studio** (or **Browse Looks & HDRIs**) to light any scene with 31 real CS2 HDRIs (plus your own custom `.exr`/`.hdr` folder) with live **Strength**, **Rotation**, **Kelvin Temperature**, and **Camera Background** (`HDRI`, `Blurred`, `Solid`, `Transparent`), or build a 1-click **Studio** with 9 presets, 4 Cycles/EEVEE backdrops (`Seamless Bowl`, `Reflective Floor`, `Shadow Catcher`, `Solid`), 5 camera framings with DoF, turntable, and saved custom presets.
 
 <table>
   <tr>
     <td width="50%"><img src="docs/live-maps-golden-fog.png" alt="Dust II in Golden Hour preset with real CS2 distance fog"></td>
-    <td width="50%"><img src="docs/hdri-night.png" alt="Standalone AK-47 | Bloodsport lit by the Rain Night CS2 HDRI"></td>
+    <td width="50%"><img src="docs/hdri-night.png" alt="Standalone AK-47 Bloodsport lit by the Rain Night CS2 HDRI"></td>
   </tr>
 </table>
 
 ### Combat VFX, Utility FX, Weather & World Props
 
-- **Combat VFX (`FX` section):** select any held, first-person, or standalone firearm and apply muzzle flash, fire light, real 3D tumbling shell casings, tracers/pellet spread/AWP vapor/Zeus arc, and barrel smoke in **Freeze Frame** (hero stills) or **Animated Burst** (keyframed fire sequences with **Sync to Fire Clip**). Adjust **Intensity**, **Scale**, **Shot Phase**, and presets live without rebuilding scene geometry.
-- **Utility Grenades & Weather (`FX` section):** drop Volumetric or CS2 Sprite-Cloud **Smoke Grenades** (Neutral, CT Blue, T Amber), **Molotovs**, **Incendiaries**, **HE Explosions**, and **Flashbangs** at the 3D cursor, or enable **Rain**, **Heavy Storm**, **Snowfall**, **Blizzard**, **Atmospheric Fog**, and **Floating Embers** with live Geometry Nodes wind/density/bounds controls and automatic **Live Map Wetness** integration. Open **Browse Live FX** to preview weapon presets, firearms, utilities, and weather as real looping 12-frame EEVEE animations.
-- **CS2 World Prop Browser (`Props` section):** open **Browse World Props** to search 13,000+ in-game CS2 props by theme or map with live 3D previews and **Import at Cursor** / **Snap Floor** / **Link Cache** toggles. Previously previewed or placed props load from native binary `.blend` caches in milliseconds and auto-instance repeated objects cleanly with zero orphan datablocks on removal.
+- **Combat VFX (`FX` tab):** select any held, first-person, or standalone firearm and apply muzzle flash, fire light, real 3D tumbling shell casings, tracers/pellet spread/AWP vapor/Zeus arc, and barrel smoke in **Freeze Frame** (hero stills) or **Animated Burst** (keyframed fire sequences with **Sync to Fire Clip**). Adjust **Intensity**, **Scale**, **Shot Phase**, and presets live without rebuilding scene geometry.
+- **Utility Grenades, Weather & Surface Shaders (`FX` tab):** drop Volumetric or CS2 Sprite-Cloud **Agent-Reactive Smoke Grenades** (Neutral, CT Blue, T Amber — tracking posed pelvis bones in world space), **Grounded Molotovs**, **CT Incendiaries**, **HE Explosions**, and **Flashbangs**, or enable **Rain** (`de_train` streaks + splash rings), **Heavy Storm**, **Snowfall**, **Blizzard**, **Atmospheric Fog**, and **Floating Embers** with live **Affect Agents & Weapons** surface rain droplets and snow dusting shaders. Open **Browse Live FX** to preview every preset as real looping 12-frame EEVEE animations.
+- **CS2 World Prop Browser (`World` tab):** open **Browse World Props** to search 13,000+ in-game CS2 props by theme or map with live 3D previews and **Import at Cursor** / **Snap Floor** / **Link Cache** toggles. Cached props load from binary `.blend` libraries in milliseconds and auto-instance repeated objects cleanly with zero orphan datablocks on removal.
 
 ### Cache, updates and logs
 
@@ -202,7 +238,7 @@ Choose a map and press **Add Map** (3–5 minutes and ~1 GB the first time, seco
 ## Compatibility
 
 - Blender 5.3 or newer, Windows x64.
-- Counter-Strike 2 installed through Steam.
+- Counter-Strike 2 installed through Steam (official maps + subscribed Steam Workshop maps).
 - Source2Viewer-CLI 21.2 is pinned and verified by SHA-256 on download (or set a custom path in Preferences / `CS2RIG_S2V_CLI`).
 
 **Sharing .blend files.** Applied finishes are packed into the `.blend`, and a map copied in (**Link to Map File** unticked) is stored in it. Sending such a file passes on Valve's assets with it; share renders, or files with linked maps and no finish.
@@ -220,11 +256,11 @@ Include the CS2 Rigs version, what you chose and pressed, and `cs2-rigs.log` (**
 
 ## Development
 
-`cs2_rigs/core` has no Blender imports and is covered by 837 unit tests in `tests/` (plus 4 formal TLA+ state models in `specs/`):
+`cs2_rigs/core` has no Blender imports and is covered by 927 unit tests in `tests/` (plus 4 formal TLA+ state models in `specs/`):
 
     .venv\Scripts\python -m pytest -q tests
 
-Headless Blender checks live in `tools/` (`panel_check.py`, `rig_check.py`, `fp_rig_check.py`, `eyes_check.py`, `shader_check.py`, `parts_props_check.py`, `glove_check.py`, `studio_v090_check.py`, `combat_vfx_check.py`, `world_fx_check.py`, `world_props_check.py`, `fx_preview_check.py`, `mapcrop_check.py`, `livemaps_check.py`, `lightmaps_check.py`, `mapbuild_live_check.py`, `weapon_check.py`, `reopen_check.py`, `map_check.py`, `smoke_blender.py`). Build the extension zip with:
+Headless Blender checks live in `tools/` (`panel_check.py`, `rig_check.py`, `fp_rig_check.py`, `eyes_check.py`, `shader_check.py`, `parts_props_check.py`, `glove_check.py`, `studio_v090_check.py`, `combat_vfx_check.py`, `world_fx_check.py`, `world_props_check.py`, `fx_preview_check.py`, `mapcrop_check.py`, `livemaps_check.py`, `lightmaps_check.py`, `mapbuild_live_check.py`, `mapshaders_check.py`, `weapon_check.py`, `reopen_check.py`, `map_check.py`, `smoke_blender.py`). Build the extension zip with:
 
     blender --command extension build --source-dir cs2_rigs --output-dir dist
 
