@@ -468,6 +468,10 @@ class PropBrowser:
 
         try:
             img = bpy.data.images.load(str(thumb_path), check_existing=False)
+            try:
+                img.colorspace_settings.name = "Non-Color"
+            except (TypeError, ValueError):
+                pass
             img[_PREVIEW_IMG_PROP] = True
             tex = gpu.texture.from_image(img)
             self._thumb_images[tname] = img

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import bpy
 
-from . import attachments, gloves, importer, paint, patches, stickers
+from . import attachments, gloves, importer, paint, patches, rig as rig_mod, stickers
 from .core import catalog as catalog_mod
 from .core import cs2inspects as cs2inspects_mod
 from .core import gloves as gloves_mod
@@ -599,6 +599,9 @@ def apply_preset(context: bpy.types.Context, session: Session, preset: loadouts_
     rig = importer.find_character_rig(context)
     if preset.agent and rig is None:
         rig = importer.import_agent(context, session, session.agent(preset.agent))
+        wm = getattr(context, "window_manager", None)
+        if wm is not None and bool(getattr(wm, "cs2rig_auto_rig", True)):
+            rig_mod.build(rig)
     elif preset.agent and rig is not None:
         current = str(rig.get(importer.AGENT_KEY_PROP, ""))
         if current and current != preset.agent:

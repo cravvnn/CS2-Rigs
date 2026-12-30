@@ -36,6 +36,7 @@ from . import (
     loadouts,
     paint,
     props as props_rt,
+    rig as rig_mod,
     session,
     stickers,
     studio_browser,
@@ -702,6 +703,8 @@ class AssetBrowser:
     focus: int = 0
     shown: ab.AssetItem | None = None
     selected_slot: int = -1
+    return_to_loadout: bool = False
+    return_slot_id: str = ""
     loadout_slots: list[ab.LoadoutSlot] = field(default_factory=ab.default_loadout_slots)
     preset_items: list[ab.AssetItem] = field(default_factory=list)
     message: str = ""
@@ -925,6 +928,11 @@ class AssetBrowser:
 
         try:
             img = bpy.data.images.load(str(png_path), check_existing=False)
+            # POST_PIXEL draws directly in display sRGB; bypass sRGB->Linear decoding to avoid double-gamma darkening.
+            try:
+                img.colorspace_settings.name = "Non-Color"
+            except (TypeError, ValueError):
+                pass
             img[_ICON_IMG_PROP] = True
             tex = gpu.texture.from_image(img)
             self._icon_images[key] = img
@@ -1606,8 +1614,9 @@ def _draw_footer(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) 
 def _sync_n_panel(context: bpy.types.Context) -> None:
     """Sync the N-panel controls to scene changes performed inside the asset browser."""
     try:
-        from . import _sync_to_scene
+        from . import _fill_clips, _sync_to_scene
 
+        _fill_clips(context)
         _sync_to_scene(context)
     except Exception:
         log_mod.logger.debug("asset browser N-panel sync skipped", exc_info=True)
@@ -1622,6 +1631,22 @@ def _sync_n_panel(context: bpy.types.Context) -> None:
                     area.tag_redraw()
     except Exception:
         pass
+
+
+def _finish_slot_pick(context: bpy.types.Context, b: AssetBrowser, default_slot_id: str) -> None:
+    """Refresh scene state and auto-return to Loadout when picking for a Loadout slot."""
+    if b.return_to_loadout:
+        slot_id = b.return_slot_id or default_slot_id
+        b.return_to_loadout = False
+        b.return_slot_id = ""
+        b.loadout_mode = "active"
+        b.switch_tab(ab.TAB_LOADOUT, reset_query=True)
+        b.refresh_scene_state(context)
+        idx = next((i for i, sl in enumerate(b.loadout_slots) if sl.slot_id == slot_id), 0)
+        b.selected_slot = idx if b.loadout_slots else -1
+    else:
+        b.refresh_scene_state(context)
+    _sync_n_panel(context)
 
 
 def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
@@ -1646,6 +1671,8 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
                 if target_tab:
                     if target_tab == ab.TAB_WEAPONS and sl.slot_id == "held" and sl.occupied:
                         b.skins_mode = True
+                    b.return_to_loadout = True
+                    b.return_slot_id = sl.slot_id
                     b.switch_tab(target_tab, reset_query=True)
                     return True
             pname = _auto_preset_name(context, sess)
@@ -1676,9 +1703,17 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
         if b.tab == ab.TAB_AGENTS:
             agent_key = str(pl.get("agent_key", ""))
             agent = sess.agent(agent_key)
-            importer.import_agent(context, sess, agent)
+            armature = importer.import_agent(context, sess, agent)
+            wm = getattr(context, "window_manager", None)
+            if wm is not None and bool(getattr(wm, "cs2rig_auto_rig", True)):
+                rig_mod.build(armature)
             b.message = f"Imported agent: {item.title}"
+            b.return_to_loadout = False
+            b.return_slot_id = ""
+            b.loadout_mode = "active"
+            b.switch_tab(ab.TAB_LOADOUT, reset_query=True)
             b.refresh_scene_state(context)
+            b.selected_slot = 0
             _sync_n_panel(context)
             return True
 
@@ -1703,18 +1738,15 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
                 seed_val = max(0, min(int(b.seed), loadouts_core.SEED_MAX))
                 paint.apply_skin(context, sess, target, kit, float(b.wear), seed_val)
                 b.message = f"Applied {item.title} (wear {b.wear:.2f}, seed {seed_val})"
-                b.refresh_scene_state(context)
-                _sync_n_panel(context)
-                return True
-            rig = importer.find_character_rig(context)
-            if rig is not None:
-                importer.attach_weapon(context, sess, rig, weapon)
-                b.message = f"Agent is now holding {item.title}"
             else:
-                importer.import_weapon(context, sess, weapon)
-                b.message = f"Imported standalone {item.title}"
-            b.refresh_scene_state(context)
-            _sync_n_panel(context)
+                rig = importer.find_character_rig(context)
+                if rig is not None:
+                    importer.attach_weapon(context, sess, rig, weapon)
+                    b.message = f"Agent is now holding {item.title}"
+                else:
+                    importer.import_weapon(context, sess, weapon)
+                    b.message = f"Imported standalone {item.title}"
+            _finish_slot_pick(context, b, "held")
             return True
 
         if b.tab == ab.TAB_GLOVES:
@@ -1729,8 +1761,7 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
             seed_val = max(0, min(int(b.seed), loadouts_core.SEED_MAX))
             gloves.apply_gloves(context, sess, rig, kit, float(b.wear), seed_val)
             b.message = f"Equipped {item.subtitle} | {item.title}"
-            b.refresh_scene_state(context)
-            _sync_n_panel(context)
+            _finish_slot_pick(context, b, "gloves")
             return True
 
         if b.tab == ab.TAB_STICKERS:
@@ -1832,8 +1863,7 @@ def _run_secondary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
             hslot = str(pl.get("holster_slot", ab.natural_holster_slot(wkey)))
             attachments.holster_weapon_root(sess, context, agent, weapon, hslot, replace=False)
             b.message = f"Holstered {item.title} ({hslot})"
-            b.refresh_scene_state(context)
-            _sync_n_panel(context)
+            _finish_slot_pick(context, b, f"holster_{hslot}")
             return True
 
         if b.tab == ab.TAB_GLOVES:
@@ -2140,6 +2170,8 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
                 close_browser()
                 return {"CANCELLED"}
             if kind == "tab" and 0 <= index < len(ab.TABS):
+                browser.return_to_loadout = False
+                browser.return_slot_id = ""
                 browser.switch_tab(ab.TABS[index], reset_query=False)
                 if browser.tab == ab.TAB_LOADOUT:
                     browser.refresh_scene_state(context)
@@ -2256,6 +2288,8 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
                     if target_tab:
                         if target_tab == ab.TAB_WEAPONS:
                             browser.skins_mode = importer.find_character_rig(context) is not None
+                        browser.return_to_loadout = True
+                        browser.return_slot_id = sl.slot_id
                         browser.switch_tab(target_tab, reset_query=True)
                 return {"RUNNING_MODAL"}
             if kind == "card" and 0 <= index < len(browser.visible):
@@ -2336,6 +2370,8 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
             return {"RUNNING_MODAL"}
         if event.unicode and event.unicode.isprintable() and not (event.ctrl or event.alt or event.oskey):
             if not browser.query and event.unicode in {"1", "2", "3", "4", "5", "6"}:
+                browser.return_to_loadout = False
+                browser.return_slot_id = ""
                 browser.switch_tab(ab.TABS[int(event.unicode) - 1], reset_query=False)
                 if browser.tab == ab.TAB_LOADOUT:
                     browser.refresh_scene_state(context)

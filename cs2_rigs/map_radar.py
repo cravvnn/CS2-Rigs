@@ -350,6 +350,10 @@ class RadarState:
             return None
         try:
             img = bpy.data.images.load(str(png_path), check_existing=False)
+            try:
+                img.colorspace_settings.name = "Non-Color"
+            except (TypeError, ValueError):
+                pass
             img[_RADAR_IMG_PROP] = True
             tex = gpu.texture.from_image(img)
             self._images[level] = img

@@ -19,7 +19,7 @@
 
 Import any CT or T agent with a 71-control full-body rig (or first-person viewmodel arms with a 52-control pose rig and calibrated POV camera), browse 14,300+ real CS2 assets visually with in-game econ icons and shareable `CS2L1:` loadout codes, apply any finish with render-time pearlescence, gloves with exact wrist/watch/sleeve fitting, glitter/holo/foil/lenticular stickers, charms with live pendulum physics, StatTrak, Name Tags, agent patches, weapon combat VFX, agent-reactive utility grenades, dynamic weather with live character/weapon rain droplets and snow dusting, or any of 13,000+ in-game CS2 world props — chain the game's own animation clips, and drop the scene into any official or Steam Workshop CS2 map with clickable radar teleport/box-cropping, multi-layer terrain blends, VRF water/glass/snow shaders, hybrid lightmaps, per-lamp controls, and live skies. Everything is converted from the game files on your disk, offline, under an open MIT license.
 
-**Current release: 0.11.0-alpha · Windows x64 · Blender 5.3.**
+**Current release: 0.11.1-alpha · Windows x64 · Blender 5.3.**
 
 > **Alpha.** Expect rough edges and report what breaks. CS2 Rigs only reads the
 > game files on disk. It never opens, injects into or talks to the running game.

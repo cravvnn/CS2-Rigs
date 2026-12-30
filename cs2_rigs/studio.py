@@ -42,6 +42,7 @@ STUDIO_ACTION_PROP = "cs2rig_studio_action"
 PREV_CAMERA_PROP = "cs2rig_studio_prev_camera"
 PREV_WORLD_PROP = "cs2rig_studio_prev_world"
 PREV_FILM_TRANSPARENT_PROP = "cs2rig_studio_prev_film_transparent"
+PREV_EEVEE_RAYTRACING_PROP = "cs2rig_studio_prev_eevee_raytracing"
 
 STUDIO_WORLD_NAME = "CS2 Rigs Studio World"
 STUDIO_MAT_NAME = "CS2 Studio Backdrop"
@@ -857,7 +858,7 @@ def _ensure_backdrop_material(
         links.new(mask.outputs["Result"], matte_fac.inputs[0])
         links.new(flat_mask.outputs["Result"], matte_fac.inputs[1])
 
-        floor_col = tuple(max(0.0, c * 0.65) for c in base_color)
+        floor_col = tuple(max(0.0, c * 0.55) for c in base_color)
         rough_val = max(0.0, min(1.0, float(floor_roughness)))
 
         glossy_bsdf = nodes.new("ShaderNodeBsdfPrincipled")
@@ -866,7 +867,13 @@ def _ensure_backdrop_material(
         glossy_bsdf.inputs["Base Color"].default_value = (*floor_col, 1.0)
         glossy_bsdf.inputs["Roughness"].default_value = rough_val
         if "Specular IOR Level" in glossy_bsdf.inputs:
-            glossy_bsdf.inputs["Specular IOR Level"].default_value = 0.50
+            glossy_bsdf.inputs["Specular IOR Level"].default_value = 1.0
+        if "Coat Weight" in glossy_bsdf.inputs:
+            glossy_bsdf.inputs["Coat Weight"].default_value = 0.65
+        if "Coat Roughness" in glossy_bsdf.inputs:
+            glossy_bsdf.inputs["Coat Roughness"].default_value = rough_val
+        if "Coat IOR" in glossy_bsdf.inputs:
+            glossy_bsdf.inputs["Coat IOR"].default_value = 1.85
 
         matte_bsdf = nodes.new("ShaderNodeBsdfPrincipled")
         matte_bsdf.name = "CS2 Studio Reflective Wall BSDF"
@@ -930,6 +937,28 @@ def _sync_film_transparent(scene: bpy.types.Scene, collection: bpy.types.Collect
     hdri.sync_film_transparent(scene, studio_shadow_catcher=(mode == "shadow_catcher"))
 
 
+def _sync_eevee_raytracing(
+    scene: bpy.types.Scene,
+    collection: bpy.types.Collection | None,
+    mode: str,
+) -> None:
+    """Enable EEVEE raytracing while Reflective Floor is active, restoring the user's setting after."""
+    eevee = getattr(scene, "eevee", None)
+    if eevee is None or not hasattr(eevee, "use_raytracing"):
+        return
+    if mode == "reflective":
+        if collection is not None and PREV_EEVEE_RAYTRACING_PROP not in collection.keys():
+            collection[PREV_EEVEE_RAYTRACING_PROP] = bool(eevee.use_raytracing)
+        if not eevee.use_raytracing:
+            eevee.use_raytracing = True
+        rto = getattr(eevee, "ray_tracing_options", None)
+        if rto is not None and hasattr(rto, "trace_max_roughness") and rto.trace_max_roughness < 0.5:
+            rto.trace_max_roughness = 0.5
+    elif collection is not None and PREV_EEVEE_RAYTRACING_PROP in collection.keys():
+        eevee.use_raytracing = bool(collection[PREV_EEVEE_RAYTRACING_PROP])
+        del collection[PREV_EEVEE_RAYTRACING_PROP]
+
+
 def _configure_backdrop_object(
     scene: bpy.types.Scene,
     collection: bpy.types.Collection,
@@ -986,6 +1015,7 @@ def _configure_backdrop_object(
         backdrop.visible_transmission = False
 
     _sync_floor_probe(scene, collection, backdrop, mode, floor_radius)
+    _sync_eevee_raytracing(scene, collection, mode)
     _sync_film_transparent(scene, collection, mode)
 
 
@@ -1345,6 +1375,7 @@ def apply_studio_look(
             subject_span=bounds.span,
         )
     else:
+        _sync_eevee_raytracing(scene, collection, mode)
         _sync_film_transparent(scene, collection, mode)
 
     return True
@@ -1490,6 +1521,7 @@ def remove_studio(context: bpy.types.Context) -> bool:
         return False
 
     if collection is not None:
+        _sync_eevee_raytracing(scene, collection, "off")
         if PREV_FILM_TRANSPARENT_PROP in collection.keys():
             del collection[PREV_FILM_TRANSPARENT_PROP]
 
