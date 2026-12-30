@@ -5140,6 +5140,13 @@ class CS2RIG_OT_switch_ui_tab(bpy.types.Operator):
 
     tab: StringProperty(default=ui_layout.TAB_CHARACTER)
 
+    @classmethod
+    def description(cls, context, props):
+        for tab_id, _label, desc, _icon, _num in ui_layout.TAB_ITEMS:
+            if tab_id == props.tab:
+                return desc
+        return cls.bl_description
+
     def execute(self, context):
         wm = context.window_manager
         if self.tab in ui_layout.TAB_ORDER:
@@ -5549,7 +5556,9 @@ def _draw_agent(layout, context, armature: bpy.types.Object | None) -> None:
     body.use_property_split = True
     body.prop(context.window_manager, "cs2rig_agent")
     body.operator("cs2rig.import_agent", icon="ARMATURE_DATA")
-    body.prop(context.window_manager, "cs2rig_auto_rig")
+    arow = body.row()
+    arow.use_property_split = False
+    arow.prop(context.window_manager, "cs2rig_auto_rig")
     body.operator("cs2rig.import_viewmodel", icon="VIEW_CAMERA")
     if not _agent_items:
         body.label(text="Read the game files first.", icon="INFO")
@@ -5687,7 +5696,10 @@ def _draw_weapon(
         return
     body.use_property_split = True
     wm = context.window_manager
-    body.prop(wm, "cs2rig_gen_code")
+    gcol = body.column(align=True)
+    gcol.use_property_split = False
+    gcol.label(text="Inspect Link / !gen")
+    gcol.prop(wm, "cs2rig_gen_code", text="")
     row = body.row(align=True)
     row.operator("cs2rig.apply_gen_code", icon="IMPORT").mode = "auto"
     row.operator("cs2rig.copy_gen_code", icon="COPYDOWN")
@@ -6228,11 +6240,13 @@ def _draw_world_fx(layout, context) -> None:
         body.prop(wm, "cs2rig_weather_wind_angle", slider=True)
         body.prop(wm, "cs2rig_weather_drop_size", slider=True)
         body.prop(wm, "cs2rig_weather_bounds", slider=True)
-        body.prop(wm, "cs2rig_weather_freeze")
+        wcol = body.column(align=True)
+        wcol.use_property_split = False
+        wcol.prop(wm, "cs2rig_weather_freeze")
         if wm.cs2rig_weather_kind in ("rain", "heavy_storm"):
-            body.prop(wm, "cs2rig_weather_auto_wet")
+            wcol.prop(wm, "cs2rig_weather_auto_wet")
         if wm.cs2rig_weather_kind in ("rain", "heavy_storm", "snow", "blizzard"):
-            body.prop(wm, "cs2rig_weather_affect_chars")
+            wcol.prop(wm, "cs2rig_weather_affect_chars")
 
     # Live Character & Weapon Surface Weather (Rain Droplets + Snow Dusting).
     body.separator()
@@ -6261,9 +6275,11 @@ def _draw_map(
         src_row = body.row(align=True)
         src_row.prop(wm, "cs2rig_map_source", expand=True)
     body.prop(wm, "cs2rig_map")
-    body.prop(wm, "cs2rig_map_link")
-    body.prop(wm, "cs2rig_map_sky")
-    body.prop(wm, "cs2rig_lightmap_8k")
+    mcol = body.column(align=True)
+    mcol.use_property_split = False
+    mcol.prop(wm, "cs2rig_map_link")
+    mcol.prop(wm, "cs2rig_map_sky")
+    mcol.prop(wm, "cs2rig_lightmap_8k")
     if any(maps.probe_worlds(collection) for collection in collections.values()):
         body.prop(wm, "cs2rig_map_probe")
     job = _building()
@@ -6709,27 +6725,43 @@ class CS2RIG_PT_main(bpy.types.Panel):
         if not _agent_items:
             return
 
-        # 4-mode workspace bar + All & Tools toggles.
-        bar = layout.row(align=True)
-        tabs = bar.row(align=True)
-        tabs.enabled = not bool(wm.cs2rig_ui_all)
-        tabs.prop(wm, "cs2rig_ui_tab", expand=True)
-        toggles = bar.row(align=True)
-        toggles.prop(wm, "cs2rig_ui_all", text="", icon="ALIGN_JUSTIFY", toggle=True)
-        toggles.prop(wm, "cs2rig_ui_tools", text="", icon="PREFERENCES", toggle=True)
+        # 2x2 workspace mode grid + full-label All & Tools row so labels stay readable in narrow N-panels.
+        show_all = bool(wm.cs2rig_ui_all)
+        active_tab = wm.cs2rig_ui_tab
+        nav = layout.column(align=True)
+        for left, right in (
+            (ui_layout.TAB_ITEMS[0], ui_layout.TAB_ITEMS[1]),
+            (ui_layout.TAB_ITEMS[2], ui_layout.TAB_ITEMS[3]),
+        ):
+            trow = nav.row(align=True)
+            for tab_id, label, _desc, icon, _num in (left, right):
+                op = trow.operator(
+                    "cs2rig.switch_ui_tab",
+                    text=ui_layout.TAB_TITLES.get(tab_id, label),
+                    icon=icon,
+                    depress=(not show_all and active_tab == tab_id),
+                )
+                op.tab = tab_id
+        toggles = nav.row(align=True)
+        toggles.prop(wm, "cs2rig_ui_all", text="Show All", icon="ALIGN_JUSTIFY", toggle=True)
+        toggles.prop(wm, "cs2rig_ui_tools", text="Tools", icon="PREFERENCES", toggle=True)
 
-        # Compact 1-row Quick Browsers strip.
-        qrow = layout.row(align=True)
-        qrow.operator("cs2rig.browse_assets", text="Assets", icon="ASSET_MANAGER")
-        qrow.operator("cs2rig.browse_clips", text="Clips", icon="ACTION")
-        qrow.operator("cs2rig.browse_combat_vfx", text="FX", icon="SHADERFX")
-        qrow.operator("cs2rig.browse_world_props", text="Props", icon="MESH_CUBE")
-        qrow.operator("cs2rig.browse_studio", text="Looks", icon="WORLD")
+        # 2x3 Quick Browsers grid: every popout label stays readable at Blender's default N-panel width.
+        browsers = layout.column(align=True)
+        brow1 = browsers.row(align=True)
+        brow1.operator("cs2rig.browse_assets", text="Assets", icon="ASSET_MANAGER")
+        brow1.operator("cs2rig.browse_clips", text="Clips", icon="ACTION")
+        brow2 = browsers.row(align=True)
+        brow2.operator("cs2rig.browse_combat_vfx", text="Live FX", icon="SHADERFX")
+        brow2.operator("cs2rig.browse_world_props", text="Props", icon="MESH_CUBE")
+        brow3 = browsers.row(align=True)
+        brow3.operator("cs2rig.browse_studio", text="Looks", icon="WORLD")
+        radar_op = brow3.operator("cs2rig.map_radar", text="Radar", icon="TRACKING")
+        if scene_maps:
+            radar_op.map_name = _target_live_map(context) or next(iter(scene_maps))
 
         has_weapon = bool(wkey)
         eff_weapon = wroot if wroot is not None else weapon_target
-        show_all = bool(wm.cs2rig_ui_all)
-        active_tab = wm.cs2rig_ui_tab
         sections = ui_layout.visible_sections(
             active_tab,
             show_all=show_all,
