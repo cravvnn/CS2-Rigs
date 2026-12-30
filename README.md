@@ -98,11 +98,11 @@ Import any CT or T agent with a 71-control full-body rig (or first-person viewmo
 
 ## Visual Browsers & Workspace
 
-The **N > CS2 Rigs** panel is organized into **4 focused workspace modes** — **Char**, **Anim**, **FX**, and **World** — plus a 1-click **All** toggle for the full classic view, a smart context jump banner when you select an agent, weapon, map or lamp, and a top **Quick Browsers** strip launching 6 pure-black popout browsers right inside the 3D Viewport:
+The **N > CS2 Rigs** panel is organized into **4 focused workspace modes** — **Character**, **Animate**, **FX & Studio**, and **World** — plus **Show All** and **Tools** toggles, a smart context jump banner when you select an agent, weapon, map or lamp, and a compact 2×3 **Quick Browsers** grid launching 6 popout browsers right inside the 3D Viewport:
 
 | Popout Browser | What it does |
 | --- | --- |
-| **Assets & Loadout** | Visual grid of all **80** agents, **65** weapons, **2,154** weapon finishes, **94** gloves, **11,938** stickers and **143** charms using real CS2 econ icons from `pak01_dir.vpk`, a 7-slot CT/T Loadout board with 1-click **Hold** swapper, and `CS2L1:` share code copy/paste. |
+| **Assets** | Visual showcase of all **80** agents, **65** weapons, **2,154** weapon finishes, **94** gloves, **11,938** stickers and **143** charms using real CS2 econ icons from `pak01_dir.vpk` (opens straight to **Agents** or **Weapons + Skins** when a rig is loaded), plus a 7-slot CT/T **Loadout** board with 1-click **Hold** swapper and `CS2L1:` share code copy/paste. |
 | **Clips** | Visual animation clip browser covering **2,589** third-person & viewmodel clips by category, with 1-click load and **Append to NLA** chaining. |
 | **Live FX** | Real looping 12-frame EEVEE animated previews for all 35 weapon combat VFX profiles, 5 utility grenades, and 6 dynamic weather presets. |
 | **World Props** | Instant search across **13,000+** in-game CS2 props by theme or map with lazy 3D previews, binary `.blend` caching, automatic instancing and **Link Cache** mode. |
@@ -256,7 +256,7 @@ Include the CS2 Rigs version, what you chose and pressed, and `cs2-rigs.log` (**
 
 ## Development
 
-`cs2_rigs/core` has no Blender imports and is covered by 927 unit tests in `tests/` (plus 4 formal TLA+ state models in `specs/`):
+`cs2_rigs/core` has no Blender imports and is covered by 928 unit tests in `tests/` (plus 4 formal TLA+ state models in `specs/`):
 
     .venv\Scripts\python -m pytest -q tests
 
