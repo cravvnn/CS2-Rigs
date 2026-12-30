@@ -440,13 +440,14 @@ class PropConverter:
         return result
 
 
-def test_extras_manifest_version_is_three_and_has_fog_and_prop_keys():
-    assert maplights.MANIFEST_VERSION == 3
+def test_extras_manifest_version_is_four_and_has_fog_prop_and_shader_keys():
+    assert maplights.MANIFEST_VERSION == 4
     extras = maplights.Extras(sky=None, lights=[], entities=0, ignored=0)
     manifest = extras.as_dict()
-    assert manifest["version"] == 3
+    assert manifest["version"] == 4
     assert manifest["fog"] is None
     assert manifest["animated_props"] == []
+    assert manifest["shaders"] is None
 
 
 def test_extract_carries_fog_and_exports_animated_prop_clips(tmp_path):
@@ -475,7 +476,7 @@ def test_extract_carries_fog_and_exports_animated_prop_clips(tmp_path):
         (737.0 * 0.0254, 1255.0 * 0.0254, 80.0 * 0.0254), abs=1e-6
     )
     manifest = extras.as_dict()
-    assert manifest["version"] == 3
+    assert manifest["version"] == 4
     assert manifest["fog"] == extras.fog
     assert manifest["animated_props"] == extras.animated_props
     assert [call[0] for call in converter.calls] == ["pak01_dir.vpk", "pak01_dir.vpk"]

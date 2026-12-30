@@ -17,6 +17,12 @@ let fogCompositorActive = false;
 let wetness: 0 | 1 = 0;
 let lightmapReady = false;
 let lightmapOn = false;
+let mutedLampCount: 0 | 1 | 2 = 0;
+let soloLampActive = false;
+let lampScaleOverride = false;
+
+const hasLampOverrides = (): boolean =>
+  mutedLampCount > 0 || soloLampActive || lampScaleOverride;
 
 const syncLightSources = () => {
   if (mapKind === "none") {
@@ -24,6 +30,9 @@ const syncLightSources = () => {
     liveLightsActive = false;
     origLightsActive = false;
     return;
+  }
+  if (hasLampOverrides() && !lightmapOn) {
+    liveLightsActive = true;
   }
   if (liveLightsActive) {
     origLightsActive = false;
@@ -46,6 +55,9 @@ export const addMap = (
   fogCompositorActive = false;
   wetness = 0;
   liveLightsActive = false;
+  mutedLampCount = 0;
+  soloLampActive = false;
+  lampScaleOverride = false;
   lightsVisible = useMapSky;
   if (useMapSky && worldMode !== "studio_hdri") {
     worldMode = "map_sky";
@@ -87,6 +99,9 @@ export const applyMapSky = () => {
   if (mapKind === "none") return;
   fogCompositorActive = false;
   liveLightsActive = false;
+  mutedLampCount = 0;
+  soloLampActive = false;
+  lampScaleOverride = false;
   wetness = 0;
   lightmapOn = false;
   worldMode = "map_sky";
@@ -98,6 +113,9 @@ export const applyProbeWorld = () => {
   if (mapKind === "none") return;
   fogCompositorActive = false;
   liveLightsActive = false;
+  mutedLampCount = 0;
+  soloLampActive = false;
+  lampScaleOverride = false;
   wetness = 0;
   lightmapOn = false;
   worldMode = "probe";
@@ -117,7 +135,7 @@ export const removeStudioHdri = () => {
 export const toggleLights = () => {
   if (mapKind === "none") return;
   lightsVisible = !lightsVisible;
-  if (liveLightsActive && !lightsVisible) {
+  if (liveLightsActive && !lightsVisible && !hasLampOverrides()) {
     liveLightsActive = false;
   }
   syncLightSources();
@@ -135,9 +153,63 @@ export const applyLiveControls = (
   } else if (worldMode === "live_world") {
     worldMode = "map_sky";
   }
-  if (lightsDirty || lightmapOn) {
+  if (hasLampOverrides() && !lightmapOn) {
+    liveLightsActive = true;
+  } else if (lightsDirty || lightmapOn) {
     liveLightsActive = lightsVisible;
   } else {
+    liveLightsActive = false;
+  }
+  syncLightSources();
+};
+
+export const muteLamp = () => {
+  if (mapKind === "none" || lightmapOn || mutedLampCount >= 2) return;
+  mutedLampCount = (mutedLampCount + 1) as 0 | 1 | 2;
+  liveLightsActive = true;
+  origLightsActive = false;
+  syncLightSources();
+};
+
+export const unmuteLamp = () => {
+  if (mapKind === "none" || mutedLampCount <= 0) return;
+  mutedLampCount = (mutedLampCount - 1) as 0 | 1 | 2;
+  if (!hasLampOverrides() && !lightmapOn) {
+    liveLightsActive = false;
+  }
+  syncLightSources();
+};
+
+export const toggleSoloLamp = () => {
+  if (mapKind === "none" || lightmapOn) return;
+  soloLampActive = !soloLampActive;
+  if (hasLampOverrides()) {
+    liveLightsActive = true;
+    origLightsActive = false;
+  } else if (!lightmapOn) {
+    liveLightsActive = false;
+  }
+  syncLightSources();
+};
+
+export const setLampScaleOverride = (on: boolean) => {
+  if (mapKind === "none" || lightmapOn) return;
+  lampScaleOverride = on;
+  if (hasLampOverrides()) {
+    liveLightsActive = true;
+    origLightsActive = false;
+  } else if (!lightmapOn) {
+    liveLightsActive = false;
+  }
+  syncLightSources();
+};
+
+export const unmuteAllLamps = () => {
+  if (mapKind === "none" || !hasLampOverrides()) return;
+  mutedLampCount = 0;
+  soloLampActive = false;
+  lampScaleOverride = false;
+  if (!lightmapOn) {
     liveLightsActive = false;
   }
   syncLightSources();
@@ -147,6 +219,9 @@ export const resetLiveControls = () => {
   if (mapKind === "none") return;
   fogCompositorActive = false;
   liveLightsActive = false;
+  mutedLampCount = 0;
+  soloLampActive = false;
+  lampScaleOverride = false;
   wetness = 0;
   lightmapOn = false;
   if (worldMode === "live_world") {
@@ -207,6 +282,9 @@ export const removeMap = () => {
   wetness = 0;
   lightmapReady = false;
   lightmapOn = false;
+  mutedLampCount = 0;
+  soloLampActive = false;
+  lampScaleOverride = false;
   if (worldMode === "map_sky" || worldMode === "probe" || worldMode === "live_world") {
     worldMode = "default";
   }
@@ -230,6 +308,9 @@ export const removedMapIsCompletelyClean = (): boolean =>
     wetness === 0 &&
     !lightmapReady &&
     !lightmapOn &&
+    mutedLampCount === 0 &&
+    !soloLampActive &&
+    !lampScaleOverride &&
     (worldMode === "default" || worldMode === "studio_hdri"));
 
 export const neverDoubleLit = (): boolean =>
@@ -240,3 +321,10 @@ export const lightmapRequiresReadyGeometry = (): boolean =>
 
 export const liveWorldRequiresMap = (): boolean =>
   worldMode !== "live_world" || mapKind !== "none";
+
+export const lampOverridesRequireMap = (): boolean =>
+  !(mutedLampCount > 0 || soloLampActive || lampScaleOverride) || mapKind !== "none";
+
+export const lampOverridesActivateLiveLights = (): boolean =>
+  !((mutedLampCount > 0 || soloLampActive || lampScaleOverride) && !lightmapOn) ||
+  (liveLightsActive && !origLightsActive);

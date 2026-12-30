@@ -48,15 +48,15 @@ def test_moving_a_map_keeps_files_the_target_already_has(tmp_path):
     assert (target / "new.txt").read_text() == "moved"
 
 
-def test_stamp_version_is_five_and_v4_stamps_ask_for_a_rebuild(tmp_path):
-    assert maplib.STAMP_VERSION == 5
+def test_stamp_version_is_six_and_v5_stamps_ask_for_a_rebuild(tmp_path):
+    assert maplib.STAMP_VERSION == 6
     map_dir = tmp_path / "maps" / "de_dust2"
     map_dir.mkdir(parents=True)
     package = tmp_path / "de_dust2.vpk"
     package.write_bytes(b"game")
     maplib.library_file(map_dir, "de_dust2").write_bytes(b"blend")
     old_stamp = maplib.stamp_for(package, "1.0")
-    old_stamp["version"] = 4
+    old_stamp["version"] = 5
     maplib.write_stamp(map_dir, old_stamp)
     assert maplib.newer_build_possible(map_dir, package, "1.0")
     maplib.write_stamp(map_dir, maplib.stamp_for(package, "1.0"))

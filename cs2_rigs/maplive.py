@@ -51,6 +51,7 @@ from .core.maplive import (
     FOG_FALLBACK_COLOR,
     FOG_PROP,
     LIVE_FOG_GROUP_PREFIX,
+    LIVE_LAMP_SOURCE_PROP,
     LIVE_LIGHTS_SUFFIX,
     LIVE_PROPS_SUFFIX,
     LIVE_SKY_PREFIX,
@@ -976,6 +977,11 @@ def _lights_dirty(scene, name: str, collection, st: dict, lightmap_active: bool 
         or abs(float(st.get("kelvin", 6500.0)) - 6500.0) > 1e-2
         or abs(float(st.get("interior", 1.0)) - 1.0) > 1e-4
         or st.get("sun_angle_deg") is not None
+        or core_maplive.has_lamp_overrides(
+            st.get("muted_lamps") or (),
+            str(st.get("solo_lamp") or ""),
+            st.get("lamp_scales") or {},
+        )
     )
 
 
@@ -1100,6 +1106,7 @@ def _build_live_lights(scene, name: str, collection, st: dict, lightmap_active: 
                 obj.matrix_world = src.matrix_world.copy()
                 obj[LIVE_MAP_PROP] = name
                 obj[LIVE_KIND_PROP] = "lamp"
+                obj[LIVE_LAMP_SOURCE_PROP] = core_maplive.canonical_lamp_name(src.name)
                 obj[LIVE_BASE_ENERGY_PROP] = float(src.data.energy)
                 obj[LIVE_BASE_COLOR_PROP] = [float(c) for c in src.data.color[:3]]
                 live.objects.link(obj)
@@ -1127,6 +1134,9 @@ def _apply_live_lights(scene, name: str, live, st: dict) -> None:
     tint = core_maplive.kelvin_tint(kelvin)
     interior = float(st.get("interior", 1.0))
     sun_angle = st.get("sun_angle_deg")
+    muted_lamps = st.get("muted_lamps") or ()
+    solo_name = str(st.get("solo_lamp") or "")
+    lamp_scales = st.get("lamp_scales") or {}
     for obj in live.objects:
         if obj.type != "LIGHT" or obj.data is None:
             continue
@@ -1155,7 +1165,18 @@ def _apply_live_lights(scene, name: str, live, st: dict) -> None:
                 obj.data.angle = base_angle
         elif kind == "lamp":
             base_energy = float(obj.get(LIVE_BASE_ENERGY_PROP, 0.0))
-            obj.data.energy = max(0.0, base_energy * interior)
+            canon = str(obj.get(LIVE_LAMP_SOURCE_PROP) or core_maplive.canonical_lamp_name(obj.name))
+            energy = core_maplive.effective_lamp_energy(
+                base_energy,
+                interior,
+                canon,
+                muted_lamps=muted_lamps,
+                solo_lamp=solo_name,
+                lamp_scales=lamp_scales,
+            )
+            obj.data.energy = energy
+            obj.hide_viewport = False
+            obj.hide_render = energy <= 1e-6
 
 
 def _remove_live_lights(scene, name: str, collection=None, *, restore: bool = True) -> bool:
@@ -1198,6 +1219,300 @@ def _apply_lights(scene, name: str, collection, st: dict, lightmap_active: bool 
         _remove_live_lights(scene, name, collection)
         return
     _build_live_lights(scene, name, collection, st, lightmap_active)
+
+
+# ---------------------------------------------------------------------------
+# Per-lamp mute, solo & dim controls
+# ---------------------------------------------------------------------------
+
+
+def _is_map_lamp_object(obj) -> bool:
+    return (
+        obj is not None
+        and getattr(obj, "type", None) == "LIGHT"
+        and getattr(obj, "data", None) is not None
+        and getattr(obj.data, "type", None) != "SUN"
+        and obj.get(LIVE_KIND_PROP) != "sun"
+    )
+
+
+def _collection_contains_object(collection, obj) -> bool:
+    if collection is None or obj is None:
+        return False
+    obj_colls = set(getattr(obj, "users_collection", ()) or ())
+    if collection in obj_colls:
+        return True
+    for child in collection.children_recursive:
+        if child in obj_colls:
+            return True
+    return False
+
+
+def selected_map_lamp(context, scene=None) -> tuple[str, str, bpy.types.Object] | None:
+    """Resolve the active (or first selected) CS2 map lamp to (map_name, canonical_name, obj)."""
+    if scene is None:
+        scene = getattr(context, "scene", None) if context is not None else None
+    if scene is None:
+        return None
+    obj = getattr(context, "active_object", None) if context is not None else None
+    if obj is None and context is not None:
+        for candidate in getattr(context, "selected_objects", ()) or ():
+            if _is_map_lamp_object(candidate):
+                obj = candidate
+                break
+    if not _is_map_lamp_object(obj):
+        return None
+
+    from . import mapcrop as mapcrop_mod
+    from . import maps as maps_mod
+
+    scene_maps = maps_mod.maps_in_scene(scene)
+    if not scene_maps:
+        return None
+
+    live_map = str(obj.get(LIVE_MAP_PROP) or "")
+    if live_map and obj.get(LIVE_KIND_PROP) == "lamp" and live_map in scene_maps:
+        canon = str(obj.get(LIVE_LAMP_SOURCE_PROP) or core_maplive.canonical_lamp_name(obj.name))
+        if canon:
+            return (live_map, canon, obj)
+
+    for map_name, collection in scene_maps.items():
+        lights_coll = maps_mod.lights_collection(collection)
+        if _collection_contains_object(lights_coll, obj):
+            canon = core_maplive.canonical_lamp_name(obj.name)
+            if canon:
+                return (map_name, canon, obj)
+        crop_lights = mapcrop_mod.crop_lights_collection(scene, map_name)
+        if _collection_contains_object(crop_lights, obj):
+            canon = core_maplive.canonical_lamp_name(obj.name)
+            if canon:
+                return (map_name, canon, obj)
+    return None
+
+
+def _sync_lamp_selection(context, scene, name: str, canon: str) -> None:
+    """Keep the viewport selection pointed at the active local/source lamp after toggling."""
+    if context is None or scene is None or not canon:
+        return
+    view_layer = getattr(context, "view_layer", None)
+    if view_layer is None:
+        return
+    target = None
+    live = _live_lights_collection(scene, name)
+    if live is not None:
+        for obj in live.objects:
+            if not _is_map_lamp_object(obj):
+                continue
+            obj_canon = str(obj.get(LIVE_LAMP_SOURCE_PROP) or core_maplive.canonical_lamp_name(obj.name))
+            if obj_canon == canon:
+                target = obj
+                break
+    else:
+        _kind, _coll, _suns, lamps = _lights_source(scene, name)
+        for obj in lamps:
+            if core_maplive.canonical_lamp_name(obj.name) == canon:
+                target = obj
+                break
+    if target is None:
+        return
+    try:
+        if target.name in view_layer.objects:
+            view_layer.objects.active = target
+            target.select_set(True)
+    except Exception:
+        pass
+
+
+def map_lamp_names(scene, name: str) -> list[str]:
+    """Sorted canonical non-sun lamp names for a map in the scene."""
+    if scene is None or not name:
+        return []
+    _kind, _coll, _suns, lamps = _lights_source(scene, name)
+    return sorted(
+        {
+            core_maplive.canonical_lamp_name(obj.name)
+            for obj in lamps
+            if core_maplive.canonical_lamp_name(obj.name)
+        }
+    )
+
+
+def is_lamp_muted(scene, name: str, lamp_name: str) -> bool:
+    """True when `lamp_name` is currently muted on map `name`."""
+    canon = core_maplive.canonical_lamp_name(lamp_name)
+    if not canon or scene is None:
+        return False
+    entry = _read_states(scene).get(name)
+    if not isinstance(entry, dict):
+        return False
+    muted = entry.get("muted_lamps") or ()
+    return any(core_maplive.canonical_lamp_name(m) == canon for m in muted)
+
+
+def solo_lamp(scene, name: str) -> str:
+    """Canonical name of the currently soloed lamp on map `name`, or empty string."""
+    if scene is None:
+        return ""
+    entry = _read_states(scene).get(name)
+    if not isinstance(entry, dict):
+        return ""
+    return core_maplive.canonical_lamp_name(str(entry.get("solo_lamp") or ""))
+
+
+def lamp_scale(scene, name: str, lamp_name: str) -> float:
+    """Current per-lamp dim/boost multiplier (0.0..4.0, default 1.0)."""
+    canon = core_maplive.canonical_lamp_name(lamp_name)
+    if not canon or scene is None:
+        return 1.0
+    entry = _read_states(scene).get(name)
+    if not isinstance(entry, dict):
+        return 1.0
+    scales = entry.get("lamp_scales") or {}
+    if not isinstance(scales, dict):
+        return 1.0
+    for key, value in scales.items():
+        if core_maplive.canonical_lamp_name(key) == canon:
+            try:
+                return _clamp(float(value), 0.0, 4.0)
+            except (TypeError, ValueError):
+                return 1.0
+    return 1.0
+
+
+def lamp_summary(scene, name: str) -> tuple[int, int, str]:
+    """Fast zero-I/O summary `(total_lamps, muted_count, solo_lamp_name)` for UI draw."""
+    if scene is None or not name:
+        return (0, 0, "")
+    names = map_lamp_names(scene, name)
+    entry = _read_states(scene).get(name)
+    if not isinstance(entry, dict):
+        return (len(names), 0, "")
+    muted_set = {
+        core_maplive.canonical_lamp_name(m)
+        for m in (entry.get("muted_lamps") or ())
+        if core_maplive.canonical_lamp_name(m)
+    }
+    name_set = set(names)
+    muted_count = len(muted_set & name_set) if name_set else len(muted_set)
+    solo = core_maplive.canonical_lamp_name(str(entry.get("solo_lamp") or ""))
+    return (len(names), muted_count, solo)
+
+
+def toggle_lamp_mute(scene, name: str, lamp_name: str, *, context=None) -> bool:
+    """Toggle mute on one map lamp, auto-materializing Live Lights if needed."""
+    canon = core_maplive.canonical_lamp_name(lamp_name)
+    if not canon or scene is None:
+        return False
+    collection = _collection(scene, name)
+    if collection is None:
+        raise RuntimeError(f"{name} is not in this scene.")
+    st = state(scene, name, collection)
+    muted_set = {
+        core_maplive.canonical_lamp_name(m)
+        for m in (st.get("muted_lamps") or ())
+        if core_maplive.canonical_lamp_name(m)
+    }
+    if core_maplive.canonical_lamp_name(str(st.get("solo_lamp") or "")) == canon:
+        st["solo_lamp"] = ""
+    if canon in muted_set:
+        muted_set.remove(canon)
+        now_muted = False
+    else:
+        muted_set.add(canon)
+        now_muted = True
+    st["muted_lamps"] = sorted(muted_set)
+    store_state(scene, name, st)
+    _apply_state(scene, name, collection, st)
+    _sync_lamp_selection(context, scene, name, canon)
+    return now_muted
+
+
+def set_lamp_solo(scene, name: str, lamp_name: str, *, context=None) -> str:
+    """Toggle solo on one map lamp; returns the new canonical solo lamp name or ''."""
+    canon = core_maplive.canonical_lamp_name(lamp_name)
+    if scene is None:
+        return ""
+    collection = _collection(scene, name)
+    if collection is None:
+        raise RuntimeError(f"{name} is not in this scene.")
+    st = state(scene, name, collection)
+    current_solo = core_maplive.canonical_lamp_name(str(st.get("solo_lamp") or ""))
+    new_solo = "" if (not canon or current_solo == canon) else canon
+    st["solo_lamp"] = new_solo
+    store_state(scene, name, st)
+    _apply_state(scene, name, collection, st)
+    if canon:
+        _sync_lamp_selection(context, scene, name, canon)
+    return new_solo
+
+
+def set_lamp_scale(scene, name: str, lamp_name: str, scale: float, *, context=None) -> float:
+    """Set per-lamp multiplier (0.0..4.0); removes key when within 1e-4 of 1.0."""
+    canon = core_maplive.canonical_lamp_name(lamp_name)
+    clamped = _clamp(float(scale), 0.0, 4.0)
+    if not canon or scene is None:
+        return clamped
+    collection = _collection(scene, name)
+    if collection is None:
+        raise RuntimeError(f"{name} is not in this scene.")
+    st = state(scene, name, collection)
+    raw_scales = st.get("lamp_scales") or {}
+    scales: dict[str, float] = {}
+    if isinstance(raw_scales, dict):
+        for k, v in raw_scales.items():
+            ck = core_maplive.canonical_lamp_name(k)
+            if not ck:
+                continue
+            try:
+                cv = _clamp(float(v), 0.0, 4.0)
+            except (TypeError, ValueError):
+                continue
+            if abs(cv - 1.0) > 1e-4:
+                scales[ck] = cv
+    if abs(clamped - 1.0) <= 1e-4:
+        scales.pop(canon, None)
+        clamped = 1.0
+    else:
+        scales[canon] = clamped
+    st["lamp_scales"] = scales
+    store_state(scene, name, st)
+    _apply_state(scene, name, collection, st)
+    _sync_lamp_selection(context, scene, name, canon)
+    return clamped
+
+
+def unmute_all_lamps(scene, name: str) -> int:
+    """Clear all lamp mutes, solo, and per-lamp scales; return count of cleared overrides."""
+    if scene is None:
+        return 0
+    collection = _collection(scene, name)
+    if collection is None:
+        return 0
+    st = state(scene, name, collection)
+    muted = {
+        core_maplive.canonical_lamp_name(m)
+        for m in (st.get("muted_lamps") or ())
+        if core_maplive.canonical_lamp_name(m)
+    }
+    solo = core_maplive.canonical_lamp_name(str(st.get("solo_lamp") or ""))
+    raw_scales = st.get("lamp_scales") or {}
+    scales = (
+        {
+            core_maplive.canonical_lamp_name(k): float(v)
+            for k, v in raw_scales.items()
+            if core_maplive.canonical_lamp_name(k) and abs(float(v) - 1.0) > 1e-4
+        }
+        if isinstance(raw_scales, dict)
+        else {}
+    )
+    cleared = len(muted) + (1 if solo else 0) + len(scales)
+    if cleared > 0:
+        st["muted_lamps"] = []
+        st["solo_lamp"] = ""
+        st["lamp_scales"] = {}
+        store_state(scene, name, st)
+        _apply_state(scene, name, collection, st)
+    return cleared
 
 
 # ---------------------------------------------------------------------------

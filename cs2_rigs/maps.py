@@ -13,7 +13,7 @@ from pathlib import Path
 import bpy
 
 from .core import log as log_mod
-from .core import maplib, maplightmaps, maplights, proc
+from .core import maplib, maplightmaps, maplights, mapshaders, proc
 from .core.catalog import GameMap
 from .core.maplive import ENV_ONLY_PROP
 from .core.converter import failure_message
@@ -308,9 +308,26 @@ def upgrade_map_lightmaps(
         )
         if manifest is None:
             raise RuntimeError(f"{game_map.name} has no baked lightmaps in its game files.")
+        shader_specs = None
+        try:
+            extracted_shaders = mapshaders.extract_map_shaders(
+                session.converter,
+                Path(session.install.main_package),
+                Path(game_map.package),
+            )
+            if extracted_shaders:
+                shader_specs = extracted_shaders
+        except Exception as exc:
+            log_mod.logger.warning("could not read map shaders of %s: %s", game_map.name, exc)
         extras_path = work_dir / EXTRAS_NAME
+        extras_payload = {
+            "version": maplights.MANIFEST_VERSION,
+            "lightmaps": manifest.as_dict(),
+        }
+        if shader_specs:
+            extras_payload["shaders"] = shader_specs
         extras_path.write_text(
-            json.dumps({"version": maplights.MANIFEST_VERSION, "lightmaps": manifest.as_dict()}, separators=(",", ":")),
+            json.dumps(extras_payload, separators=(",", ":")),
             encoding="utf-8",
         )
         command = [

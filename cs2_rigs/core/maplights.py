@@ -67,7 +67,7 @@ from pathlib import Path
 from . import finish, maplive
 from .converter import Converter, ConverterError
 
-MANIFEST_VERSION = 3  # 3: maps also carry fog metadata and animated prop entities/clip files
+MANIFEST_VERSION = 4  # 4: maps also carry VMAT-derived shader specs (snow glint, glass, water, tint/UV2)
 UNIT = 0.0254  # metres per Source unit (one inch)
 LUMENS_PER_WATT = 683.0  # the efficacy Source2Viewer uses for glTF lights
 # CS2 exposes with eye adaptation and baked light probes; a fixed Blender render
@@ -164,6 +164,7 @@ class Extras:
     fog: dict | None = None
     animated_props: list[dict] | None = None
     lightmaps: dict | None = None
+    shaders: dict[str, dict] | None = None
 
     def as_dict(self) -> dict:
         return {
@@ -177,6 +178,7 @@ class Extras:
             "fog": self.fog,
             "animated_props": list(self.animated_props or ()),
             "lightmaps": self.lightmaps,
+            "shaders": dict(self.shaders) if self.shaders else None,
         }
 
 
@@ -490,8 +492,9 @@ def extract(
     props: bool = True,
     lightmaps: bool = False,
     lightmap_res: int = 0,
+    shaders: bool = True,
 ) -> Extras:
-    """Read a map's sky, lights, fog, indoor probes, animated props and baked lightmaps."""
+    """Read a map's sky, lights, fog, indoor probes, animated props, baked lightmaps and shader specs."""
     text = converter.dump(Path(map_package), f"maps/{map_name}/entities/default_ents.vents_c")
     entities = parse_entities(text)
     source = sky_source(entities)
@@ -533,6 +536,20 @@ def extract(
                 lightmap_data = manifest.as_dict()
         except Exception:
             lightmap_data = None
+    shader_data = None
+    if shaders and main_package is not None:
+        try:
+            from . import mapshaders
+
+            extracted_shaders = mapshaders.extract_map_shaders(
+                converter,
+                Path(main_package),
+                Path(map_package) if map_package is not None else None,
+            )
+            if extracted_shaders:
+                shader_data = extracted_shaders
+        except Exception:
+            shader_data = None
     return Extras(
         sky=sky,
         lights=lights,
@@ -542,6 +559,7 @@ def extract(
         fog=fog.as_dict() if fog is not None else None,
         animated_props=animated_props,
         lightmaps=lightmap_data,
+        shaders=shader_data,
     )
 
 

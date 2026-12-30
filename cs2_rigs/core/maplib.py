@@ -15,7 +15,7 @@ from pathlib import Path
 from . import proc
 
 STAMP_NAME = "build.json"
-STAMP_VERSION = 5  # 5: baked CS2 irradiance lightmaps (CS2_Live_Lightmap) on top of v4's live map features
+STAMP_VERSION = 6  # 6: VRF MIT map shaders (snow glint, glass, water, tint/UV2) and clean normals on top of v5 lightmaps
 
 
 def library_file(map_dir: Path, name: str) -> Path:

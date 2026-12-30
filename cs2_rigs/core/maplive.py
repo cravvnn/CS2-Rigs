@@ -35,6 +35,7 @@ LIVE_LIGHTS_SUFFIX = " Live Lights"
 LIVE_PROPS_SUFFIX = " Live Props"
 LIVE_FOG_GROUP_PREFIX = "CS2 Live Fog "
 LIVE_STATE_PROP = "cs2rig_live_state"
+LIVE_LAMP_SOURCE_PROP = "cs2rig_live_lamp_source"
 
 FOG_CACHE_VERSION = 1
 FOG_CLASSES = ("env_gradient_fog", "env_cubemap_fog")
@@ -737,6 +738,171 @@ def apply_tint(color: tuple[float, float, float], tint: tuple[float, float, floa
 
 
 # ---------------------------------------------------------------------------
+# Per-lamp mute, solo & dim helpers
+# ---------------------------------------------------------------------------
+
+
+def canonical_lamp_name(name: str) -> str:
+    """Resolve a live copy or source lamp name to its canonical lamp identifier."""
+    text = str(name or "").strip()
+    while text.endswith(" Live"):
+        text = text[: -len(" Live")].rstrip()
+    return text
+
+
+def _normalize_lamp_scales(lamp_scales) -> dict[str, float]:
+    if not lamp_scales:
+        return {}
+    items = lamp_scales.items() if isinstance(lamp_scales, dict) else lamp_scales
+    result: dict[str, float] = {}
+    for raw_name, raw_scale in items:
+        canon = canonical_lamp_name(raw_name)
+        if not canon:
+            continue
+        try:
+            scale = _clamp(float(raw_scale), 0.0, 4.0)
+        except (TypeError, ValueError):
+            continue
+        result[canon] = scale
+    return result
+
+
+def has_lamp_overrides(muted_lamps=(), solo_lamp: str = "", lamp_scales=None) -> bool:
+    """True when any lamp is muted, a solo lamp is set, or any scale differs from 1.0."""
+    if canonical_lamp_name(solo_lamp):
+        return True
+    if any(canonical_lamp_name(name) for name in (muted_lamps or ())):
+        return True
+    for scale in _normalize_lamp_scales(lamp_scales).values():
+        if abs(scale - 1.0) > 1e-4:
+            return True
+    return False
+
+
+def effective_lamp_energy(
+    base_energy: float,
+    interior: float,
+    lamp_name: str,
+    *,
+    muted_lamps=(),
+    solo_lamp: str = "",
+    lamp_scales: dict[str, float] | None = None,
+) -> float:
+    """Effective lamp energy after interior scaling and per-lamp mute/solo/dim."""
+    canon = canonical_lamp_name(lamp_name)
+    scales = _normalize_lamp_scales(lamp_scales)
+    scale = scales.get(canon, 1.0)
+    solo_canon = canonical_lamp_name(solo_lamp)
+    if solo_canon:
+        if canon != solo_canon:
+            return 0.0
+        return max(0.0, float(base_energy) * float(interior) * scale)
+    muted_set = {canonical_lamp_name(m) for m in (muted_lamps or ()) if canonical_lamp_name(m)}
+    if canon in muted_set:
+        return 0.0
+    return max(0.0, float(base_energy) * float(interior) * scale)
+
+
+@dataclass(frozen=True)
+class LiveEnvState:
+    """Frozen, serializable live-environment state for one map."""
+
+    preset: str = "default"
+    azimuth: float = 0.0
+    elevation: float = 35.0
+    sun_strength: float = 1.0
+    sun_angle_deg: float | None = None
+    kelvin: float = 6500.0
+    sky_strength: float = 1.0
+    sky_tint: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    interior: float = 1.0
+    fog_on: bool = False
+    fog_density: float = 1.0
+    fog_start: float = 10.0
+    fog_end: float = 250.0
+    fog_max_opacity: float = 0.5
+    fog_falloff: float = 1.0
+    fog_base_color: tuple[float, float, float] = FOG_FALLBACK_COLOR
+    fog_color: tuple[float, float, float] = FOG_FALLBACK_COLOR
+    fog_tint: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    props_on: bool = True
+    props_speed: float = 1.0
+    lightmap_on: bool = False
+    lightmap_strength: float = 1.0
+    muted_lamps: tuple[str, ...] = ()
+    solo_lamp: str = ""
+    lamp_scales: tuple[tuple[str, float], ...] = ()
+
+    def as_dict(self) -> dict:
+        return {
+            "preset": self.preset,
+            "azimuth": float(self.azimuth),
+            "elevation": float(self.elevation),
+            "sun_strength": float(self.sun_strength),
+            "sun_angle_deg": None if self.sun_angle_deg is None else float(self.sun_angle_deg),
+            "kelvin": float(self.kelvin),
+            "sky_strength": float(self.sky_strength),
+            "sky_tint": list(self.sky_tint),
+            "interior": float(self.interior),
+            "fog_on": bool(self.fog_on),
+            "fog_density": float(self.fog_density),
+            "fog_start": float(self.fog_start),
+            "fog_end": float(self.fog_end),
+            "fog_max_opacity": float(self.fog_max_opacity),
+            "fog_falloff": float(self.fog_falloff),
+            "fog_base_color": list(self.fog_base_color),
+            "fog_color": list(self.fog_color),
+            "fog_tint": list(self.fog_tint),
+            "props_on": bool(self.props_on),
+            "props_speed": float(self.props_speed),
+            "lightmap_on": bool(self.lightmap_on),
+            "lightmap_strength": float(self.lightmap_strength),
+            "muted_lamps": list(self.muted_lamps),
+            "solo_lamp": self.solo_lamp,
+            "lamp_scales": {name: float(scale) for name, scale in self.lamp_scales},
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict | None) -> "LiveEnvState":
+        if not isinstance(data, dict):
+            return cls()
+        raw_angle = data.get("sun_angle_deg")
+        sun_angle = None if raw_angle is None else _number(raw_angle, 0.0)
+        raw_muted = data.get("muted_lamps") or ()
+        muted = tuple(sorted({canonical_lamp_name(m) for m in raw_muted if canonical_lamp_name(m)}))
+        solo = canonical_lamp_name(str(data.get("solo_lamp") or ""))
+        scales_map = _normalize_lamp_scales(data.get("lamp_scales"))
+        scales = tuple(sorted((k, v) for k, v in scales_map.items() if abs(v - 1.0) > 1e-4))
+        return cls(
+            preset=str(data.get("preset") or "default"),
+            azimuth=_number(data.get("azimuth"), 0.0),
+            elevation=_number(data.get("elevation"), 35.0),
+            sun_strength=_number(data.get("sun_strength"), 1.0),
+            sun_angle_deg=sun_angle,
+            kelvin=_number(data.get("kelvin"), 6500.0),
+            sky_strength=_number(data.get("sky_strength"), 1.0),
+            sky_tint=_tuple3(data.get("sky_tint")) or (1.0, 1.0, 1.0),
+            interior=_number(data.get("interior"), 1.0),
+            fog_on=bool(data.get("fog_on", False)),
+            fog_density=_number(data.get("fog_density"), 1.0),
+            fog_start=_number(data.get("fog_start"), FOG_DEFAULT["start"]),
+            fog_end=_number(data.get("fog_end"), FOG_DEFAULT["end"]),
+            fog_max_opacity=_number(data.get("fog_max_opacity"), FOG_DEFAULT["max_opacity"]),
+            fog_falloff=_number(data.get("fog_falloff"), FOG_DEFAULT["falloff"]),
+            fog_base_color=_tuple3(data.get("fog_base_color")) or FOG_FALLBACK_COLOR,
+            fog_color=_tuple3(data.get("fog_color")) or FOG_FALLBACK_COLOR,
+            fog_tint=_tuple3(data.get("fog_tint")) or (1.0, 1.0, 1.0),
+            props_on=bool(data.get("props_on", True)),
+            props_speed=_number(data.get("props_speed"), 1.0),
+            lightmap_on=bool(data.get("lightmap_on", False)),
+            lightmap_strength=_number(data.get("lightmap_strength"), 1.0),
+            muted_lamps=muted,
+            solo_lamp=solo,
+            lamp_scales=scales,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Live state helpers
 # ---------------------------------------------------------------------------
 
@@ -777,6 +943,9 @@ def default_state(base_elevation: float = 35.0, fog: FogParams | None = None) ->
         "props_speed": 1.0,
         "lightmap_on": False,
         "lightmap_strength": 1.0,
+        "muted_lamps": [],
+        "solo_lamp": "",
+        "lamp_scales": {},
     }
 
 
@@ -807,7 +976,12 @@ def preset_state(
     if isinstance(current, dict):
         for name, value in current.items():
             if name not in _LIGHTING_KEYS:
-                state[name] = value
+                if isinstance(value, list):
+                    state[name] = list(value)
+                elif isinstance(value, dict):
+                    state[name] = dict(value)
+                else:
+                    state[name] = value
     raw = base_fog_color if base_fog_color is not None else FOG_FALLBACK_COLOR
     channels = [float(channel) for channel in list(raw)[:3]]
     while len(channels) < 3:

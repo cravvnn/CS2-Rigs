@@ -62,7 +62,7 @@ def ensure_v4(name: str) -> None:
     game_map = cs2_rigs._maps[name]
     library = maps.library_path(session.get(), game_map)
     stamp = maplib.read_stamp(library.parent)
-    stale = stamp is None or int(stamp.get("version", 0)) != maplib.STAMP_VERSION or not library.is_file()
+    stale = stamp is None or int(stamp.get("version", 0)) < 4 or not library.is_file()
     if stale:
         print("LIVEMAPS building", name, "v4 library (one time)...")
         started = time.time()
@@ -842,6 +842,17 @@ assert scene.world.name == f"CS2 Sky {env_name}" and scene.world.library is None
 assert scene.compositing_node_group is None
 print("LIVEMAPS env-only live preset + fog and Reset to Default work")
 
+# Per-lamp mute/solo/dim also works on Map Environment Only.
+env_lamp_names = maplive.map_lamp_names(scene, env_name)
+assert len(env_lamp_names) >= 2, env_lamp_names
+env_lamp_0 = env_lamp_names[0]
+assert maplive.toggle_lamp_mute(scene, env_name, env_lamp_0, context=context) is True
+assert bpy.data.collections.get(f"{env_name} Live Lights") is not None
+assert maplive.is_lamp_muted(scene, env_name, env_lamp_0) is True
+assert maplive.unmute_all_lamps(scene, env_name) == 1
+assert bpy.data.collections.get(f"{env_name} Live Lights") is None
+print("LIVEMAPS env-only per-lamp mute and unmute_all_lamps work cleanly")
+
 assert bpy.ops.cs2rig.remove_map(name=env_name) == {"FINISHED"}
 assert not maps.maps_in_scene(scene), "map still in scene"
 assert not [c for c in bpy.data.collections if c.get(MAP_NAME_PROP) == env_name]
@@ -858,5 +869,184 @@ assert bpy.data.node_groups.get(f"{maplive.LIVE_FOG_GROUP_PREFIX}{env_name}") is
 assert scene.get(core_maplive.LIVE_STATE_PROP) is None
 assert scene.world is None
 print("LIVEMAPS env-only remove_map left no collections, worlds, images, fog or state")
+
+# ---------------------------------------------------------------------------
+section("Per-Lamp Mute, Solo, Dim, Selection & Cycles Render")
+# ---------------------------------------------------------------------------
+wm.cs2rig_map = map_name
+wm.cs2rig_map_link = True
+wm.cs2rig_map_sky = True
+assert bpy.ops.cs2rig.add_map() == {"FINISHED"}
+collection = maps.maps_in_scene(scene)[map_name]
+assert collection.library is not None
+lamp_lib_path = Path(bpy.path.abspath(collection.library.filepath))
+lamp_lib_stamp = (lamp_lib_path.stat().st_size, lamp_lib_path.stat().st_mtime)
+
+lamp_names = maplive.map_lamp_names(scene, map_name)
+assert len(lamp_names) >= 2, f"expected >=2 lamps on {map_name}, got {lamp_names}"
+assert maplive.lamp_summary(scene, map_name) == (len(lamp_names), 0, "")
+assert bpy.data.collections.get(f"{map_name} Live Lights") is None
+
+# selected_map_lamp resolves linked _lights objects and rejects SUN + Studio lights.
+src_lights_coll = lights_collection(collection)
+src_lamps = [o for o in src_lights_coll.all_objects if o.type == "LIGHT" and o.data and o.data.type != "SUN"]
+src_sun = next(o for o in src_lights_coll.all_objects if o.type == "LIGHT" and o.data and o.data.type == "SUN")
+assert len(src_lamps) >= 2
+# Pick two lamps with non-zero base energy for meaningful energy assertions.
+src_lamps_sorted = sorted(src_lamps, key=lambda o: float(o.data.energy), reverse=True)
+lamp_a_obj = src_lamps_sorted[0]
+lamp_b_obj = src_lamps_sorted[1]
+lamp_a = core_maplive.canonical_lamp_name(lamp_a_obj.name)
+lamp_b = core_maplive.canonical_lamp_name(lamp_b_obj.name)
+lamp_a_base = float(lamp_a_obj.data.energy)
+lamp_b_base = float(lamp_b_obj.data.energy)
+assert lamp_a_base > 0.0 and lamp_b_base > 0.0
+
+context.view_layer.objects.active = lamp_a_obj
+sel_linked = maplive.selected_map_lamp(context, scene)
+assert sel_linked is not None and sel_linked[0] == map_name and sel_linked[1] == lamp_a and sel_linked[2] == lamp_a_obj
+
+context.view_layer.objects.active = src_sun
+assert maplive.selected_map_lamp(context, scene) is None, "SUN should not be treated as a map lamp"
+
+studio_light_data = bpy.data.lights.new("Studio Test Light", type="POINT")
+studio_light = bpy.data.objects.new("Studio Test Light", studio_light_data)
+scene.collection.objects.link(studio_light)
+context.view_layer.objects.active = studio_light
+assert maplive.selected_map_lamp(context, scene) is None, "Studio light should not be treated as a map lamp"
+bpy.data.objects.remove(studio_light, do_unlink=True)
+bpy.data.lights.remove(studio_light_data)
+
+# 1. Mute lamp_a on default linked map -> auto-materializes Live Lights!
+context.view_layer.objects.active = lamp_a_obj
+assert maplive.toggle_lamp_mute(scene, map_name, lamp_a, context=context) is True
+assert maplive.is_lamp_muted(scene, map_name, lamp_a) is True
+assert maplive.lamp_summary(scene, map_name) == (len(lamp_names), 1, "")
+assert excluded(src_lights_coll), "original lights should be excluded after muting a lamp"
+live_coll, live_suns, live_lamps = live_lights_layers()
+assert live_coll is not None and len(live_lamps) == len(src_lamps)
+live_by_canon = {
+    str(o.get(core_maplive.LIVE_LAMP_SOURCE_PROP)): o for o in live_lamps
+}
+assert lamp_a in live_by_canon and lamp_b in live_by_canon
+assert live_by_canon[lamp_a].data.energy == 0.0
+assert live_by_canon[lamp_a].hide_render is True
+assert live_by_canon[lamp_a].hide_viewport is False
+assert abs(live_by_canon[lamp_b].data.energy - lamp_b_base) < 1e-3
+assert live_by_canon[lamp_b].hide_render is False
+# Selection seamlessly moved to the local live copy, and selected_map_lamp resolves it.
+assert context.view_layer.objects.active == live_by_canon[lamp_a]
+sel_live = maplive.selected_map_lamp(context, scene)
+assert sel_live is not None and sel_live[0] == map_name and sel_live[1] == lamp_a and sel_live[2] == live_by_canon[lamp_a]
+assert (lamp_lib_path.stat().st_size, lamp_lib_path.stat().st_mtime) == lamp_lib_stamp, "linked library touched!"
+print(f"LIVEMAPS per-lamp mute: {lamp_a} muted (energy=0, hide_render=True, hide_viewport=False)")
+
+# 2. Solo lamp_a (overrides its mute!) -> lamp_a lit, all others silenced.
+assert maplive.set_lamp_solo(scene, map_name, lamp_a, context=context) == lamp_a
+assert maplive.solo_lamp(scene, map_name) == lamp_a
+assert abs(live_by_canon[lamp_a].data.energy - lamp_a_base) < 1e-3
+assert live_by_canon[lamp_a].hide_render is False
+for cname, lobj in live_by_canon.items():
+    if cname != lamp_a:
+        assert lobj.data.energy == 0.0 and lobj.hide_render is True
+# Toggle solo off -> returns to previous muted state on lamp_a.
+assert maplive.set_lamp_solo(scene, map_name, lamp_a, context=context) == ""
+assert maplive.solo_lamp(scene, map_name) == ""
+assert live_by_canon[lamp_a].data.energy == 0.0 and live_by_canon[lamp_a].hide_render is True
+assert abs(live_by_canon[lamp_b].data.energy - lamp_b_base) < 1e-3 and live_by_canon[lamp_b].hide_render is False
+print(f"LIVEMAPS per-lamp solo: {lamp_a} soloed then un-soloed cleanly")
+
+# 3. Per-lamp dim & boost + ToD preset preservation.
+assert abs(maplive.set_lamp_scale(scene, map_name, lamp_b, 0.25, context=context) - 0.25) < 1e-4
+assert abs(maplive.lamp_scale(scene, map_name, lamp_b) - 0.25) < 1e-4
+assert abs(live_by_canon[lamp_b].data.energy - lamp_b_base * 0.25) < 1e-3
+assert abs(maplive.set_lamp_scale(scene, map_name, lamp_b, 2.0, context=context) - 2.0) < 1e-4
+assert abs(live_by_canon[lamp_b].data.energy - lamp_b_base * 2.0) < 1e-3
+wm.cs2rig_live_preset = "night"
+live_coll, live_suns, live_lamps = live_lights_layers()
+live_by_canon = {str(o.get(core_maplive.LIVE_LAMP_SOURCE_PROP)): o for o in live_lamps}
+assert maplive.is_lamp_muted(scene, map_name, lamp_a) is True
+assert abs(maplive.lamp_scale(scene, map_name, lamp_b) - 2.0) < 1e-4
+assert live_by_canon[lamp_a].data.energy == 0.0
+assert abs(live_by_canon[lamp_b].data.energy - lamp_b_base * 2.5 * 2.0) < 1e-2
+print(f"LIVEMAPS per-lamp dim/boost: {lamp_b} x2.0 preserved across Night preset (interior x2.5)")
+
+# 4. Save + reopen preserves muted/soloed/dimmed state.
+lamp_save = out_dir / f"{map_name}_lamps.blend"
+bpy.ops.wm.save_as_mainfile(filepath=str(lamp_save), compress=True)
+bpy.ops.wm.open_mainfile(filepath=str(lamp_save))
+context = bpy.context
+scene = context.scene
+wm = context.window_manager
+assert maplive.is_lamp_muted(scene, map_name, lamp_a) is True
+assert abs(maplive.lamp_scale(scene, map_name, lamp_b) - 2.0) < 1e-4
+live_coll, live_suns, live_lamps = live_lights_layers()
+live_by_canon = {str(o.get(core_maplive.LIVE_LAMP_SOURCE_PROP)): o for o in live_lamps}
+assert live_by_canon[lamp_a].data.energy == 0.0 and live_by_canon[lamp_a].hide_render is True
+assert abs(live_by_canon[lamp_b].data.energy - lamp_b_base * 2.5 * 2.0) < 1e-2
+print("LIVEMAPS save + reopen preserved muted & dimmed lamp overrides")
+
+# 5. 2-frame Cycles comparison render proving visible lighting difference!
+render_lamps_dir = Path(r"D:\cs2-rigs-scratch\v0110-overnight\renders_lamps")
+render_lamps_dir.mkdir(parents=True, exist_ok=True)
+# Aim camera at the area illuminated by lamp_a under Night preset (interior lamps dominate).
+lamp_a_loc = live_by_canon[lamp_a].matrix_world.translation.copy()
+cam_data = bpy.data.cameras.new("Lamp Check Camera")
+cam_obj = bpy.data.objects.new("Lamp Check Camera", cam_data)
+scene.collection.objects.link(cam_obj)
+cam_obj.location = lamp_a_loc + Vector((3.5, -3.5, -0.5))
+direction = (lamp_a_loc - Vector((0.0, 0.0, 1.0))) - cam_obj.location
+cam_obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+scene.camera = cam_obj
+scene.render.resolution_x = 160
+scene.render.resolution_y = 90
+scene.render.resolution_percentage = 100
+scene.render.image_settings.file_format = "PNG"
+scene.render.image_settings.color_mode = "RGB"
+scene.render.engine = "CYCLES"
+scene.cycles.device = "CPU"
+scene.cycles.samples = 8
+scene.cycles.use_denoising = False
+scene.cycles.use_adaptive_sampling = False
+
+# Frame 1: all lamps on (unmute_all_lamps while keeping Night preset).
+cleared = maplive.unmute_all_lamps(scene, map_name)
+assert cleared >= 2, cleared
+default_png = render_lamps_dir / "default_lamps.png"
+scene.render.filepath = str(default_png)
+bpy.ops.render.render(write_still=True)
+
+# Frame 2: mute lamp_a and solo lamp_b (silencing lamp_a completely).
+maplive.toggle_lamp_mute(scene, map_name, lamp_a)
+maplive.set_lamp_solo(scene, map_name, lamp_b)
+solo_png = render_lamps_dir / "lamp_solo_muted.png"
+scene.render.filepath = str(solo_png)
+bpy.ops.render.render(write_still=True)
+
+img_a = bpy.data.images.load(str(default_png), check_existing=False)
+img_b = bpy.data.images.load(str(solo_png), check_existing=False)
+try:
+    pix_a = list(img_a.pixels)
+    pix_b = list(img_b.pixels)
+    mean_diff = sum(abs(a - b) for a, b in zip(pix_a, pix_b)) / max(len(pix_a), 1)
+finally:
+    bpy.data.images.remove(img_a)
+    bpy.data.images.remove(img_b)
+bpy.data.objects.remove(cam_obj, do_unlink=True)
+bpy.data.cameras.remove(cam_data)
+assert mean_diff > 1e-4, f"renders did not visibly differ (mean_diff={mean_diff})"
+print(f"LIVEMAPS Cycles 2-frame lamp render diff: {mean_diff:.5f} ({default_png} vs {solo_png})")
+
+# 6. unmute_all_lamps + reset_map_default + remove_map leave 0 orphans!
+assert maplive.unmute_all_lamps(scene, map_name) >= 2
+assert bpy.ops.cs2rig.reset_map_default(name=map_name) == {"FINISHED"}
+assert bpy.data.collections.get(f"{map_name} Live Lights") is None
+assert maplive.lamp_summary(scene, map_name) == (len(lamp_names), 0, "")
+assert bpy.ops.cs2rig.remove_map(name=map_name) == {"FINISHED"}
+assert not maps.maps_in_scene(scene)
+assert not [c for c in bpy.data.collections if c.get(maplive.LIVE_MAP_PROP)]
+assert not [o for o in bpy.data.objects if o.get(maplive.LIVE_MAP_PROP)]
+assert scene.get(core_maplive.LIVE_STATE_PROP) is None
+print("LIVEMAPS per-lamp reset + remove_map left 0 orphans")
 
 print("\nLIVEMAPS CHECK OK")

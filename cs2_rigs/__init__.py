@@ -36,6 +36,7 @@ from .core import props as props_core
 from .core import skins as skins_mod
 from .core import stickers as stickers_mod
 from .core import studio as studio_core
+from .core import ui_layout
 from .core import viewmodel as vm_core
 from .core import world_fx as wf_core
 from .core.download import CLI_VERSION
@@ -92,6 +93,7 @@ _syncing_live = False
 _syncing_vfx = False
 _syncing_world_fx = False
 _syncing_weather = False
+_syncing_lamp = False
 _vfx_preset_items: list[tuple[str, str, str]] = [
     (vfx_core.PRESETS[key].key, vfx_core.PRESETS[key].label, vfx_core.PRESETS[key].description)
     for key in vfx_core.PRESET_ORDER
@@ -475,6 +477,74 @@ def _on_live_target_changed(self, context) -> None:
     if _syncing_live or context is None or getattr(context, "scene", None) is None:
         return
     _sync_live_controls(context)
+
+
+def _selected_map_lamp(context) -> tuple[str, str, bpy.types.Object | None] | None:
+    """Return ``(map_name, lamp_name, lamp_obj)`` when a CS2 map lamp is active, else ``None``."""
+    fn = getattr(maplive_mod, "selected_map_lamp", None)
+    if fn is None or context is None:
+        return None
+    try:
+        res = fn(context)
+    except Exception:
+        return None
+    if res is None:
+        return None
+    if isinstance(res, tuple) and len(res) >= 2:
+        map_name = str(res[0] or "")
+        second = res[1]
+        if isinstance(second, str):
+            lamp_name = second
+            lamp_obj = getattr(context, "active_object", None)
+        else:
+            lamp_obj = second
+            lamp_name = str(getattr(second, "name", "") or "")
+        return (map_name, lamp_name, lamp_obj) if (map_name and lamp_name) else None
+    lamp_name = str(getattr(res, "name", "") or "")
+    map_name = _target_live_map(context)
+    return (map_name, lamp_name, res) if (map_name and lamp_name) else None
+
+
+def _sync_lamp_controls(context) -> None:
+    """Sync the per-lamp power slider to the active CS2 map lamp (zero I/O)."""
+    global _syncing_lamp
+    if context is None or getattr(context, "scene", None) is None or getattr(context, "window_manager", None) is None:
+        return
+    sel = _selected_map_lamp(context)
+    if sel is None:
+        return
+    fn = getattr(maplive_mod, "lamp_scale", None)
+    if fn is None:
+        return
+    map_name, lamp_name, _lamp_obj = sel
+    _syncing_lamp = True
+    try:
+        scale = float(fn(context.scene, map_name, lamp_name))
+        context.window_manager.cs2rig_lamp_scale = max(0.0, min(4.0, scale))
+    except Exception:
+        pass
+    finally:
+        _syncing_lamp = False
+
+
+def _on_lamp_scale_changed(self, context) -> None:
+    """Update the selected CS2 map lamp's intensity multiplier live."""
+    if _syncing_lamp or context is None or getattr(context, "scene", None) is None:
+        return
+    sel = _selected_map_lamp(context)
+    if sel is None:
+        return
+    fn = getattr(maplive_mod, "set_lamp_scale", None)
+    if fn is None:
+        return
+    map_name, lamp_name, _lamp_obj = sel
+    try:
+        fn(context.scene, map_name, lamp_name, float(self.cs2rig_lamp_scale), context=context)
+    except TypeError:
+        fn(context.scene, map_name, lamp_name, float(self.cs2rig_lamp_scale))
+    except Exception as exc:
+        log_mod.logger.exception("updating lamp scale for %s/%s failed", map_name, lamp_name)
+        self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update map lamp power."
 
 
 def _hdri_enum(self, context):
@@ -1020,7 +1090,7 @@ _MSGBUS_OWNER = object()
 
 
 def _on_active_object_changed() -> None:
-    """Sync Utility FX & Combat VFX controls whenever the active object changes in the viewport."""
+    """Sync Utility FX, Combat VFX & per-lamp controls whenever the active object changes."""
     context = bpy.context
     if context is None or getattr(context, "window_manager", None) is None:
         return
@@ -1029,6 +1099,8 @@ def _on_active_object_changed() -> None:
         _sync_world_fx_controls(context)
     if active is not None and importer.weapon_root(active) is not None:
         _sync_vfx_controls(context)
+    if active is not None and _selected_map_lamp(context) is not None:
+        _sync_lamp_controls(context)
 
 
 def _subscribe_selection_msgbus() -> None:
@@ -4918,6 +4990,103 @@ class CS2RIG_OT_cancel_fx_previews(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class CS2RIG_OT_switch_ui_tab(bpy.types.Operator):
+    bl_idname = "cs2rig.switch_ui_tab"
+    bl_label = "Switch Workspace"
+    bl_description = "Switch the active CS2 Rigs workspace tab"
+
+    tab: StringProperty(default=ui_layout.TAB_CHARACTER)
+
+    def execute(self, context):
+        wm = context.window_manager
+        if self.tab in ui_layout.TAB_ORDER:
+            wm.cs2rig_ui_tab = self.tab
+        wm.cs2rig_ui_all = False
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_toggle_lamp_mute(bpy.types.Operator):
+    bl_idname = "cs2rig.toggle_lamp_mute"
+    bl_label = "Mute Lamp"
+    bl_description = "Mute or unmute the selected CS2 map lamp"
+    bl_options = {"UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            _selected_map_lamp(context) is not None
+            and getattr(maplive_mod, "toggle_lamp_mute", None) is not None
+        )
+
+    @_reports_errors
+    def execute(self, context):
+        sel = _selected_map_lamp(context)
+        fn = getattr(maplive_mod, "toggle_lamp_mute", None)
+        if sel is None or fn is None:
+            return {"CANCELLED"}
+        map_name, lamp_name, _obj = sel
+        try:
+            fn(context.scene, map_name, lamp_name, context=context)
+        except TypeError:
+            fn(context.scene, map_name, lamp_name)
+        _sync_lamp_controls(context)
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_toggle_lamp_solo(bpy.types.Operator):
+    bl_idname = "cs2rig.toggle_lamp_solo"
+    bl_label = "Solo Lamp"
+    bl_description = "Solo or unsolo the selected CS2 map lamp"
+    bl_options = {"UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            _selected_map_lamp(context) is not None
+            and getattr(maplive_mod, "set_lamp_solo", None) is not None
+        )
+
+    @_reports_errors
+    def execute(self, context):
+        sel = _selected_map_lamp(context)
+        fn = getattr(maplive_mod, "set_lamp_solo", None)
+        if sel is None or fn is None:
+            return {"CANCELLED"}
+        map_name, lamp_name, _obj = sel
+        try:
+            fn(context.scene, map_name, lamp_name, context=context)
+        except TypeError:
+            fn(context.scene, map_name, lamp_name)
+        _sync_lamp_controls(context)
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_unmute_all_lamps(bpy.types.Operator):
+    bl_idname = "cs2rig.unmute_all_lamps"
+    bl_label = "Unmute All"
+    bl_description = "Unmute all lamps and clear solo in the active CS2 map"
+    bl_options = {"UNDO"}
+
+    name: StringProperty(default="")
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            bool(_target_live_map(context))
+            and getattr(maplive_mod, "unmute_all_lamps", None) is not None
+        )
+
+    @_reports_errors
+    def execute(self, context):
+        map_name = self.name or _target_live_map(context)
+        fn = getattr(maplive_mod, "unmute_all_lamps", None)
+        if not map_name or fn is None:
+            return {"CANCELLED"}
+        fn(context.scene, map_name)
+        _sync_lamp_controls(context)
+        return {"FINISHED"}
+
+
 def _draw_update(layout) -> None:
     """The top row: whether a newer CS2 Rigs is out. Updating is always the user's choice."""
     if updater.status == "available":
@@ -5253,6 +5422,35 @@ def _draw_parts(body, context, target: bpy.types.Object | None) -> None:
         return
     body.separator()
     body.label(text="Part Controls", icon="BONE_DATA")
+    if not added:
+        body.operator("cs2rig.build_part_rig", icon="CON_KINEMATIC")
+        body.label(text=_parts_summary(target), icon="INFO")
+        return
+    clip = weapon_rig.clip_mode(root)
+    row = body.row(align=True)
+    op = row.operator("cs2rig.part_clip_mode", text="Rig Mode", depress=not clip, icon="ARMATURE_DATA")
+    op.clip = False
+    op = row.operator("cs2rig.part_clip_mode", text="Clip Mode", depress=clip, icon="ACTION")
+    op.clip = True
+    body.operator("cs2rig.select_parts", icon="BONE_DATA")
+    body.operator("cs2rig.remove_part_rig", icon="X")
+    body.label(text=_parts_summary(target), icon="INFO")
+    if context.mode != "POSE":
+        body.label(text="Pose Mode shows the part controls.", icon="INFO")
+
+
+def _draw_weapon_parts_section(layout, context, target: bpy.types.Object | None) -> None:
+    """Standalone Weapon Parts card shown in the Animate workspace tab."""
+    root = importer.weapon_root(target) if target is not None else None
+    if root is None or root.type != "ARMATURE":
+        return
+    found = weapon_rig.parts(root)
+    added = weapon_rig.has_rig(root)
+    if not found and not added:
+        return
+    body = _section(layout, "cs2rig_weapon_parts", "Weapon Parts", _parts_summary(target) or "None")
+    if body is None:
+        return
     if not added:
         body.operator("cs2rig.build_part_rig", icon="CON_KINEMATIC")
         body.label(text=_parts_summary(target), icon="INFO")
@@ -5966,6 +6164,56 @@ def _draw_map(
             live_col.prop(wm, "cs2rig_sun_temperature")
             live_col.prop(wm, "cs2rig_sky_strength")
             live_col.prop(wm, "cs2rig_interior_lights")
+            lamp_summary_fn = getattr(maplive_mod, "lamp_summary", None)
+            if lamp_summary_fn is not None:
+                try:
+                    raw_summary = lamp_summary_fn(context.scene, target)
+                except Exception:
+                    raw_summary = None
+                summary_text = ""
+                if isinstance(raw_summary, dict):
+                    solo_name = str(raw_summary.get("solo") or "")
+                    muted_count = int(raw_summary.get("muted") or 0)
+                    if solo_name:
+                        summary_text = f"Solo: {solo_name}"
+                    elif muted_count > 0:
+                        summary_text = f"{muted_count} muted"
+                elif isinstance(raw_summary, (tuple, list)) and len(raw_summary) >= 2:
+                    muted_count = int(raw_summary[0] or 0)
+                    solo_name = str(raw_summary[1] or "")
+                    if solo_name:
+                        summary_text = f"Solo: {solo_name}"
+                    elif muted_count > 0:
+                        summary_text = f"{muted_count} muted"
+                elif isinstance(raw_summary, str):
+                    summary_text = raw_summary
+                if summary_text:
+                    lrow = live_col.row(align=True)
+                    lrow.label(text=summary_text, icon="LIGHT")
+                    op = lrow.operator("cs2rig.unmute_all_lamps", text="Unmute All", icon="HIDE_OFF")
+                    op.name = target
+            sel_lamp = _selected_map_lamp(context)
+            if sel_lamp is not None and sel_lamp[0] == target:
+                map_name, lamp_name, _lamp_obj = sel_lamp
+                muted_fn = getattr(maplive_mod, "is_lamp_muted", None)
+                solo_fn = getattr(maplive_mod, "solo_lamp", None)
+                is_muted = bool(muted_fn(context.scene, map_name, lamp_name)) if muted_fn is not None else False
+                is_solo = (solo_fn(context.scene, map_name) == lamp_name) if solo_fn is not None else False
+                live_col.label(text=f"Lamp: {lamp_name}", icon="LIGHT")
+                lrow = live_col.row(align=True)
+                lrow.operator(
+                    "cs2rig.toggle_lamp_mute",
+                    text="Unmute" if is_muted else "Mute",
+                    depress=is_muted,
+                    icon="HIDE_ON" if is_muted else "HIDE_OFF",
+                )
+                lrow.operator(
+                    "cs2rig.toggle_lamp_solo",
+                    text="Unsolo" if is_solo else "Solo",
+                    depress=is_solo,
+                    icon="SOLO_ON" if is_solo else "SOLO_OFF",
+                )
+                live_col.prop(wm, "cs2rig_lamp_scale", slider=True)
             live_col.prop(wm, "cs2rig_fog_on")
             fog_col = live_col.column(use_property_split=True)
             fog_col.enabled = bool(wm.cs2rig_fog_on)
@@ -5993,7 +6241,9 @@ def _draw_map(
                 else:
                     live_col.label(text="Baked lightmaps not in this build", icon="INFO")
                     op = live_col.operator(
-                        "cs2rig.upgrade_map_lightmaps", text="Upgrade Map for Lightmaps", icon="IMAGE_DATA"
+                        "cs2rig.upgrade_map_lightmaps",
+                        text="Upgrade Map (Lightmaps & Shaders)",
+                        icon="IMAGE_DATA",
                     )
                     op.name = target
                 if maplive_mod.has_wetness(target_collection):
@@ -6173,19 +6423,94 @@ class CS2RIG_PT_main(bpy.types.Panel):
         weapon_target = _weapon_target(context)
         standalone = weapon_target if weapon_target is not None and importer.is_standalone_weapon(weapon_target) else None
         holstered_target = weapon_target if weapon_target is not None and importer.is_holstered_weapon(weapon_target) else None
-        if holstered_target is not None:
-            layout.label(text=f"Acting on Holstered · {_holstered_title(holstered_target)}", icon="OBJECT_DATA")
+        active = getattr(context, "active_object", None)
+        sel_lamp = _selected_map_lamp(context)
+        util_fx = world_fx.utility_fx_root(active) if active is not None else None
+        w_root = world_fx.weather_root(context.scene)
+        is_weather_active = (
+            active is not None
+            and w_root is not None
+            and (active is w_root or active.parent is w_root)
+        )
+        wprop = world_props.world_prop_root(active) if active is not None else None
+        prop_active = None
+        if active is not None:
+            if active.get(props_mod.PROP_ROOT_PROP):
+                prop_active = active
+            elif active.parent is not None and active.parent.get(props_mod.PROP_ROOT_PROP):
+                prop_active = active.parent
+
+        selection_kind = "none"
+        selection_label = ""
+        status_text = ""
+        status_icon = "NONE"
+        if sel_lamp is not None:
+            selection_kind = "map_lamp"
+            selection_label = sel_lamp[1]
+            status_text = f"Acting on Lamp · {sel_lamp[1]}"
+            status_icon = "LIGHT"
+        elif util_fx is not None:
+            selection_kind = "utility_fx"
+            selection_label = util_fx.name
+            status_text = f"Acting on FX · {util_fx.name}"
+            status_icon = "SHADERFX"
+        elif is_weather_active:
+            selection_kind = "weather"
+            selection_label = w_root.name
+            status_text = "Acting on Weather"
+            status_icon = "SHADERFX"
+        elif wprop is not None:
+            selection_kind = "world_prop"
+            selection_label = wprop.name
+            status_text = f"Acting on World Prop · {wprop.name}"
+            status_icon = "MESH_CUBE"
+        elif prop_active is not None:
+            selection_kind = "prop"
+            selection_label = props_mod.prop_label(prop_active)
+            status_text = f"Acting on Prop · {selection_label}"
+            status_icon = "MESH_CUBE"
+        elif holstered_target is not None:
+            selection_kind = "holstered"
+            selection_label = _holstered_title(holstered_target)
+            status_text = f"Acting on Holstered · {selection_label}"
+            status_icon = "OBJECT_DATA"
         elif standalone is not None:
-            layout.label(text=f"Acting on {_standalone_title(standalone)}", icon="OBJECT_DATA")
+            selection_kind = "weapon"
+            selection_label = _standalone_title(standalone)
+            status_text = f"Acting on {selection_label}"
+            status_icon = "OBJECT_DATA"
         elif is_fp:
-            layout.label(text=f"Acting on First-Person · {_agent_title(armature)}", icon="VIEW_CAMERA")
+            selection_kind = "fp_arms"
+            selection_label = _agent_title(armature)
+            status_text = f"Acting on First-Person · {selection_label}"
+            status_icon = "VIEW_CAMERA"
         elif armature is not None:
-            layout.label(text=f"Acting on {_agent_title(armature)}", icon="ARMATURE_DATA")
+            selection_kind = "agent"
+            selection_label = _agent_title(armature)
+            status_text = f"Acting on {selection_label}"
+            status_icon = "ARMATURE_DATA"
+
         scene_maps = maps.maps_in_scene(context.scene)
         wroot = importer.weapon_root(weapon_target) if weapon_target is not None else None
         wkey = importer.weapon_key(wroot) if wroot is not None else ""
         held_wkey = wkey if (armature is not None and weapon_target is armature) else None
-        layout.label(text=_next_hint(context, armature, standalone, scene_maps, wkey=held_wkey), icon="INFO")
+
+        status_box = layout.box() if _agent_items else layout
+        if status_text:
+            srow = status_box.row(align=True)
+            srow.label(text=status_text, icon=status_icon)
+            if _agent_items:
+                jump = ui_layout.context_jump_target(
+                    wm.cs2rig_ui_tab,
+                    show_all=bool(wm.cs2rig_ui_all),
+                    selection_kind=selection_kind,
+                    selection_label=selection_label,
+                )
+                if jump is not None:
+                    op = srow.operator("cs2rig.switch_ui_tab", text=jump[1], icon="FORWARD")
+                    op.tab = jump[0]
+        status_box.label(text=_next_hint(context, armature, standalone, scene_maps, wkey=held_wkey), icon="INFO")
+
         if armature is not None and _pose_rig(armature).has_rig(armature) and _pose_rig(armature).clip_mode(armature):
             box = layout.box()
             box.label(text="Clip Mode: playing game animation.", icon="ACTION")
@@ -6198,48 +6523,101 @@ class CS2RIG_PT_main(bpy.types.Panel):
             layout.operator("cs2rig.open_log_folder", icon="FILE_FOLDER")
         if not _agent_items:
             return
-        _draw_agent(layout, context, armature)
+
+        # 4-mode workspace bar + All & Tools toggles.
+        bar = layout.row(align=True)
+        tabs = bar.row(align=True)
+        tabs.enabled = not bool(wm.cs2rig_ui_all)
+        tabs.prop(wm, "cs2rig_ui_tab", expand=True)
+        toggles = bar.row(align=True)
+        toggles.prop(wm, "cs2rig_ui_all", text="", icon="ALIGN_JUSTIFY", toggle=True)
+        toggles.prop(wm, "cs2rig_ui_tools", text="", icon="PREFERENCES", toggle=True)
+
+        # Compact 1-row Quick Browsers strip.
+        qrow = layout.row(align=True)
+        qrow.operator("cs2rig.browse_clips", text="Clips", icon="ACTION")
+        qrow.operator("cs2rig.browse_combat_vfx", text="FX", icon="SHADERFX")
+        qrow.operator("cs2rig.browse_world_props", text="Props", icon="MESH_CUBE")
+        qrow.operator("cs2rig.browse_studio", text="Looks", icon="WORLD")
+
         has_weapon = bool(wkey)
-        _draw_weapon(layout, context, weapon_target, armature, wkey=wkey, wroot=wroot)
-        _draw_loadouts(layout, context)
         eff_weapon = wroot if wroot is not None else weapon_target
-        if has_weapon:
-            _draw_stickers(layout, context, eff_weapon)
-        applied_patches = patches.applied_patches(armature) if (armature is not None and not is_fp) else []
-        patch_slots = _patch_slots_for(context) if (armature is not None and not is_fp) else None
-        patch_agent = (
-            armature is not None
-            and not is_fp
-            and (
-                bool(applied_patches)
-                or (patch_slots is not None and any(item[0] != "NONE" for item in patch_slots))
-            )
+        show_all = bool(wm.cs2rig_ui_all)
+        active_tab = wm.cs2rig_ui_tab
+        sections = ui_layout.visible_sections(
+            active_tab,
+            show_all=show_all,
+            show_tools=bool(wm.cs2rig_ui_tools),
         )
-        if has_weapon or patch_agent:
-            _draw_attachments(
-                layout,
-                context,
-                eff_weapon,
-                armature,
-                has_weapon=has_weapon,
-                applied_patches=applied_patches,
-                patch_slots=patch_slots,
-            )
-        if has_weapon and not holstered_target and combat_vfx.is_firearm(wkey):
-            _draw_combat_vfx(layout, context, eff_weapon, wkey)
-        if armature is not None:
-            _draw_gloves(layout, context, armature)
-            _draw_animation(layout, context, armature, held_wkey=held_wkey)
-            if is_fp:
-                _draw_pov(layout, context, armature)
-                _draw_pose(layout, context, armature)
-            else:
-                _draw_pose(layout, context, armature)
-        _draw_props(layout, context)
-        _draw_world_fx(layout, context)
-        _draw_map(layout, context, scene_maps)
-        _draw_studio(layout, context)
-        _draw_tools(layout, context)
+
+        if not show_all and active_tab == ui_layout.TAB_ANIMATE and armature is None and not has_weapon:
+            empty_box = layout.box()
+            empty_box.label(text="Import an agent or weapon first", icon="INFO")
+            op = empty_box.operator("cs2rig.switch_ui_tab", text="Open Character", icon="USER")
+            op.tab = ui_layout.TAB_CHARACTER
+
+        for sec in sections:
+            if sec == "agent":
+                _draw_agent(layout, context, armature)
+            elif sec == "weapon":
+                _draw_weapon(layout, context, weapon_target, armature, wkey=wkey, wroot=wroot)
+            elif sec == "loadouts":
+                _draw_loadouts(layout, context)
+            elif sec == "stickers":
+                if has_weapon:
+                    _draw_stickers(layout, context, eff_weapon)
+            elif sec == "attachments":
+                applied_patches = patches.applied_patches(armature) if (armature is not None and not is_fp) else []
+                patch_slots = _patch_slots_for(context) if (armature is not None and not is_fp) else None
+                patch_agent = (
+                    armature is not None
+                    and not is_fp
+                    and (
+                        bool(applied_patches)
+                        or (patch_slots is not None and any(item[0] != "NONE" for item in patch_slots))
+                    )
+                )
+                if has_weapon or patch_agent:
+                    _draw_attachments(
+                        layout,
+                        context,
+                        eff_weapon,
+                        armature,
+                        has_weapon=has_weapon,
+                        applied_patches=applied_patches,
+                        patch_slots=patch_slots,
+                    )
+            elif sec == "combat_vfx":
+                if has_weapon and not holstered_target and combat_vfx.is_firearm(wkey):
+                    _draw_combat_vfx(layout, context, eff_weapon, wkey)
+                elif not show_all:
+                    note = layout.box()
+                    note.label(text="Select a firearm to add Weapon Shot FX", icon="INFO")
+            elif sec == "gloves":
+                if armature is not None:
+                    _draw_gloves(layout, context, armature)
+            elif sec == "animation":
+                if armature is not None:
+                    _draw_animation(layout, context, armature, held_wkey=held_wkey)
+            elif sec == "pov":
+                if armature is not None and is_fp:
+                    _draw_pov(layout, context, armature)
+            elif sec == "pose":
+                if armature is not None:
+                    _draw_pose(layout, context, armature)
+            elif sec == "weapon_parts":
+                if has_weapon:
+                    _draw_weapon_parts_section(layout, context, eff_weapon)
+            elif sec == "props":
+                _draw_props(layout, context)
+            elif sec == "world_fx":
+                _draw_world_fx(layout, context)
+            elif sec == "map":
+                _draw_map(layout, context, scene_maps)
+            elif sec == "studio":
+                _draw_studio(layout, context)
+            elif sec == "tools":
+                _draw_tools(layout, context)
 
 
 _classes = (
@@ -6353,6 +6731,10 @@ _classes = (
     CS2RIG_OT_remove_world_prop,
     CS2RIG_OT_build_fx_previews,
     CS2RIG_OT_cancel_fx_previews,
+    CS2RIG_OT_switch_ui_tab,
+    CS2RIG_OT_toggle_lamp_mute,
+    CS2RIG_OT_toggle_lamp_solo,
+    CS2RIG_OT_unmute_all_lamps,
     CS2RIG_PT_main,
 )
 
@@ -7390,6 +7772,35 @@ def register():
         default=True,
         update=_on_weather_setting_changed,
     )
+    wm.cs2rig_ui_tab = EnumProperty(
+        name="Workspace",
+        items=ui_layout.TAB_ITEMS,
+        default=ui_layout.TAB_CHARACTER,
+        options={"SKIP_SAVE"},
+    )
+    wm.cs2rig_ui_all = BoolProperty(
+        name="Show All",
+        description="Show every CS2 Rigs section stacked in one column (Classic layout)",
+        default=False,
+        options={"SKIP_SAVE"},
+    )
+    wm.cs2rig_ui_tools = BoolProperty(
+        name="Tools",
+        description="Show the Tools drawer (updates, cache and logs)",
+        default=False,
+        options={"SKIP_SAVE"},
+    )
+    wm.cs2rig_lamp_scale = FloatProperty(
+        name="Lamp Power",
+        description="Intensity multiplier for the selected map lamp",
+        min=0.0,
+        max=4.0,
+        soft_max=2.5,
+        default=1.0,
+        precision=2,
+        update=_on_lamp_scale_changed,
+        options={"SKIP_SAVE"},
+    )
     wm.cs2rig_error = StringProperty(name="Last Error")
 
 
@@ -7424,6 +7835,10 @@ def unregister():
     wm = bpy.types.WindowManager
     for name in (
         "cs2rig_error",
+        "cs2rig_lamp_scale",
+        "cs2rig_ui_tools",
+        "cs2rig_ui_all",
+        "cs2rig_ui_tab",
         "cs2rig_weather_auto_wet",
         "cs2rig_weather_freeze",
         "cs2rig_weather_bounds",

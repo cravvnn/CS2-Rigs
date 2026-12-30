@@ -16,19 +16,22 @@ material gets the shared `CS2_Live_Wetness` node group.
 from __future__ import annotations
 
 import ctypes
+import gc
 import json
 import math
 import sys
 from pathlib import Path
 
+import bmesh
 import bpy
+import numpy as np
 from mathutils import Matrix
 
 if __package__:
-    from .core import maplightmaps, maplights, maplive
+    from .core import maplightmaps, maplights, maplive, mapshaders
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from core import maplightmaps, maplights, maplive  # noqa: E402
+    from core import maplightmaps, maplights, maplive, mapshaders  # noqa: E402
 
 MAP_NAME_PROP = "cs2rig_map"
 SKY_WORLD_PROP = "cs2rig_sky_world"
@@ -39,7 +42,17 @@ PROBE_LABEL_PROP = "cs2rig_probe_label"
 LIGHT_CLASS_PROP = "cs2rig_light_class"
 LIGHT_TARGET_PROP = "cs2rig_light_target"
 MAP_EXTRAS_VERSION = maplights.MANIFEST_VERSION
-EXTRAS_VERSIONS = (2, 3)
+EXTRAS_VERSIONS = (2, 3, 4)
+
+SHADERS_READY_PROP = mapshaders.SHADERS_READY_PROP
+SHADER_STATS_PROP = mapshaders.SHADER_STATS_PROP
+SNOW_GLINT_GROUP_NAME = mapshaders.SNOW_GLINT_GROUP_NAME
+GLASS_GROUP_NAME = mapshaders.GLASS_GROUP_NAME
+WATER_GROUP_NAME = mapshaders.WATER_GROUP_NAME
+TINT_NODE_NAME = mapshaders.TINT_NODE_NAME
+NORMALS_CLEANED_PROP = mapshaders.NORMALS_CLEANED_PROP
+MAP_SHADER_KIND_PROP = "cs2rig_shader_kind"
+UV2_DETAIL_NODE_NAME = "CS2_Map_UV2_Detail"
 
 ANIMATED_SUFFIX = maplive.ANIMATED_SUFFIX
 ANIMATED_COLLECTION_PROP = maplive.ANIMATED_COLLECTION_PROP
@@ -111,8 +124,15 @@ def _read_extras(path: Path | None) -> dict | None:
     return data if isinstance(data, dict) and data.get("version") in EXTRAS_VERSIONS else None
 
 
-def _set_allocator_soft_limit(limit_bytes: int = 2 << 30) -> bool:
-    """Hint tbbmalloc to return freed arenas to the OS during large map builds."""
+_TBBMALLOC_LIB = None
+_TBBMALLOC_SEARCHED = False
+
+
+def _load_tbbmalloc():
+    global _TBBMALLOC_LIB, _TBBMALLOC_SEARCHED
+    if _TBBMALLOC_SEARCHED:
+        return _TBBMALLOC_LIB
+    _TBBMALLOC_SEARCHED = True
     try:
         root = Path(bpy.app.binary_path).parent
         names = ("tbbmalloc.dll",) if sys.platform == "win32" else ("libtbbmalloc.so.2", "libtbbmalloc.so")
@@ -130,19 +150,141 @@ def _set_allocator_soft_limit(limit_bytes: int = 2 << 30) -> bool:
                 if dll is not None:
                     break
         if dll is None:
-            return False
+            return None
         lib = ctypes.CDLL(str(dll))
         lib.scalable_allocation_mode.argtypes = [ctypes.c_int, ctypes.c_size_t]
         lib.scalable_allocation_mode.restype = ctypes.c_int
+        lib.scalable_allocation_command.argtypes = [ctypes.c_int, ctypes.c_void_p]
+        lib.scalable_allocation_command.restype = ctypes.c_int
+        _TBBMALLOC_LIB = lib
+        return lib
+    except Exception:
+        return None
+
+
+def _set_allocator_soft_limit(limit_bytes: int = 2 << 30) -> bool:
+    """Hint tbbmalloc to return freed arenas to the OS during large map builds."""
+    try:
+        lib = _load_tbbmalloc()
+        if lib is None:
+            return False
         return lib.scalable_allocation_mode(1, int(limit_bytes)) == 0
     except Exception:
         return False
+
+
+def _clean_allocator_buffers() -> bool:
+    """Release cached tbbmalloc thread/global buffers back to the OS (TBBMALLOC_CLEAN_ALL_BUFFERS=1)."""
+    try:
+        lib = _load_tbbmalloc()
+        if lib is None:
+            return False
+        return lib.scalable_allocation_command(1, None) == 0
+    except Exception:
+        return False
+
+
+def _flush_memory() -> None:
+    gc.collect()
+    _clean_allocator_buffers()
+
+
+def _clean_and_sharpen_map_normals(
+    objects: list[bpy.types.Object],
+    *,
+    crease_angle_deg: float = 42.0,
+) -> dict[str, int]:
+    """Remove zero-area stitch faces and sharpen architectural creases on defective map meshes.
+
+    Intact meshes with valid finite unit normals and no zero-area stitch faces are
+    left untouched so authored smooth/custom glTF normals on props stay intact.
+    """
+    stats = {
+        "meshes_scanned": 0,
+        "meshes_repaired": 0,
+        "degenerate_faces": 0,
+        "sharp_edges": 0,
+    }
+    seen: set[int] = set()
+    cos_thresh = math.cos(math.radians(float(crease_angle_deg)))
+
+    for obj in objects:
+        if obj.type != "MESH" or obj.data is None:
+            continue
+        mesh = obj.data
+        if mesh.library is not None:
+            continue
+        ptr = mesh.as_pointer()
+        if ptr in seen:
+            continue
+        seen.add(ptr)
+        poly_count = len(mesh.polygons)
+        if poly_count == 0:
+            continue
+        stats["meshes_scanned"] += 1
+
+        areas = np.empty(poly_count, dtype=np.float32)
+        mesh.polygons.foreach_get("area", areas)
+        degen_count = int(np.count_nonzero(areas < 1e-10))
+
+        invalid_normals = 0
+        loop_count = len(mesh.loops)
+        if loop_count > 0 and hasattr(mesh, "corner_normals"):
+            n_buf = np.empty(loop_count * 3, dtype=np.float32)
+            mesh.corner_normals.foreach_get("vector", n_buf)
+            n_vec = n_buf.reshape(-1, 3)
+            finite = np.isfinite(n_vec).all(axis=1)
+            norms_sq = np.einsum("ij,ij->i", n_vec, n_vec)
+            invalid_normals = int(np.count_nonzero((~finite) | (norms_sq < 1e-8)))
+
+        if degen_count == 0 and invalid_normals == 0:
+            continue
+
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(mesh)
+            before_faces = len(bm.faces)
+            bmesh.ops.dissolve_degenerate(bm, dist=1e-5, edges=list(bm.edges))
+            zero_faces = [face for face in bm.faces if face.calc_area() < 1e-10]
+            if zero_faces:
+                bmesh.ops.delete(bm, geom=zero_faces, context="FACES")
+            removed = max(degen_count, max(0, before_faces - len(bm.faces)))
+            bm.normal_update()
+
+            sharp_marked = 0
+            for edge in bm.edges:
+                if len(edge.link_faces) == 2:
+                    n0 = edge.link_faces[0].normal
+                    n1 = edge.link_faces[1].normal
+                    if n0.length_squared > 1e-12 and n1.length_squared > 1e-12 and n0.dot(n1) <= cos_thresh:
+                        edge.smooth = False
+                        sharp_marked += 1
+                    else:
+                        edge.smooth = True
+
+            bm.to_mesh(mesh)
+        finally:
+            bm.free()
+
+        custom_attr = mesh.attributes.get("custom_normal")
+        if custom_attr is not None:
+            try:
+                mesh.attributes.remove(custom_attr)
+            except Exception:
+                pass
+        mesh.update()
+        stats["meshes_repaired"] += 1
+        stats["degenerate_faces"] += removed
+        stats["sharp_edges"] += sharp_marked
+
+    return stats
 
 
 def build(glb: Path, out: Path, name: str, extras_path: Path | None = None) -> dict[str, int]:
     _set_allocator_soft_limit()
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.gltf(filepath=str(glb), import_shading="NORMALS", disable_bone_shape=True)
+    _flush_memory()
     scene = bpy.context.scene
     extras = _read_extras(extras_path)
 
@@ -156,6 +298,14 @@ def build(glb: Path, out: Path, name: str, extras_path: Path | None = None) -> d
     if not any(obj.type == "MESH" for obj in objects):
         raise RuntimeError(f"{glb.name} has no geometry.")
 
+    normals_cleaned = False
+    try:
+        normal_stats = _clean_and_sharpen_map_normals(objects)
+        normals_cleaned = True
+        print("MAP normals:", normal_stats)
+    except Exception as exc:
+        print("MAP normals skipped:", exc)
+
     animated_members: set[bpy.types.Object] = set()
     animated_armatures = 0
     animated_props: list[dict] = []
@@ -164,6 +314,7 @@ def build(glb: Path, out: Path, name: str, extras_path: Path | None = None) -> d
             animated_members, animated_armatures, animated_props = _apply_animations(objects, extras)
         except Exception as exc:  # a single bad prop must never fail a map build
             print("MAP animations skipped:", exc)
+    _flush_memory()
 
     top = bpy.data.collections.new(name)
     top[MAP_NAME_PROP] = name
@@ -206,20 +357,30 @@ def build(glb: Path, out: Path, name: str, extras_path: Path | None = None) -> d
     top[ANIMATED_PROPS_PROP] = json.dumps(animated_props, separators=(",", ":"))
     if extras is not None and extras.get("fog"):
         top[FOG_PROP] = json.dumps(extras["fog"], separators=(",", ":"))
+    if normals_cleaned:
+        top[NORMALS_CLEANED_PROP] = True
+    try:
+        shader_stats = _apply_map_shaders(top, extras)
+        print("MAP shaders:", shader_stats)
+    except Exception as exc:  # shaders must never fail a map build
+        print("MAP shaders skipped:", exc)
     try:
         wet_count = _add_wetness(top)
         print("MAP wetness:", wet_count, "materials")
     except Exception as exc:  # wetness must never fail a map build
         print("MAP wetness skipped:", exc)
+    _flush_memory()
     if extras is not None and extras.get("lightmaps"):
         try:
             stats = _apply_lightmaps(top, extras, name)
             print("MAP lightmaps:", stats)
         except Exception as exc:  # lightmaps must never fail a map build
             print("MAP lightmaps skipped:", exc)
+        _flush_memory()
 
     out.parent.mkdir(parents=True, exist_ok=True)
     partial = out.with_name(out.name + ".partial")
+    _flush_memory()
     # Textures stay as files next to the .glb; relative paths keep the folder movable.
     bpy.ops.wm.save_as_mainfile(filepath=str(partial), compress=True, relative_remap=True)
     partial.replace(out)
@@ -677,6 +838,8 @@ def _make_wetness_group() -> bpy.types.ShaderNodeTree:
 
 def _inject_wetness(material: bpy.types.Material, group: bpy.types.ShaderNodeTree) -> bool:
     if material is None or material.get(WETNESS_MATERIAL_PROP):
+        return False
+    if material.get(MAP_SHADER_KIND_PROP) in ("glass", "water"):
         return False
     lowered = material.name.lower()
     if any(word in lowered for word in WETNESS_SKIP_WORDS):
@@ -1224,6 +1387,10 @@ def _wire_lightmap_normal(material: bpy.types.Material, group: bpy.types.ShaderN
 def _inject_lightmap_material(material: bpy.types.Material, group: bpy.types.ShaderNodeTree) -> bool:
     if material is None or material.get(NOLM_MATERIAL_PROP) or material.name.endswith(NOLM_MATERIAL_SUFFIX):
         return False
+    if material.get(MAP_SHADER_KIND_PROP) in ("glass", "water"):
+        return False
+    if getattr(material, "surface_render_method", "") == "BLENDED":
+        return False
     tree = material.node_tree
     if tree is None:
         return False
@@ -1685,8 +1852,911 @@ def _add_probe_worlds(probes: list[dict] | None, name: str) -> list[dict]:
     return worlds
 
 
+# ---------------------------------------------------------------------------
+# VRF MIT Map Shader Node Groups (Snow Glint, Glass, Water, Tint / UV2)
+# ---------------------------------------------------------------------------
+
+
+def _ensure_material_nodes(material: bpy.types.Material) -> bpy.types.NodeTree | None:
+    if bpy.app.version < (5, 0, 0) and not material.use_nodes:
+        material.use_nodes = True
+    return material.node_tree
+
+
+def _make_snow_glint_group() -> bpy.types.ShaderNodeTree:
+    """Build the shared CS2_Map_SnowGlint micro-crystal sparkle node group (Cycles + EEVEE)."""
+    existing = bpy.data.node_groups.get(SNOW_GLINT_GROUP_NAME)
+    if existing is not None:
+        return existing
+    group = bpy.data.node_groups.new(SNOW_GLINT_GROUP_NAME, "ShaderNodeTree")
+    group.use_fake_user = True
+    interface = group.interface
+    in_sockets = (
+        ("Base Color", "NodeSocketColor", (0.85, 0.88, 0.92, 1.0)),
+        ("Roughness", "NodeSocketFloat", 0.45),
+        ("Normal", "NodeSocketVector", (0.0, 0.0, 1.0)),
+        ("Coat Weight", "NodeSocketFloat", 0.0),
+        ("Glint Strength", "NodeSocketFloat", 0.85),
+    )
+    out_sockets = (
+        ("Base Color", "NodeSocketColor"),
+        ("Roughness", "NodeSocketFloat"),
+        ("Normal", "NodeSocketVector"),
+        ("Coat Weight", "NodeSocketFloat"),
+    )
+    for name, kind, default in in_sockets:
+        sock = interface.new_socket(name=name, in_out="INPUT", socket_type=kind)
+        try:
+            sock.default_value = default
+        except (AttributeError, TypeError, ValueError):
+            pass
+    for name, kind in out_sockets:
+        interface.new_socket(name=name, in_out="OUTPUT", socket_type=kind)
+
+    nodes = group.nodes
+    links = group.links
+    group_in = nodes.new("NodeGroupInput")
+    group_in.name = "Snow Inputs"
+    group_in.location = (-1040, 0)
+    group_out = nodes.new("NodeGroupOutput")
+    group_out.name = "Snow Outputs"
+    group_out.location = (880, 0)
+
+    geom = nodes.new("ShaderNodeNewGeometry")
+    geom.name = "Snow Geometry"
+    geom.location = (-1040, -280)
+
+    # High-frequency 3D world-space Voronoi micro-crystal hash
+    voronoi = nodes.new("ShaderNodeTexVoronoi")
+    voronoi.name = "Snow Crystal Voronoi"
+    voronoi.voronoi_dimensions = "3D"
+    voronoi.feature = "F1"
+    voronoi.inputs["Scale"].default_value = 240.0
+    voronoi.location = (-820, -260)
+    links.new(geom.outputs["Position"], voronoi.inputs["Vector"])
+
+    # Perturb random cell color [0,1] -> [-1,1] * 0.35 + Geometry.Normal -> N_micro
+    v_scale = nodes.new("ShaderNodeVectorMath")
+    v_scale.operation = "SCALE"
+    v_scale.inputs["Scale"].default_value = 2.0
+    v_scale.location = (-620, -260)
+    links.new(voronoi.outputs["Color"], v_scale.inputs[0])
+
+    v_bias = nodes.new("ShaderNodeVectorMath")
+    v_bias.operation = "ADD"
+    v_bias.inputs[1].default_value = (-1.0, -1.0, -1.0)
+    v_bias.location = (-440, -260)
+    links.new(v_scale.outputs["Vector"], v_bias.inputs[0])
+
+    v_amp = nodes.new("ShaderNodeVectorMath")
+    v_amp.operation = "SCALE"
+    v_amp.inputs["Scale"].default_value = 0.38
+    v_amp.location = (-260, -260)
+    links.new(v_bias.outputs["Vector"], v_amp.inputs[0])
+
+    v_add = nodes.new("ShaderNodeVectorMath")
+    v_add.operation = "ADD"
+    v_add.location = (-80, -260)
+    links.new(geom.outputs["Normal"], v_add.inputs[0])
+    links.new(v_amp.outputs["Vector"], v_add.inputs[1])
+
+    n_micro = nodes.new("ShaderNodeVectorMath")
+    n_micro.operation = "NORMALIZE"
+    n_micro.location = (100, -260)
+    links.new(v_add.outputs["Vector"], n_micro.inputs[0])
+
+    # View-dependent crystal glint dot(N_micro, Incoming) -> tight power + threshold
+    dot = nodes.new("ShaderNodeVectorMath")
+    dot.operation = "DOT_PRODUCT"
+    dot.location = (280, -340)
+    links.new(n_micro.outputs["Vector"], dot.inputs[0])
+    links.new(geom.outputs["Incoming"], dot.inputs[1])
+
+    dot_pos = _math(nodes, links, "MAXIMUM", dot.outputs["Value"], 0.0, name="Snow Dot Pos")
+    sparkle_pow = _math(nodes, links, "POWER", dot_pos, 18.0, name="Snow Sparkle Power")
+    sparkle_range = nodes.new("ShaderNodeMapRange")
+    sparkle_range.name = "Snow Sparkle Threshold"
+    sparkle_range.clamp = True
+    sparkle_range.location = (440, -340)
+    sparkle_range.inputs["From Min"].default_value = 0.32
+    sparkle_range.inputs["From Max"].default_value = 0.68
+    sparkle_range.inputs["To Min"].default_value = 0.0
+    sparkle_range.inputs["To Max"].default_value = 1.0
+    links.new(sparkle_pow, sparkle_range.inputs["Value"])
+
+    # Melt sparkle smoothly when cs2_wetness rises
+    wet_attr = _view_layer_attr(nodes, "Snow Wetness Attr", WETNESS_ATTR)
+    wet_clamp = nodes.new("ShaderNodeClamp")
+    wet_clamp.inputs["Min"].default_value = 0.0
+    wet_clamp.inputs["Max"].default_value = 1.0
+    links.new(wet_attr, wet_clamp.inputs["Value"])
+    wet_scale = _math(nodes, links, "MULTIPLY", wet_clamp.outputs["Result"], 0.85, name="Snow Wet Melt")
+    dry_factor = _math(nodes, links, "SUBTRACT", 1.0, wet_scale, name="Snow Dry Factor")
+
+    strength_dry = _math(nodes, links, "MULTIPLY", group_in.outputs["Glint Strength"], dry_factor, name="Snow Effective Strength")
+    glint = _math(nodes, links, "MULTIPLY", sparkle_range.outputs["Result"], strength_dry, name="Snow Glint Final")
+
+    # Base Color: subtle cool frost lift on sparkling crystals
+    col_fac = _math(nodes, links, "MULTIPLY", glint, 0.45, name="Snow Color Lift Fac")
+    col_mix = nodes.new("ShaderNodeMix")
+    col_mix.name = "Snow Glint Color"
+    col_mix.data_type = "RGBA"
+    col_mix.clamp_factor = True
+    col_mix.location = (620, 260)
+    links.new(col_fac, _mix_socket(col_mix.inputs, "Factor_Float"))
+    links.new(group_in.outputs["Base Color"], _mix_socket(col_mix.inputs, "A_Color"))
+    _mix_socket(col_mix.inputs, "B_Color").default_value = (0.94, 0.97, 1.0, 1.0)
+    links.new(_mix_socket(col_mix.outputs, "Result_Color"), group_out.inputs["Base Color"])
+
+    # Roughness: crisp micro-facets drop roughness toward 0.06
+    rough_fac = _math(nodes, links, "MULTIPLY", glint, 0.85, name="Snow Roughness Fac")
+    rough_mix = nodes.new("ShaderNodeMix")
+    rough_mix.name = "Snow Glint Roughness"
+    rough_mix.data_type = "FLOAT"
+    rough_mix.clamp_factor = True
+    rough_mix.location = (620, 80)
+    links.new(rough_fac, _mix_socket(rough_mix.inputs, "Factor_Float"))
+    links.new(group_in.outputs["Roughness"], _mix_socket(rough_mix.inputs, "A_Float"))
+    _mix_socket(rough_mix.inputs, "B_Float").default_value = 0.06
+    links.new(_mix_socket(rough_mix.outputs, "Result_Float"), group_out.inputs["Roughness"])
+
+    # Normal: subtle micro-facet blend
+    norm_fac = _math(nodes, links, "MULTIPLY", glint, 0.18, name="Snow Normal Fac")
+    norm_mix = nodes.new("ShaderNodeMix")
+    norm_mix.name = "Snow Glint Normal"
+    norm_mix.data_type = "VECTOR"
+    norm_mix.clamp_factor = True
+    norm_mix.location = (620, -100)
+    links.new(norm_fac, _mix_socket(norm_mix.inputs, "Factor_Float"))
+    links.new(group_in.outputs["Normal"], _mix_socket(norm_mix.inputs, "A_Vector"))
+    links.new(n_micro.outputs["Vector"], _mix_socket(norm_mix.inputs, "B_Vector"))
+    links.new(_mix_socket(norm_mix.outputs, "Result_Vector"), group_out.inputs["Normal"])
+
+    # Coat Weight: frost sheen + sparkle coat
+    base_coat = _math(nodes, links, "MULTIPLY", strength_dry, 0.12, name="Snow Frost Coat")
+    glint_coat = _math(nodes, links, "MULTIPLY_ADD", glint, 0.88, base_coat, name="Snow Sparkle Coat")
+    coat_out = _math(nodes, links, "MAXIMUM", group_in.outputs["Coat Weight"], glint_coat, name="Snow Coat Out")
+    links.new(coat_out, group_out.inputs["Coat Weight"])
+    return group
+
+
+def _make_glass_group() -> bpy.types.ShaderNodeTree:
+    """Build the shared CS2_Map_Glass Snell/Beer-Lambert refractive group with shadow bypass."""
+    existing = bpy.data.node_groups.get(GLASS_GROUP_NAME)
+    if existing is not None:
+        return existing
+    group = bpy.data.node_groups.new(GLASS_GROUP_NAME, "ShaderNodeTree")
+    group.use_fake_user = True
+    interface = group.interface
+    in_sockets = (
+        ("Dust Color", "NodeSocketColor", (0.8, 0.8, 0.8, 1.0)),
+        ("Dust Alpha", "NodeSocketFloat", 0.0),
+        ("Normal", "NodeSocketVector", (0.0, 0.0, 1.0)),
+        ("Tint Color", "NodeSocketColor", (0.94, 0.97, 0.99, 1.0)),
+        ("Transmission", "NodeSocketFloat", 0.90),
+        ("Roughness", "NodeSocketFloat", 0.04),
+        ("IOR", "NodeSocketFloat", 1.52),
+        ("No Shadow", "NodeSocketFloat", 1.0),
+    )
+    for name, kind, default in in_sockets:
+        sock = interface.new_socket(name=name, in_out="INPUT", socket_type=kind)
+        try:
+            sock.default_value = default
+        except (AttributeError, TypeError, ValueError):
+            pass
+    interface.new_socket(name="Shader", in_out="OUTPUT", socket_type="NodeSocketShader")
+
+    nodes = group.nodes
+    links = group.links
+    group_in = nodes.new("NodeGroupInput")
+    group_in.name = "Glass Inputs"
+    group_in.location = (-980, 0)
+    group_out = nodes.new("NodeGroupOutput")
+    group_out.name = "Glass Outputs"
+    group_out.location = (860, 0)
+
+    # Beer-Lambert grazing path-length attenuation: 1 / max(0.25, 1 - Facing)
+    lw = nodes.new("ShaderNodeLayerWeight")
+    lw.name = "Glass Layer Weight"
+    lw.inputs["Blend"].default_value = 0.5
+    lw.location = (-740, 260)
+    links.new(group_in.outputs["Normal"], lw.inputs["Normal"])
+
+    cos_theta = _math(nodes, links, "SUBTRACT", 1.0, lw.outputs["Facing"], name="Glass CosTheta")
+    cos_clamped = _math(nodes, links, "MAXIMUM", cos_theta, 0.25, name="Glass CosClamped")
+    path_len = _math(nodes, links, "DIVIDE", 1.0, cos_clamped, name="Glass PathLength")
+    path_excess = _math(nodes, links, "SUBTRACT", path_len, 1.0, name="Glass PathExcess")
+    beer_fac = _math(nodes, links, "MULTIPLY", path_excess, 0.35, name="Glass BeerFac")
+
+    tint_sq = nodes.new("ShaderNodeMix")
+    tint_sq.name = "Glass Tint Squared"
+    tint_sq.data_type = "RGBA"
+    tint_sq.blend_type = "MULTIPLY"
+    tint_sq.clamp_factor = True
+    tint_sq.location = (-460, 140)
+    _mix_socket(tint_sq.inputs, "Factor_Float").default_value = 1.0
+    links.new(group_in.outputs["Tint Color"], _mix_socket(tint_sq.inputs, "A_Color"))
+    links.new(group_in.outputs["Tint Color"], _mix_socket(tint_sq.inputs, "B_Color"))
+
+    beer_tint = nodes.new("ShaderNodeMix")
+    beer_tint.name = "Glass Beer Tint"
+    beer_tint.data_type = "RGBA"
+    beer_tint.clamp_factor = True
+    beer_tint.location = (-240, 180)
+    links.new(beer_fac, _mix_socket(beer_tint.inputs, "Factor_Float"))
+    links.new(group_in.outputs["Tint Color"], _mix_socket(beer_tint.inputs, "A_Color"))
+    links.new(_mix_socket(tint_sq.outputs, "Result_Color"), _mix_socket(beer_tint.inputs, "B_Color"))
+
+    # Physical dielectric Fresnel glass (Transparent + Glossy by Fresnel IOR)
+    # Gives crisp reflections, Beer-Lambert tinted transmission, and 100% Cycles + EEVEE parity.
+    fresnel = nodes.new("ShaderNodeFresnel")
+    fresnel.name = "Glass Fresnel"
+    fresnel.location = (-240, -20)
+    links.new(group_in.outputs["IOR"], fresnel.inputs["IOR"])
+    links.new(group_in.outputs["Normal"], fresnel.inputs["Normal"])
+
+    transp_body = nodes.new("ShaderNodeBsdfTransparent")
+    transp_body.name = "Glass Transmission BSDF"
+    transp_body.location = (0, 240)
+    links.new(_mix_socket(beer_tint.outputs, "Result_Color"), transp_body.inputs["Color"])
+
+    glossy_body = nodes.new("ShaderNodeBsdfGlossy")
+    glossy_body.name = "Glass Reflection BSDF"
+    glossy_body.location = (0, 60)
+    glossy_body.inputs["Color"].default_value = (0.98, 0.99, 1.0, 1.0)
+    links.new(group_in.outputs["Roughness"], glossy_body.inputs["Roughness"])
+    links.new(group_in.outputs["Normal"], glossy_body.inputs["Normal"])
+
+    # Mix reflection over transmission; lower Transmission boosts subtle frosted reflection
+    refl_boost = _math(nodes, links, "SUBTRACT", 1.0, group_in.outputs["Transmission"], name="Glass Opacity Boost")
+    refl_fac = _math(nodes, links, "MAXIMUM", fresnel.outputs["Fac"], refl_boost, name="Glass Refl Fac")
+    glass_bsdf = nodes.new("ShaderNodeMixShader")
+    glass_bsdf.name = "Glass Fresnel Mix"
+    glass_bsdf.location = (180, 160)
+    links.new(refl_fac, glass_bsdf.inputs["Fac"])
+    links.new(transp_body.outputs["BSDF"], glass_bsdf.inputs[1])
+    links.new(glossy_body.outputs["BSDF"], glass_bsdf.inputs[2])
+
+    # Optional dusty grime overlay
+    dust_bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    dust_bsdf.name = "Glass Dust BSDF"
+    dust_bsdf.location = (0, -240)
+    links.new(group_in.outputs["Dust Color"], dust_bsdf.inputs["Base Color"])
+    dust_rough = _math(nodes, links, "MAXIMUM", group_in.outputs["Roughness"], 0.45, name="Glass Dust Roughness")
+    links.new(dust_rough, dust_bsdf.inputs["Roughness"])
+    links.new(group_in.outputs["Normal"], dust_bsdf.inputs["Normal"])
+
+    dust_clamp = nodes.new("ShaderNodeClamp")
+    dust_clamp.inputs["Min"].default_value = 0.0
+    dust_clamp.inputs["Max"].default_value = 0.95
+    links.new(group_in.outputs["Dust Alpha"], dust_clamp.inputs["Value"])
+
+    surface_mix = nodes.new("ShaderNodeMixShader")
+    surface_mix.name = "Glass Dust Mix"
+    surface_mix.location = (380, 80)
+    links.new(dust_clamp.outputs["Result"], surface_mix.inputs["Fac"])
+    links.new(glass_bsdf.outputs["Shader"], surface_mix.inputs[1])
+    links.new(dust_bsdf.outputs["BSDF"], surface_mix.inputs[2])
+
+    # Transparent shadow bypass so sunlight passes cleanly through windows
+    light_path = nodes.new("ShaderNodeLightPath")
+    light_path.name = "Glass Light Path"
+    light_path.location = (120, -480)
+
+    no_shadow_clamp = nodes.new("ShaderNodeClamp")
+    no_shadow_clamp.inputs["Min"].default_value = 0.0
+    no_shadow_clamp.inputs["Max"].default_value = 1.0
+    links.new(group_in.outputs["No Shadow"], no_shadow_clamp.inputs["Value"])
+
+    shadow_fac = _math(
+        nodes,
+        links,
+        "MULTIPLY",
+        _output(light_path, "Is Shadow Ray"),
+        no_shadow_clamp.outputs["Result"],
+        name="Glass Shadow Gate",
+    )
+    transp = nodes.new("ShaderNodeBsdfTransparent")
+    transp.name = "Glass Shadow Transparent"
+    transp.location = (360, -280)
+    links.new(group_in.outputs["Tint Color"], transp.inputs["Color"])
+
+    final_mix = nodes.new("ShaderNodeMixShader")
+    final_mix.name = "Glass Shadow Bypass"
+    final_mix.location = (620, 0)
+    links.new(shadow_fac, final_mix.inputs["Fac"])
+    links.new(surface_mix.outputs["Shader"], final_mix.inputs[1])
+    links.new(transp.outputs["BSDF"], final_mix.inputs[2])
+    links.new(final_mix.outputs["Shader"], group_out.inputs["Shader"])
+    return group
+
+
+def _make_water_group() -> bpy.types.ShaderNodeTree:
+    """Build the shared CS2_Map_Water physical Fresnel + Beer-Lambert + ripple group."""
+    existing = bpy.data.node_groups.get(WATER_GROUP_NAME)
+    if existing is not None:
+        return existing
+    group = bpy.data.node_groups.new(WATER_GROUP_NAME, "ShaderNodeTree")
+    group.use_fake_user = True
+    interface = group.interface
+    in_sockets = (
+        ("Normal", "NodeSocketVector", (0.0, 0.0, 1.0)),
+        ("Has Normal", "NodeSocketFloat", 0.0),
+        ("Fog Color", "NodeSocketColor", (0.04, 0.34, 0.42, 1.0)),
+        ("Decay Color", "NodeSocketColor", (0.55, 0.78, 0.80, 1.0)),
+        ("Ripple Strength", "NodeSocketFloat", 0.55),
+        ("Decay Strength", "NodeSocketFloat", 10.0),
+    )
+    for name, kind, default in in_sockets:
+        sock = interface.new_socket(name=name, in_out="INPUT", socket_type=kind)
+        try:
+            sock.default_value = default
+        except (AttributeError, TypeError, ValueError):
+            pass
+    interface.new_socket(name="Shader", in_out="OUTPUT", socket_type="NodeSocketShader")
+
+    nodes = group.nodes
+    links = group.links
+    group_in = nodes.new("NodeGroupInput")
+    group_in.name = "Water Inputs"
+    group_in.location = (-1080, 0)
+    group_out = nodes.new("NodeGroupOutput")
+    group_out.name = "Water Outputs"
+    group_out.location = (960, 0)
+
+    geom = nodes.new("ShaderNodeNewGeometry")
+    geom.name = "Water Geometry"
+    geom.location = (-1080, -320)
+
+    # Base normal: use incoming normal map if present, else Geometry.Normal
+    base_norm_mix = nodes.new("ShaderNodeMix")
+    base_norm_mix.name = "Water Base Normal"
+    base_norm_mix.data_type = "VECTOR"
+    base_norm_mix.clamp_factor = True
+    base_norm_mix.location = (-820, -140)
+    links.new(group_in.outputs["Has Normal"], _mix_socket(base_norm_mix.inputs, "Factor_Float"))
+    links.new(geom.outputs["Normal"], _mix_socket(base_norm_mix.inputs, "A_Vector"))
+    links.new(group_in.outputs["Normal"], _mix_socket(base_norm_mix.inputs, "B_Vector"))
+
+    # Dual-scale 3D world-space ripples (broad swell + fine ripples)
+    swell = nodes.new("ShaderNodeTexNoise")
+    swell.name = "Water Broad Swell"
+    swell.noise_dimensions = "3D"
+    swell.inputs["Scale"].default_value = 3.5
+    swell.inputs["Detail"].default_value = 3.0
+    swell.inputs["Roughness"].default_value = 0.5
+    swell.location = (-820, -380)
+    links.new(geom.outputs["Position"], swell.inputs["Vector"])
+
+    fine = nodes.new("ShaderNodeTexNoise")
+    fine.name = "Water Fine Ripples"
+    fine.noise_dimensions = "3D"
+    fine.inputs["Scale"].default_value = 14.0
+    fine.inputs["Detail"].default_value = 4.0
+    fine.inputs["Roughness"].default_value = 0.55
+    fine.location = (-820, -600)
+    links.new(geom.outputs["Position"], fine.inputs["Vector"])
+
+    swell_w = _math(nodes, links, "MULTIPLY", _output(swell, "Fac", "Factor"), 0.6, name="Water Swell Weight")
+    height = _math(nodes, links, "MULTIPLY_ADD", _output(fine, "Fac", "Factor"), 0.4, swell_w, name="Water Ripple Height")
+
+    bump_str_raw = _math(nodes, links, "MULTIPLY", group_in.outputs["Ripple Strength"], 0.22, name="Water Bump Raw")
+    bump_str = nodes.new("ShaderNodeClamp")
+    bump_str.inputs["Min"].default_value = 0.02
+    bump_str.inputs["Max"].default_value = 0.45
+    links.new(bump_str_raw, bump_str.inputs["Value"])
+
+    bump = nodes.new("ShaderNodeBump")
+    bump.name = "Water Wave Bump"
+    bump.inputs["Distance"].default_value = 0.03
+    bump.location = (-440, -320)
+    links.new(bump_str.outputs["Result"], bump.inputs["Strength"])
+    links.new(height, bump.inputs["Height"])
+    links.new(_mix_socket(base_norm_mix.outputs, "Result_Vector"), bump.inputs["Normal"])
+    wave_normal = bump.outputs["Normal"]
+
+    # Shoreline foam edge from _TEXCOORD_4 attribute (0 when absent)
+    shore_attr = nodes.new("ShaderNodeAttribute")
+    shore_attr.name = "Water Shoreline Attribute"
+    shore_attr.attribute_type = "GEOMETRY"
+    shore_attr.attribute_name = "_TEXCOORD_4"
+    shore_attr.location = (-820, 340)
+    shore_sep = nodes.new("ShaderNodeSeparateXYZ")
+    shore_sep.location = (-620, 340)
+    links.new(shore_attr.outputs["Vector"], shore_sep.inputs["Vector"])
+    foam_range = nodes.new("ShaderNodeMapRange")
+    foam_range.name = "Water Foam Mask"
+    foam_range.clamp = True
+    foam_range.location = (-420, 340)
+    foam_range.inputs["From Min"].default_value = 0.25
+    foam_range.inputs["From Max"].default_value = 0.85
+    foam_range.inputs["To Min"].default_value = 0.0
+    foam_range.inputs["To Max"].default_value = 0.45
+    links.new(shore_sep.outputs["X"], foam_range.inputs["Value"])
+    foam = foam_range.outputs["Result"]
+
+    # Beer-Lambert underwater depth tint (Decay Color head-on -> Fog Color at grazing)
+    lw = nodes.new("ShaderNodeLayerWeight")
+    lw.name = "Water Layer Weight"
+    lw.inputs["Blend"].default_value = 0.55
+    lw.location = (-420, 120)
+    links.new(wave_normal, lw.inputs["Normal"])
+
+    water_tint = nodes.new("ShaderNodeMix")
+    water_tint.name = "Water Beer Tint"
+    water_tint.data_type = "RGBA"
+    water_tint.clamp_factor = True
+    water_tint.location = (-180, 140)
+    links.new(lw.outputs["Facing"], _mix_socket(water_tint.inputs, "Factor_Float"))
+    links.new(group_in.outputs["Decay Color"], _mix_socket(water_tint.inputs, "A_Color"))
+    links.new(group_in.outputs["Fog Color"], _mix_socket(water_tint.inputs, "B_Color"))
+
+    # Water body: Beer-Lambert tinted transmission + underwater volume scatter + Fresnel sky mirror
+    # Transparent + Diffuse + Glossy Fresnel gives 100% Cycles + Blender 5.3 EEVEE parity!
+    water_transp = nodes.new("ShaderNodeBsdfTransparent")
+    water_transp.name = "Water Transmission BSDF"
+    water_transp.location = (80, 260)
+    links.new(_mix_socket(water_tint.outputs, "Result_Color"), water_transp.inputs["Color"])
+
+    water_deep = nodes.new("ShaderNodeBsdfDiffuse")
+    water_deep.name = "Water Deep Fog BSDF"
+    water_deep.location = (80, 100)
+    links.new(group_in.outputs["Fog Color"], water_deep.inputs["Color"])
+    links.new(wave_normal, water_deep.inputs["Normal"])
+
+    # Grazing depth absorption mixes subtle fog scatter into the transmitted water
+    fog_fac = _math(nodes, links, "MULTIPLY", lw.outputs["Facing"], 0.45, name="Water Fog Absorption")
+    water_body = nodes.new("ShaderNodeMixShader")
+    water_body.name = "Water Body Mix"
+    water_body.location = (280, 180)
+    links.new(fog_fac, water_body.inputs["Fac"])
+    links.new(water_transp.outputs["BSDF"], water_body.inputs[1])
+    links.new(water_deep.outputs["BSDF"], water_body.inputs[2])
+
+    fresnel = nodes.new("ShaderNodeFresnel")
+    fresnel.name = "Water Fresnel"
+    fresnel.inputs["IOR"].default_value = 1.333
+    fresnel.location = (20, -140)
+    links.new(wave_normal, fresnel.inputs["Normal"])
+
+    glossy = nodes.new("ShaderNodeBsdfGlossy")
+    glossy.name = "Water Sky Reflection"
+    glossy.inputs["Color"].default_value = (0.96, 0.99, 1.0, 1.0)
+    glossy.inputs["Roughness"].default_value = 0.035
+    glossy.location = (220, -220)
+    links.new(wave_normal, glossy.inputs["Normal"])
+
+    refl_fac = _math(nodes, links, "MULTIPLY_ADD", fresnel.outputs["Fac"], 0.85, 0.06, name="Water Refl Fac")
+    refl_clamp = nodes.new("ShaderNodeClamp")
+    refl_clamp.inputs["Min"].default_value = 0.04
+    refl_clamp.inputs["Max"].default_value = 0.95
+    links.new(refl_fac, refl_clamp.inputs["Value"])
+
+    water_surface = nodes.new("ShaderNodeMixShader")
+    water_surface.name = "Water Fresnel Mix"
+    water_surface.location = (460, 80)
+    links.new(refl_clamp.outputs["Result"], water_surface.inputs["Fac"])
+    links.new(water_body.outputs["Shader"], water_surface.inputs[1])
+    links.new(glossy.outputs["BSDF"], water_surface.inputs[2])
+
+    # Shoreline foam overlay (0 when _TEXCOORD_4 is absent)
+    foam_bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    foam_bsdf.name = "Water Foam BSDF"
+    foam_bsdf.inputs["Base Color"].default_value = (0.92, 0.96, 0.98, 1.0)
+    foam_bsdf.inputs["Roughness"].default_value = 0.35
+    foam_bsdf.location = (280, -40)
+    links.new(wave_normal, foam_bsdf.inputs["Normal"])
+
+    water_mix = nodes.new("ShaderNodeMixShader")
+    water_mix.name = "Water Foam Mix"
+    water_mix.location = (600, 60)
+    links.new(foam, water_mix.inputs["Fac"])
+    links.new(water_surface.outputs["Shader"], water_mix.inputs[1])
+    links.new(foam_bsdf.outputs["BSDF"], water_mix.inputs[2])
+
+    # Shadow ray bypass: tinted Transparent BSDF so canal floor receives crisp sunlight
+    light_path = nodes.new("ShaderNodeLightPath")
+    light_path.name = "Water Light Path"
+    light_path.location = (280, -480)
+
+    shadow_tint = nodes.new("ShaderNodeMix")
+    shadow_tint.name = "Water Shadow Tint"
+    shadow_tint.data_type = "RGBA"
+    shadow_tint.clamp_factor = True
+    shadow_tint.location = (280, -340)
+    _mix_socket(shadow_tint.inputs, "Factor_Float").default_value = 0.35
+    links.new(group_in.outputs["Decay Color"], _mix_socket(shadow_tint.inputs, "A_Color"))
+    _mix_socket(shadow_tint.inputs, "B_Color").default_value = (1.0, 1.0, 1.0, 1.0)
+
+    transp = nodes.new("ShaderNodeBsdfTransparent")
+    transp.name = "Water Shadow Transparent"
+    transp.location = (520, -260)
+    links.new(_mix_socket(shadow_tint.outputs, "Result_Color"), transp.inputs["Color"])
+
+    final_mix = nodes.new("ShaderNodeMixShader")
+    final_mix.name = "Water Shadow Bypass"
+    final_mix.location = (740, 0)
+    links.new(_output(light_path, "Is Shadow Ray"), final_mix.inputs["Fac"])
+    links.new(water_mix.outputs["Shader"], final_mix.inputs[1])
+    links.new(transp.outputs["BSDF"], final_mix.inputs[2])
+    links.new(final_mix.outputs["Shader"], group_out.inputs["Shader"])
+    return group
+
+
+def _set_transmissive_material_flags(material: bpy.types.Material) -> None:
+    """Configure Blender 5.3 EEVEE + Cycles transparency/refraction flags without warnings."""
+    if hasattr(material, "surface_render_method"):
+        try:
+            material.surface_render_method = "BLENDED"
+        except Exception:
+            pass
+    if hasattr(material, "use_backface_culling"):
+        try:
+            material.use_backface_culling = False
+        except Exception:
+            pass
+    if hasattr(material, "use_raytrace_refraction"):
+        try:
+            material.use_raytrace_refraction = True
+        except Exception:
+            pass
+    if hasattr(material, "use_transparent_shadow"):
+        try:
+            material.use_transparent_shadow = True
+        except Exception:
+            pass
+
+
+def _apply_snow_shader(material: bpy.types.Material, spec: mapshaders.MapMaterialShader, group: bpy.types.ShaderNodeTree) -> bool:
+    tree = _ensure_material_nodes(material)
+    if tree is None:
+        return False
+    if any(n.type == "GROUP" and n.node_tree == group for n in tree.nodes):
+        return False
+    # Insert upstream of CS2_Live_Wetness if already present, else upstream of Principled BSDF.
+    target_node = next(
+        (n for n in tree.nodes if n.type == "GROUP" and n.node_tree is not None and n.node_tree.name == WETNESS_GROUP_NAME),
+        None,
+    )
+    if target_node is None:
+        target_node = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if target_node is None:
+        return False
+
+    node = tree.nodes.new("ShaderNodeGroup")
+    node.name = SNOW_GLINT_GROUP_NAME
+    node.label = SNOW_GLINT_GROUP_NAME
+    node.node_tree = group
+    node.location = (target_node.location.x - 260.0, target_node.location.y + 40.0)
+    node.inputs["Glint Strength"].default_value = float(spec.snow_glint or 0.85)
+    links = tree.links
+
+    for socket_name in ("Base Color", "Roughness", "Normal", "Coat Weight"):
+        target = target_node.inputs.get(socket_name)
+        src_in = node.inputs.get(socket_name)
+        src_out = node.outputs.get(socket_name)
+        if target is None or src_in is None or src_out is None:
+            continue
+        if target.is_linked:
+            link = target.links[0]
+            upstream = link.from_socket
+            links.remove(link)
+            links.new(upstream, src_in)
+        elif socket_name == "Normal":
+            geom = tree.nodes.new("ShaderNodeNewGeometry")
+            geom.name = "Snow Input Normal"
+            geom.location = (node.location.x - 220.0, node.location.y - 120.0)
+            links.new(geom.outputs["Normal"], src_in)
+        elif socket_name == "Base Color":
+            vals = tuple(target.default_value)
+            if len(vals) == 3:
+                vals = (*vals, 1.0)
+            src_in.default_value = vals
+        else:
+            src_in.default_value = float(target.default_value)
+        links.new(src_out, target)
+
+    material[MAP_SHADER_KIND_PROP] = "snow"
+    return True
+
+
+def _apply_glass_shader(material: bpy.types.Material, spec: mapshaders.MapMaterialShader, group: bpy.types.ShaderNodeTree) -> bool:
+    tree = _ensure_material_nodes(material)
+    if tree is None:
+        return False
+    if any(n.type == "GROUP" and n.node_tree == group for n in tree.nodes):
+        _set_transmissive_material_flags(material)
+        material[MAP_SHADER_KIND_PROP] = "glass"
+        return False
+    output = next((n for n in tree.nodes if n.type == "OUTPUT_MATERIAL"), None)
+    if output is None:
+        output = tree.nodes.new("ShaderNodeOutputMaterial")
+        output.location = (420, 0)
+    principled = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+
+    dust_color_sock = None
+    dust_alpha_sock = None
+    normal_sock = None
+    if principled is not None:
+        base_in = principled.inputs.get("Base Color")
+        if base_in is not None and base_in.is_linked:
+            dust_color_sock = base_in.links[0].from_socket
+        alpha_in = principled.inputs.get("Alpha")
+        if alpha_in is not None and alpha_in.is_linked:
+            dust_alpha_sock = alpha_in.links[0].from_socket
+        norm_in = principled.inputs.get("Normal")
+        if norm_in is not None and norm_in.is_linked:
+            normal_sock = norm_in.links[0].from_socket
+
+    node = tree.nodes.new("ShaderNodeGroup")
+    node.name = GLASS_GROUP_NAME
+    node.label = GLASS_GROUP_NAME
+    node.node_tree = group
+    node.location = (output.location.x - 280.0, output.location.y)
+
+    if dust_color_sock is not None:
+        tree.links.new(dust_color_sock, node.inputs["Dust Color"])
+    if dust_alpha_sock is not None:
+        tree.links.new(dust_alpha_sock, node.inputs["Dust Alpha"])
+    else:
+        node.inputs["Dust Alpha"].default_value = 0.0
+    if normal_sock is not None:
+        tree.links.new(normal_sock, node.inputs["Normal"])
+    else:
+        geom = tree.nodes.new("ShaderNodeNewGeometry")
+        geom.name = "Glass Input Normal"
+        geom.location = (node.location.x - 220.0, node.location.y - 120.0)
+        tree.links.new(geom.outputs["Normal"], node.inputs["Normal"])
+
+    node.inputs["Tint Color"].default_value = (*spec.glass_tint, 1.0)
+    node.inputs["Transmission"].default_value = float(spec.glass_transmission)
+    node.inputs["Roughness"].default_value = float(spec.glass_roughness)
+    node.inputs["IOR"].default_value = float(spec.glass_ior)
+    node.inputs["No Shadow"].default_value = 1.0 if spec.glass_no_shadow else 0.0
+
+    for link in list(output.inputs["Surface"].links):
+        tree.links.remove(link)
+    tree.links.new(node.outputs["Shader"], output.inputs["Surface"])
+
+    _set_transmissive_material_flags(material)
+    material[MAP_SHADER_KIND_PROP] = "glass"
+    if WETNESS_MATERIAL_PROP in material.keys():
+        del material[WETNESS_MATERIAL_PROP]
+    if LIGHTMAP_MATERIAL_PROP in material.keys():
+        del material[LIGHTMAP_MATERIAL_PROP]
+    return True
+
+
+def _apply_water_shader(material: bpy.types.Material, spec: mapshaders.MapMaterialShader, group: bpy.types.ShaderNodeTree) -> bool:
+    tree = _ensure_material_nodes(material)
+    if tree is None:
+        return False
+    if any(n.type == "GROUP" and n.node_tree == group for n in tree.nodes):
+        _set_transmissive_material_flags(material)
+        material[MAP_SHADER_KIND_PROP] = "water"
+        return False
+    output = next((n for n in tree.nodes if n.type == "OUTPUT_MATERIAL"), None)
+    if output is None:
+        output = tree.nodes.new("ShaderNodeOutputMaterial")
+        output.location = (420, 0)
+    principled = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+
+    normal_sock = None
+    if principled is not None:
+        norm_in = principled.inputs.get("Normal")
+        if norm_in is not None and norm_in.is_linked:
+            normal_sock = norm_in.links[0].from_socket
+
+    node = tree.nodes.new("ShaderNodeGroup")
+    node.name = WATER_GROUP_NAME
+    node.label = WATER_GROUP_NAME
+    node.node_tree = group
+    node.location = (output.location.x - 280.0, output.location.y)
+
+    if normal_sock is not None:
+        tree.links.new(normal_sock, node.inputs["Normal"])
+        node.inputs["Has Normal"].default_value = 1.0
+    else:
+        node.inputs["Has Normal"].default_value = 0.0
+
+    node.inputs["Fog Color"].default_value = (*spec.water_fog_color, 1.0)
+    node.inputs["Decay Color"].default_value = (*spec.water_decay_color, 1.0)
+    node.inputs["Ripple Strength"].default_value = float(spec.water_ripple_strength)
+    node.inputs["Decay Strength"].default_value = float(spec.water_decay_strength)
+
+    for link in list(output.inputs["Surface"].links):
+        tree.links.remove(link)
+    tree.links.new(node.outputs["Shader"], output.inputs["Surface"])
+
+    _set_transmissive_material_flags(material)
+    material[MAP_SHADER_KIND_PROP] = "water"
+    if WETNESS_MATERIAL_PROP in material.keys():
+        del material[WETNESS_MATERIAL_PROP]
+    if LIGHTMAP_MATERIAL_PROP in material.keys():
+        del material[LIGHTMAP_MATERIAL_PROP]
+    return True
+
+
+def _apply_map_tint_and_uv2(
+    material: bpy.types.Material,
+    spec: mapshaders.MapMaterialShader,
+    uv2_map_name: str | None = None,
+) -> bool:
+    """Wire real non-white material g_vColorTint and optional UV2 detail contrast.
+
+    NEVER touches _COLOR_0 (which stores foliage/cloth wind flutter weights with G=0).
+    """
+    tree = _ensure_material_nodes(material)
+    if tree is None:
+        return False
+    principled = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if principled is None:
+        return False
+    base = principled.inputs.get("Base Color")
+    if base is None:
+        return False
+    changed = False
+
+    if spec.color_tint is not None and tree.nodes.get(TINT_NODE_NAME) is None:
+        already_baked = False
+        if not base.is_linked:
+            cur = tuple(base.default_value)[:3]
+            if all(abs(cur[i] - spec.color_tint[i]) < 0.03 for i in range(3)):
+                already_baked = True
+        if not already_baked:
+            mul = tree.nodes.new("ShaderNodeVectorMath")
+            mul.name = TINT_NODE_NAME
+            mul.label = TINT_NODE_NAME
+            mul.operation = "MULTIPLY"
+            mul.inputs[1].default_value = tuple(spec.color_tint)
+            mul.location = (principled.location.x - 180.0, principled.location.y + 180.0)
+            if base.is_linked:
+                link = base.links[0]
+                upstream = link.from_socket
+                tree.links.remove(link)
+                tree.links.new(upstream, mul.inputs[0])
+            else:
+                rgb = tree.nodes.new("ShaderNodeRGB")
+                rgb.name = "CS2_Map_Tint_Base"
+                rgb.location = (mul.location.x - 200.0, mul.location.y)
+                vals = tuple(base.default_value)
+                rgb.outputs[0].default_value = (*vals[:3], 1.0)
+                tree.links.new(rgb.outputs[0], mul.inputs[0])
+            tree.links.new(mul.outputs["Vector"], base)
+            changed = True
+
+    if spec.uv2_detail_blend > 0.01 and uv2_map_name and tree.nodes.get(UV2_DETAIL_NODE_NAME) is None:
+        uv_node = tree.nodes.new("ShaderNodeUVMap")
+        uv_node.name = "CS2_Map_UV2_Map"
+        uv_node.uv_map = uv2_map_name
+        uv_node.location = (principled.location.x - 760.0, principled.location.y + 340.0)
+
+        mapping = tree.nodes.new("ShaderNodeMapping")
+        mapping.name = "CS2_Map_UV2_Scale"
+        mapping.inputs["Scale"].default_value = (spec.uv2_detail_scale[0], spec.uv2_detail_scale[1], 1.0)
+        mapping.location = (principled.location.x - 560.0, principled.location.y + 340.0)
+        tree.links.new(uv_node.outputs["UV"], mapping.inputs["Vector"])
+
+        noise = tree.nodes.new("ShaderNodeTexNoise")
+        noise.name = "CS2_Map_UV2_Noise"
+        noise.noise_dimensions = "2D"
+        noise.inputs["Scale"].default_value = 8.0
+        noise.inputs["Detail"].default_value = 3.0
+        noise.location = (principled.location.x - 360.0, principled.location.y + 340.0)
+        tree.links.new(mapping.outputs["Vector"], noise.inputs["Vector"])
+
+        amp = min(0.20, float(spec.uv2_detail_blend) * 0.22)
+        mod = tree.nodes.new("ShaderNodeMapRange")
+        mod.name = "CS2_Map_UV2_Range"
+        mod.clamp = True
+        mod.inputs["To Min"].default_value = 1.0 - amp
+        mod.inputs["To Max"].default_value = 1.0 + amp
+        mod.location = (principled.location.x - 180.0, principled.location.y + 340.0)
+        tree.links.new(_output(noise, "Fac", "Factor"), mod.inputs["Value"])
+
+        scale_node = tree.nodes.new("ShaderNodeVectorMath")
+        scale_node.name = UV2_DETAIL_NODE_NAME
+        scale_node.label = UV2_DETAIL_NODE_NAME
+        scale_node.operation = "SCALE"
+        scale_node.location = (principled.location.x - 180.0, principled.location.y + 80.0)
+        if base.is_linked:
+            link = base.links[0]
+            upstream = link.from_socket
+            tree.links.remove(link)
+            tree.links.new(upstream, scale_node.inputs[0])
+        else:
+            vals = tuple(base.default_value)[:3]
+            scale_node.inputs[0].default_value = vals
+        tree.links.new(mod.outputs["Result"], scale_node.inputs["Scale"])
+        tree.links.new(scale_node.outputs["Vector"], base)
+        changed = True
+
+    if changed and MAP_SHADER_KIND_PROP not in material.keys():
+        material[MAP_SHADER_KIND_PROP] = "tint"
+    return changed
+
+
+def _secondary_uv_by_material(top: bpy.types.Collection) -> dict[bpy.types.Material, str]:
+    """Find a secondary non-lightmap UV layer name per material, if any mesh carries one."""
+    found: dict[bpy.types.Material, str] = {}
+    for obj in top.all_objects:
+        if obj.type != "MESH" or obj.data is None:
+            continue
+        uvs = [layer.name for layer in obj.data.uv_layers if layer.name != LIGHTMAP_UV]
+        if len(uvs) < 2:
+            continue
+        uv2 = uvs[1]
+        for slot in obj.material_slots:
+            if slot.material is not None and slot.material not in found:
+                found[slot.material] = uv2
+    return found
+
+
+def _apply_map_shaders(top: bpy.types.Collection, extras: dict | None = None) -> dict[str, int]:
+    """Upgrade eligible CS2 map materials with snow glint, refractive glass, water and tint/UV2."""
+    raw_specs = extras.get("shaders") if isinstance(extras, dict) else None
+    spec_map: dict[str, mapshaders.MapMaterialShader] = {}
+    if isinstance(raw_specs, dict):
+        for key, value in raw_specs.items():
+            spec = mapshaders.MapMaterialShader.from_dict(value)
+            if spec is not None:
+                spec_map[mapshaders.normalize_material_name(key)] = spec
+
+    stats = {"snow": 0, "glass": 0, "water": 0, "tint": 0}
+    snow_group = None
+    glass_group = None
+    water_group = None
+    uv2_lookup = _secondary_uv_by_material(top)
+
+    materials: dict[bpy.types.Material, None] = {}
+    for obj in top.all_objects:
+        if obj.type != "MESH" or obj.data is None:
+            continue
+        for slot in obj.material_slots:
+            if slot.material is not None and slot.material.library is None:
+                materials[slot.material] = None
+    if not materials:
+        for mat in bpy.data.materials:
+            if mat.library is None:
+                materials[mat] = None
+
+    for material in materials:
+        stem = mapshaders.normalize_material_name(material.name)
+        spec = spec_map.get(stem) or mapshaders.classify_material_name(material.name)
+        if spec is None:
+            continue
+        try:
+            if spec.kind == "glass":
+                if glass_group is None:
+                    glass_group = _make_glass_group()
+                if _apply_glass_shader(material, spec, glass_group):
+                    stats["glass"] += 1
+            elif spec.kind == "water":
+                if water_group is None:
+                    water_group = _make_water_group()
+                if _apply_water_shader(material, spec, water_group):
+                    stats["water"] += 1
+            elif spec.kind == "snow":
+                if snow_group is None:
+                    snow_group = _make_snow_glint_group()
+                if _apply_snow_shader(material, spec, snow_group):
+                    stats["snow"] += 1
+                if spec.color_tint is not None or spec.uv2_detail_blend > 0.01:
+                    if _apply_map_tint_and_uv2(material, spec, uv2_lookup.get(material)):
+                        stats["tint"] += 1
+            elif spec.kind == "tint":
+                if _apply_map_tint_and_uv2(material, spec, uv2_lookup.get(material)):
+                    stats["tint"] += 1
+        except Exception as exc:
+            print("MAP shader material skipped:", material.name, exc)
+
+    top[SHADERS_READY_PROP] = True
+    top[SHADER_STATS_PROP] = json.dumps(stats, separators=(",", ":"))
+    return stats
+
+
 def upgrade(existing: Path, out: Path, name: str, extras_path: Path) -> dict[str, int]:
-    """Add baked lightmaps to an already built map library, without re-exporting geometry."""
+    """Add baked lightmaps and VRF map shaders to an already built map library."""
     _set_allocator_soft_limit()
     bpy.ops.wm.open_mainfile(filepath=str(existing), load_ui=False)
     extras = _read_extras(extras_path)
@@ -1695,12 +2765,27 @@ def upgrade(existing: Path, out: Path, name: str, extras_path: Path) -> dict[str
     top = next((c for c in bpy.data.collections if c.get(MAP_NAME_PROP) == name), None)
     if top is None:
         raise RuntimeError(f"{existing.name} does not hold the map '{name}'.")
+    if not top.get(NORMALS_CLEANED_PROP):
+        try:
+            normal_stats = _clean_and_sharpen_map_normals(list(top.all_objects))
+            top[NORMALS_CLEANED_PROP] = True
+            print("MAP normals during upgrade:", normal_stats)
+        except Exception as exc:
+            print("MAP normals skipped during upgrade:", exc)
+        _flush_memory()
+    try:
+        shader_stats = _apply_map_shaders(top, extras)
+        print("MAP shaders during upgrade:", shader_stats)
+    except Exception as exc:
+        print("MAP shaders skipped during upgrade:", exc)
     if not top.get(WETNESS_READY_PROP):
         try:
             _add_wetness(top)
         except Exception as exc:
             print("MAP wetness skipped during upgrade:", exc)
+    _flush_memory()
     stats = _apply_lightmaps(top, extras, name)
+    _flush_memory()
     out.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.wm.save_as_mainfile(filepath=str(out), compress=True, relative_remap=True)
     return stats

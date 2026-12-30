@@ -146,7 +146,7 @@ def check_animated_props(install, converter: Converter, fog: dict) -> Path:
     extract_dir = out_dir / "extract"
     extras = maplights.extract(converter, mirage_pkg, install.main_package, "de_mirage", extract_dir / "sky", None)
     manifest = extras.as_dict()
-    assert manifest["version"] == 3, manifest["version"]
+    assert manifest["version"] == maplights.MANIFEST_VERSION, manifest["version"]
     assert manifest["fog"] is not None and manifest["fog"]["source"] == "env_cubemap_fog"
     assert len(manifest["animated_props"]) == 4
     fan_entry = next(item for item in manifest["animated_props"] if item["model"] == FAN_MODEL)

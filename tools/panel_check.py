@@ -164,7 +164,7 @@ class Layout:
             return f"{value:g}"
         return str(value)
 
-    def prop(self, data, name, text="", icon="NONE", slider=False):
+    def prop(self, data, name, text="", icon="NONE", slider=False, expand=False, toggle=False):
         assert icon in ICONS, f"unknown icon '{icon}'"
         prop = None
         if name.startswith('["'):
@@ -188,6 +188,8 @@ class Layout:
             value=value,
             display=display,
             slider=slider,
+            expand=expand,
+            toggle=toggle,
             split=self.use_property_split,
         )
 
@@ -364,6 +366,7 @@ cs2_rigs.register()
 context = bpy.context
 wm = context.window_manager
 wm.cs2rig_auto_rig = False  # the panel states below build the controls by hand
+wm.cs2rig_ui_all = True  # exercise the full classic stack across all 19 baseline states
 
 PANELS = panel_classes()
 assert len(PANELS) == 1, [cls.bl_idname for cls in PANELS]
@@ -576,6 +579,17 @@ assert {"Agent", "Weapon", "Loadouts", "Props", "World FX & Weather", "Map", "St
 assert "cs2rig.import_weapon" in no_agent["operators"]
 assert "No weapon imported." in no_agent["texts"]
 assert "Next: import an agent or a weapon." in no_agent["texts"]
+
+# Empty-scene Animate tab shows a clean 1-click prompt to jump to Character.
+wm.cs2rig_ui_all = False
+wm.cs2rig_ui_tab = "ANIMATE"
+anim_empty = draw("workspace Animate, empty scene", context)
+assert visible_sections(anim_empty) == [], visible_sections(anim_empty)
+assert "Import an agent or weapon first" in anim_empty["texts"], anim_empty["texts"]
+assert "Open Character" in anim_empty["texts"], anim_empty["texts"]
+assert "cs2rig.switch_ui_tab" in anim_empty["operators"], anim_empty["operators"]
+wm.cs2rig_ui_all = True
+wm.cs2rig_ui_tab = "CHARACTER"
 
 # Standalone weapon workflow, without any agent in the scene.
 wm.cs2rig_weapon = "ak47"
@@ -1288,6 +1302,75 @@ for name in ("game_dir", "converter_path", "cache_dir", "hdri_dir", "log_dir"):
     setattr(prefs, name, "")
 cs2_rigs.CS2RIG_Preferences.draw(prefs, context)
 print("PANEL preferences:", len(prefs.layout.node.children), "items")
+
+# 4-mode workspace tabs vs Classic All: verify declutter, Quick Browsers strip, Tools toggle, and Context Jump-To banner.
+from cs2_rigs.core import ui_layout  # noqa: E402
+
+wm.cs2rig_ui_all = True
+wm.cs2rig_ui_tools = False
+all_mode = draw("workspace Classic All", context)
+all_sec_count = len(all_mode["sections"])
+all_item_count = len(all_mode["texts"])
+
+expected_tab_sections = {
+    ui_layout.TAB_CHARACTER: ["Agent", "Weapon", "Loadouts", "Stickers", "Attachments", "Gloves"],
+    ui_layout.TAB_ANIMATE: ["Animation", "Pose Controls", "Weapon Parts"],
+    ui_layout.TAB_FX: ["Combat VFX", "World FX & Weather", "Studio"],
+    ui_layout.TAB_WORLD: ["Map", "Props"],
+}
+quick_browser_ops = {
+    "cs2rig.browse_clips",
+    "cs2rig.browse_combat_vfx",
+    "cs2rig.browse_world_props",
+    "cs2rig.browse_studio",
+}
+for tab_id in ui_layout.TAB_ORDER:
+    assert bpy.ops.cs2rig.switch_ui_tab(tab=tab_id) == {"FINISHED"}
+    assert not wm.cs2rig_ui_all
+    assert wm.cs2rig_ui_tab == tab_id
+    tab_state = draw(f"workspace tab {tab_id}", context)
+    assert visible_sections(tab_state) == expected_tab_sections[tab_id], (
+        tab_id,
+        visible_sections(tab_state),
+    )
+    assert quick_browser_ops <= set(tab_state["operators"]), (tab_id, tab_state["operators"])
+    assert len(tab_state["sections"]) < all_sec_count, (tab_id, len(tab_state["sections"]), all_sec_count)
+    assert len(tab_state["texts"]) < all_item_count, (tab_id, len(tab_state["texts"]), all_item_count)
+    assert "Tools" not in visible_sections(tab_state)
+
+# Tools drawer toggle appends Tools to the active tab without switching to All mode.
+wm.cs2rig_ui_tools = True
+tools_on = draw("workspace WORLD + Tools", context)
+assert visible_sections(tools_on) == ["Map", "Props", "Tools"], visible_sections(tools_on)
+wm.cs2rig_ui_tools = False
+
+# Context Jump-To banner: selecting a Utility FX empty while on CHARACTER shows "Open FX".
+assert bpy.ops.cs2rig.switch_ui_tab(tab=ui_layout.TAB_CHARACTER) == {"FINISHED"}
+wm.cs2rig_util_fx_kind = "smoke_grenade"
+wm.cs2rig_util_fx_mode = "freeze"
+assert bpy.ops.cs2rig.spawn_utility_fx() == {"FINISHED"}
+jump_smoke = cs2_rigs.world_fx.list_utility_fx_roots(context.scene)[0]
+cs2_rigs.importer._make_active(context, jump_smoke)
+jump_state = draw("context jump-to banner on CHARACTER with Utility FX selected", context)
+assert "Open FX" in jump_state["texts"], jump_state["texts"]
+assert "cs2rig.switch_ui_tab" in jump_state["operators"], jump_state["operators"]
+assert bpy.ops.cs2rig.switch_ui_tab(tab=ui_layout.TAB_FX) == {"FINISHED"}
+no_jump_state = draw("no jump-to banner once on FX tab", context)
+assert "Open FX" not in no_jump_state["texts"], no_jump_state["texts"]
+assert bpy.ops.cs2rig.clear_world_fx() == {"FINISHED"}
+
+# 100% WM property register/unregister symmetry check.
+registered_wm_props = sorted(
+    name for name in bpy.types.WindowManager.bl_rna.properties.keys() if name.startswith("cs2rig_")
+)
+assert {"cs2rig_ui_tab", "cs2rig_ui_all", "cs2rig_ui_tools", "cs2rig_lamp_scale"} <= set(registered_wm_props)
+cs2_rigs.unregister()
+leaked_wm_props = sorted(
+    name for name in bpy.types.WindowManager.bl_rna.properties.keys() if name.startswith("cs2rig_")
+)
+assert not leaked_wm_props, f"WM properties leaked after unregister(): {leaked_wm_props}"
+cs2_rigs.register()
+print(f"PANEL WM symmetry OK: {len(registered_wm_props)} registered, 0 leaked")
 
 if out_dir is not None:
     out_dir.mkdir(parents=True, exist_ok=True)

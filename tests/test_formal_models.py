@@ -649,7 +649,15 @@ class MapLifecycleStateMachine(RuleBasedStateMachine):
         self.wetness = 0.0
         self.lightmap_ready = False
         self.lightmap_on = False
+        self.muted_lamps: set[str] = set()
+        self.solo_lamp_name: str = ""
+        self.lamp_scales: dict[str, float] = {}
         self.live_state: dict = maplive_core.default_state()
+
+    def _has_lamp_overrides(self) -> bool:
+        return maplive_core.has_lamp_overrides(
+            self.muted_lamps, self.solo_lamp_name, self.lamp_scales
+        )
 
     def _sync_light_sources(self) -> None:
         if self.map_kind == "none":
@@ -657,6 +665,8 @@ class MapLifecycleStateMachine(RuleBasedStateMachine):
             self.live_lights_active = False
             self.orig_lights_active = False
             return
+        if self._has_lamp_overrides() and not self.lightmap_on:
+            self.live_lights_active = True
         if self.live_lights_active:
             self.orig_lights_active = False
         else:
@@ -678,6 +688,9 @@ class MapLifecycleStateMachine(RuleBasedStateMachine):
         self.fog_compositor_active = False
         self.wetness = 0.0
         self.live_lights_active = False
+        self.muted_lamps.clear()
+        self.solo_lamp_name = ""
+        self.lamp_scales.clear()
         self.lights_visible = use_map_sky
         self.live_state = maplive_core.default_state(
             base_elevation=35.0,
@@ -786,16 +799,118 @@ class MapLifecycleStateMachine(RuleBasedStateMachine):
             self.world_mode = "live_world"
         elif self.world_mode == "live_world":
             self.world_mode = "map_sky"
-        lights_dirty = preset != "default" or self.lightmap_on
-        self.live_lights_active = lights_dirty and self.lights_visible
+        lights_dirty = preset != "default" or self.lightmap_on or self._has_lamp_overrides()
+        if self._has_lamp_overrides() and not self.lightmap_on:
+            self.live_lights_active = True
+        else:
+            self.live_lights_active = lights_dirty and self.lights_visible
+        # Presets must preserve per-lamp overrides across ToD switches.
+        assert set(st_new.get("muted_lamps") or ()) == self.muted_lamps
+        assert str(st_new.get("solo_lamp") or "") == self.solo_lamp_name
         self._sync_light_sources()
 
     @rule()
     @precondition(lambda self: self.map_kind != "none")
     def toggle_lights(self) -> None:
         self.lights_visible = not self.lights_visible
-        if self.live_lights_active and not self.lights_visible:
+        if self.live_lights_active and not self.lights_visible and not self._has_lamp_overrides():
             self.live_lights_active = False
+        self._sync_light_sources()
+
+    @rule(lamp=st.sampled_from(["lamp_a", "lamp_b"]))
+    @precondition(lambda self: self.map_kind != "none" and not self.lightmap_on)
+    def mute_or_unmute_lamp(self, lamp: str) -> None:
+        canon = maplive_core.canonical_lamp_name(f"{lamp} Live")
+        assert canon == lamp
+        if canon == self.solo_lamp_name:
+            self.solo_lamp_name = ""
+        if canon in self.muted_lamps:
+            self.muted_lamps.remove(canon)
+        else:
+            self.muted_lamps.add(canon)
+        self.live_state["muted_lamps"] = sorted(self.muted_lamps)
+        self.live_state["solo_lamp"] = self.solo_lamp_name
+        # Verify pure-Python effective energy math matches mute/solo state.
+        e = maplive_core.effective_lamp_energy(
+            100.0,
+            float(self.live_state.get("interior", 1.0)),
+            f"{canon} Live",
+            muted_lamps=self.muted_lamps,
+            solo_lamp=self.solo_lamp_name,
+            lamp_scales=self.lamp_scales,
+        )
+        if canon in self.muted_lamps and not self.solo_lamp_name:
+            assert e == 0.0
+        if self._has_lamp_overrides():
+            self.live_lights_active = True
+            self.orig_lights_active = False
+        elif not self.lightmap_on:
+            self.live_lights_active = False
+        self._sync_light_sources()
+
+    @rule(lamp=st.sampled_from(["lamp_a", "lamp_b"]))
+    @precondition(lambda self: self.map_kind != "none" and not self.lightmap_on)
+    def toggle_solo_lamp(self, lamp: str) -> None:
+        self.solo_lamp_name = "" if self.solo_lamp_name == lamp else lamp
+        self.live_state["solo_lamp"] = self.solo_lamp_name
+        if self.solo_lamp_name:
+            other = "lamp_b" if lamp == "lamp_a" else "lamp_a"
+            e_solo = maplive_core.effective_lamp_energy(
+                100.0, 1.0, lamp, muted_lamps=self.muted_lamps, solo_lamp=self.solo_lamp_name
+            )
+            e_other = maplive_core.effective_lamp_energy(
+                100.0, 1.0, other, muted_lamps=self.muted_lamps, solo_lamp=self.solo_lamp_name
+            )
+            assert e_solo == 100.0
+            assert e_other == 0.0
+        if self._has_lamp_overrides():
+            self.live_lights_active = True
+            self.orig_lights_active = False
+        elif not self.lightmap_on:
+            self.live_lights_active = False
+        self._sync_light_sources()
+
+    @rule(lamp=st.sampled_from(["lamp_a", "lamp_b"]), scale=st.sampled_from([0.25, 1.0, 2.0]))
+    @precondition(lambda self: self.map_kind != "none" and not self.lightmap_on)
+    def set_lamp_scale(self, lamp: str, scale: float) -> None:
+        if abs(scale - 1.0) <= 1e-4:
+            self.lamp_scales.pop(lamp, None)
+        else:
+            self.lamp_scales[lamp] = scale
+        self.live_state["lamp_scales"] = dict(self.lamp_scales)
+        if self._has_lamp_overrides():
+            self.live_lights_active = True
+            self.orig_lights_active = False
+        elif not self.lightmap_on:
+            self.live_lights_active = False
+        self._sync_light_sources()
+
+    @rule()
+    @precondition(lambda self: self.map_kind != "none" and self._has_lamp_overrides())
+    def unmute_all_lamps(self) -> None:
+        self.muted_lamps.clear()
+        self.solo_lamp_name = ""
+        self.lamp_scales.clear()
+        self.live_state["muted_lamps"] = []
+        self.live_state["solo_lamp"] = ""
+        self.live_state["lamp_scales"] = {}
+        if not self.lightmap_on:
+            self.live_lights_active = False
+        self._sync_light_sources()
+
+    @rule()
+    @precondition(lambda self: self.map_kind != "none")
+    def reset_live_controls(self) -> None:
+        self.fog_compositor_active = False
+        self.live_lights_active = False
+        self.muted_lamps.clear()
+        self.solo_lamp_name = ""
+        self.lamp_scales.clear()
+        self.wetness = 0.0
+        self.lightmap_on = False
+        self.live_state = maplive_core.default_state()
+        if self.world_mode == "live_world":
+            self.world_mode = "map_sky"
         self._sync_light_sources()
 
     @rule()
@@ -849,6 +964,9 @@ class MapLifecycleStateMachine(RuleBasedStateMachine):
         self.wetness = 0.0
         self.lightmap_ready = False
         self.lightmap_on = False
+        self.muted_lamps.clear()
+        self.solo_lamp_name = ""
+        self.lamp_scales.clear()
         if self.world_mode in ("map_sky", "probe", "live_world"):
             self.world_mode = "default"
 
@@ -875,6 +993,9 @@ class MapLifecycleStateMachine(RuleBasedStateMachine):
             assert self.wetness == 0.0
             assert not self.lightmap_ready
             assert not self.lightmap_on
+            assert not self.muted_lamps
+            assert self.solo_lamp_name == ""
+            assert not self.lamp_scales
             assert self.world_mode in ("default", "studio_hdri")
 
     @invariant()
@@ -891,6 +1012,17 @@ class MapLifecycleStateMachine(RuleBasedStateMachine):
     def live_world_requires_map(self) -> None:
         if self.world_mode == "live_world":
             assert self.map_kind != "none"
+
+    @invariant()
+    def lamp_overrides_require_map(self) -> None:
+        if self._has_lamp_overrides():
+            assert self.map_kind != "none"
+
+    @invariant()
+    def lamp_overrides_activate_live_lights(self) -> None:
+        if self._has_lamp_overrides() and not self.lightmap_on:
+            assert self.live_lights_active
+            assert not self.orig_lights_active
 
 
 # ---------------------------------------------------------------------------

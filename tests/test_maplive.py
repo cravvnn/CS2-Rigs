@@ -33,6 +33,7 @@ def test_locked_contract_names_and_values():
     assert maplive.LIVE_PROPS_SUFFIX == " Live Props"
     assert maplive.LIVE_FOG_GROUP_PREFIX == "CS2 Live Fog "
     assert maplive.LIVE_STATE_PROP == "cs2rig_live_state"
+    assert maplive.LIVE_LAMP_SOURCE_PROP == "cs2rig_live_lamp_source"
     assert maplive.FOG_CACHE_VERSION == 1
     assert maplive.FOG_CLASSES == ("env_gradient_fog", "env_cubemap_fog")
     assert maplive.FOG_FALLBACK_COLOR == (0.58, 0.58, 0.56)
@@ -759,3 +760,109 @@ def test_preset_state_uses_base_elevation_and_handles_missing_current():
     default = maplive.preset_state("default", 27.5, (0.5, 0.5, 0.5))
     assert default["elevation"] == 27.5
     assert default["fog_on"] is False
+
+
+# ---------------------------------------------------------------------------
+# Per-lamp mute, solo & dim helpers and LiveEnvState
+# ---------------------------------------------------------------------------
+
+
+def test_canonical_lamp_name_strips_live_suffix_and_whitespace():
+    assert maplive.canonical_lamp_name("light_omni_01") == "light_omni_01"
+    assert maplive.canonical_lamp_name("light_omni_01 Live") == "light_omni_01"
+    assert maplive.canonical_lamp_name("  light_omni_01 Live  ") == "light_omni_01"
+    assert maplive.canonical_lamp_name("light_omni_01 Live Live") == "light_omni_01"
+    assert maplive.canonical_lamp_name("") == ""
+    assert maplive.canonical_lamp_name("   ") == ""
+
+
+def test_has_lamp_overrides_detects_mute_solo_and_scale():
+    assert maplive.has_lamp_overrides((), "", {}) is False
+    assert maplive.has_lamp_overrides([], "", {"lamp_a": 1.0}) is False
+    assert maplive.has_lamp_overrides([], "", {"lamp_a": 1.00005}) is False
+    assert maplive.has_lamp_overrides(["lamp_a"], "", {}) is True
+    assert maplive.has_lamp_overrides((), "lamp_a Live", {}) is True
+    assert maplive.has_lamp_overrides((), "", {"lamp_a": 0.5}) is True
+    assert maplive.has_lamp_overrides((), "", (("lamp_a", 2.0),)) is True
+
+
+def test_effective_lamp_energy_handles_normal_mute_solo_dim_and_zero_interior():
+    # Normal
+    assert maplive.effective_lamp_energy(100.0, 1.5, "lamp_a") == pytest.approx(150.0)
+    # Muted (canonical matching across " Live" suffix)
+    assert maplive.effective_lamp_energy(100.0, 1.5, "lamp_a Live", muted_lamps=["lamp_a"]) == 0.0
+    assert maplive.effective_lamp_energy(100.0, 1.5, "lamp_b", muted_lamps=["lamp_a"]) == pytest.approx(150.0)
+    # Solo overrides mute on the soloed lamp and silences all others
+    assert maplive.effective_lamp_energy(
+        100.0, 1.5, "lamp_a Live", muted_lamps=["lamp_a"], solo_lamp="lamp_a"
+    ) == pytest.approx(150.0)
+    assert maplive.effective_lamp_energy(
+        100.0, 1.5, "lamp_b", muted_lamps=[], solo_lamp="lamp_a"
+    ) == 0.0
+    # Dim / boost scale clamped to 0..4
+    assert maplive.effective_lamp_energy(
+        100.0, 2.0, "lamp_a", lamp_scales={"lamp_a Live": 0.25}
+    ) == pytest.approx(50.0)
+    assert maplive.effective_lamp_energy(
+        100.0, 1.0, "lamp_a", lamp_scales={"lamp_a": 10.0}
+    ) == pytest.approx(400.0)
+    assert maplive.effective_lamp_energy(
+        100.0, 1.0, "lamp_a", lamp_scales={"lamp_a": -2.0}
+    ) == 0.0
+    # Zero interior silences even soloed/boosted lamp
+    assert maplive.effective_lamp_energy(
+        100.0, 0.0, "lamp_a", solo_lamp="lamp_a", lamp_scales={"lamp_a": 2.0}
+    ) == 0.0
+
+
+def test_live_env_state_roundtrip_and_legacy_backwards_compat():
+    st = maplive.LiveEnvState(
+        preset="night",
+        elevation=40.0,
+        interior=2.5,
+        muted_lamps=("lamp_a", "lamp_b"),
+        solo_lamp="lamp_c",
+        lamp_scales=(("lamp_c", 0.5), ("lamp_d", 2.0)),
+    )
+    # Frozen & hashable
+    assert hash(st) == hash(st)
+    as_dict = st.as_dict()
+    assert as_dict["muted_lamps"] == ["lamp_a", "lamp_b"]
+    assert as_dict["solo_lamp"] == "lamp_c"
+    assert as_dict["lamp_scales"] == {"lamp_c": 0.5, "lamp_d": 2.0}
+    assert maplive.LiveEnvState.from_dict(as_dict) == st
+
+    # Legacy dict without lamp override keys loads cleanly with empty defaults
+    legacy = {
+        "preset": "golden",
+        "azimuth": -25.0,
+        "elevation": 12.0,
+        "sun_strength": 1.1,
+        "kelvin": 3200.0,
+    }
+    loaded = maplive.LiveEnvState.from_dict(legacy)
+    assert loaded.preset == "golden"
+    assert loaded.muted_lamps == ()
+    assert loaded.solo_lamp == ""
+    assert loaded.lamp_scales == ()
+
+
+def test_preset_state_preserves_lamp_overrides_and_default_state_clears_them():
+    base = maplive.default_state(35.0)
+    assert base["muted_lamps"] == []
+    assert base["solo_lamp"] == ""
+    assert base["lamp_scales"] == {}
+
+    current = dict(base)
+    current["muted_lamps"] = ["lamp_a"]
+    current["solo_lamp"] = "lamp_b"
+    current["lamp_scales"] = {"lamp_b": 0.5}
+
+    night = maplive.preset_state("night", 35.0, (0.4, 0.5, 0.6), current)
+    assert night["preset"] == "night"
+    assert night["muted_lamps"] == ["lamp_a"]
+    assert night["solo_lamp"] == "lamp_b"
+    assert night["lamp_scales"] == {"lamp_b": 0.5}
+    # Mutating returned containers does not mutate current
+    night["muted_lamps"].append("lamp_c")
+    assert current["muted_lamps"] == ["lamp_a"]
