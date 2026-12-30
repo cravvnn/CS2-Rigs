@@ -65,57 +65,47 @@ def _rgba(hex_code: str, alpha: float = 1.0) -> tuple[float, float, float, float
 COLORS = dict(clip_browser.COLORS)
 COLORS.update(
     {
-        "shade": (0.0, 0.0, 0.0, 0.62),
-        "panel": _rgba("090b0f"),
-        "panel-border": _rgba("232836"),
-        "header": _rgba("0d1016"),
-        "pane": _rgba("0c0e13"),
-        "pane-border": _rgba("1b1f2a"),
-        "rule": _rgba("1c212c"),
-        "field": _rgba("090b0f"),
-        "field-border": _rgba("252b3a"),
-        "hover": _rgba("181d28"),
-        "selected": _rgba("171d2a"),
-        "bar": _rgba("313847"),
-        "bar-hot": _rgba("4c566b"),
-        "text": _rgba("eef1f6"),
-        "dim": _rgba("919bad"),
-        "faint": _rgba("5e677a"),
-        "accent": _rgba("e88d2a"),
-        "accent-hot": _rgba("f4a040"),
-        "accent-dark-text": _rgba("090b0f"),
+        "shade": (0.0, 0.0, 0.0, 0.45),
+        "panel-border": _rgba("3f4147"),
+        "pane-border": _rgba("35373c"),
+        "field-border": _rgba("3d3f46"),
+        "accent": _rgba("5278b8"),
+        "accent-hot": _rgba("638bd0"),
         "stage": STAGE_BG,
-        "stage-border": _rgba("1a1f2b"),
-        "card-bg": _rgba("12151d"),
-        "card-border": _rgba("1f2533"),
-        "card-hover": _rgba("181d28"),
-        "card-hover-border": _rgba("333d52"),
-        "card-sel": _rgba("171c27"),
-        "card-sel-border": _rgba("e88d2a"),
-        "slot-empty-bg": _rgba("0f1218"),
-        "slot-empty-border": _rgba("1d2330"),
-        "slot-empty-hover": _rgba("161b26"),
-        "slot-well-empty": _rgba("141822"),
-        "slot-well-border": _rgba("242b3b"),
-        "tab-bg": _rgba("13161f"),
-        "tab-border": _rgba("222735"),
-        "tab-hot": _rgba("1c212f"),
-        "tab-active": _rgba("e88d2a"),
-        "btn": _rgba("e88d2a"),
-        "btn-hot": _rgba("f4a040"),
-        "btn-sec": _rgba("161a24"),
-        "btn-sec-border": _rgba("2a3142"),
-        "btn-sec-hot": _rgba("202636"),
-        "btn-hold": _rgba("1a6345"),
-        "btn-hold-border": _rgba("2a9066"),
-        "btn-hold-hot": _rgba("237e58"),
-        "toggle-on": _rgba("e88d2a"),
-        "toggle-off": _rgba("151922"),
-        "toggle-border": _rgba("262d3d"),
-        "slider-bg": _rgba("131720"),
-        "slider-border": _rgba("242b3b"),
-        "slider-fill": _rgba("274470"),
-        "slot-held": _rgba("18543c"),
+        "stage-border": _rgba("34363c"),
+        "card-well": _rgba("1c1d21"),
+        "card-bg": _rgba("2a2b2f"),
+        "card-border": _rgba("3a3c42"),
+        "card-hover": _rgba("32343a"),
+        "card-hover-border": _rgba("4c505a"),
+        "card-sel": _rgba("2b3a55"),
+        "card-sel-border": _rgba("5c84c8"),
+        "slot-empty-bg": _rgba("26272b"),
+        "slot-empty-border": _rgba("35373d"),
+        "slot-empty-hover": _rgba("2e3036"),
+        "slot-well-empty": _rgba("202125"),
+        "slot-well-border": _rgba("36383f"),
+        "tab-bg": _rgba("26272b"),
+        "tab-border": _rgba("3a3c42"),
+        "tab-hot": _rgba("33353b"),
+        "tab-active": _rgba("334d80"),
+        "tab-active-border": _rgba("587ec2"),
+        "btn": _rgba("334d80"),
+        "btn-hot": _rgba("40609e"),
+        "btn-border": _rgba("4c70b4"),
+        "btn-sec": _rgba("2e3035"),
+        "btn-sec-border": _rgba("41444c"),
+        "btn-sec-hot": _rgba("393c42"),
+        "btn-hold": _rgba("255e44"),
+        "btn-hold-border": _rgba("348460"),
+        "btn-hold-hot": _rgba("2e7555"),
+        "toggle-on": _rgba("334d80"),
+        "toggle-off": _rgba("2b2c31"),
+        "toggle-border": _rgba("40424a"),
+        "slider-bg": _rgba("1d1e22"),
+        "slider-border": _rgba("3a3c42"),
+        "slider-fill": _rgba("334d80"),
+        "slot-held": _rgba("245740"),
     }
 )
 
@@ -141,14 +131,14 @@ def _draw_bordered_rect(
 
 
 def _draw_soft_shadow(p: clip_browser.Painter, r: ab.Rect, s: float, radius: float) -> None:
-    """Draw a clean multi-ring feathered drop shadow behind the floating obsidian modal."""
-    for spread, dy, alpha in ((14.0, 5.0, 0.08), (8.0, 3.0, 0.13), (3.5, 1.5, 0.19)):
+    """Draw a subtle feathered drop shadow behind the floating browser panel."""
+    for spread, dy, alpha in ((10.0, 4.0, 0.06), (5.0, 2.0, 0.10), (2.0, 1.0, 0.14)):
         sp = spread * s
         oy = dy * s
         p.rect(
             ab.Rect(r.x - sp, r.y - sp - oy, r.w + 2.0 * sp, r.h + 2.0 * sp),
             (0.0, 0.0, 0.0, alpha),
-            radius + sp * 0.55,
+            radius + sp * 0.5,
         )
 
 
@@ -1012,8 +1002,8 @@ def _draw_header(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout, 
         active = tid == b.tab
         hot = b.hover == ("tab", idx)
         if active:
-            p.rect(trect, COLORS["tab-active"], 5 * s)
-            txt_col = COLORS["accent-dark-text"]
+            _draw_bordered_rect(p, trect, COLORS["tab-active"], COLORS["tab-active-border"], 5 * s, max(1.0, round(s)))
+            txt_col = COLORS["text"]
         else:
             _draw_bordered_rect(
                 p,
@@ -1051,7 +1041,7 @@ def _draw_header(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout, 
         placeholder = f"Search {ab.TAB_LABELS.get(b.tab, 'assets').lower()}..."
         p.text(sx, _baseline(sr, lay.small), p.fit(placeholder, lay.small, room), lay.small, COLORS["faint"])
     if now % 1.0 < 0.6:
-        p.rect(ab.Rect(sx, sr.y + 5 * s, max(1, round(1.2 * s)), sr.h - 10 * s), COLORS["accent"])
+        p.rect(ab.Rect(sx, sr.y + 5 * s, max(1, round(1.2 * s)), sr.h - 10 * s), COLORS["ct"])
 
     # Close button.
     hot = b.hover[0] == "close"
@@ -1076,7 +1066,7 @@ def _draw_rail(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) ->
             active = node.key == b.category
             if active:
                 p.rect(r.inset(3 * s, 1.5 * s), COLORS["selected"], 4 * s)
-                p.rect(ab.Rect(r.x + 3 * s, r.y + 5 * s, 2.5 * s, r.h - 10 * s), COLORS["accent"], 1.2 * s)
+                p.rect(ab.Rect(r.x + 3 * s, r.y + 5 * s, 2.5 * s, r.h - 10 * s), COLORS["ct"], 1.2 * s)
             elif b.hover == ("rail", idx):
                 p.rect(r.inset(3 * s, 1.5 * s), COLORS["hover"], 4 * s)
             count = b.counts.get(node.key, 0)
@@ -1156,7 +1146,7 @@ def _draw_center(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) 
             "Copy Code (CS2L1)",
             lay,
             bg=COLORS["btn-hot"] if b.hover[0] == "copy_code" else COLORS["btn"],
-            text_color=COLORS["accent-dark-text"],
+            border=COLORS["btn-border"],
         )
         _draw_button(
             p,
@@ -1189,9 +1179,8 @@ def _draw_center(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) 
             lay.skins_toggle,
             "Skins: ON" if b.skins_mode else "Skins: OFF",
             lay,
-            bg=(COLORS["accent-hot"] if sk_hot else COLORS["toggle-on"]) if b.skins_mode else (COLORS["hover"] if sk_hot else COLORS["toggle-off"]),
-            border=None if b.skins_mode else (COLORS["card-hover-border"] if sk_hot else COLORS["toggle-border"]),
-            text_color=COLORS["accent-dark-text"] if b.skins_mode else COLORS["text"],
+            bg=(COLORS["btn-hot"] if sk_hot else COLORS["toggle-on"]) if b.skins_mode else (COLORS["hover"] if sk_hot else COLORS["toggle-off"]),
+            border=COLORS["btn-border"] if b.skins_mode else (COLORS["card-hover-border"] if sk_hot else COLORS["toggle-border"]),
         )
         if b.skins_mode and b.active_weapon_key:
             wf_hot = b.hover[0] == "weapon_filter_toggle"
@@ -1201,9 +1190,8 @@ def _draw_center(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) 
                 lay.weapon_filter_toggle,
                 f"Active: {wlabel}" if b.weapon_filter_only else f"Filter: {wlabel}",
                 lay,
-                bg=(COLORS["accent-hot"] if wf_hot else COLORS["toggle-on"]) if b.weapon_filter_only else (COLORS["hover"] if wf_hot else COLORS["toggle-off"]),
-                border=None if b.weapon_filter_only else (COLORS["card-hover-border"] if wf_hot else COLORS["toggle-border"]),
-                text_color=COLORS["accent-dark-text"] if b.weapon_filter_only else COLORS["text"],
+                bg=(COLORS["btn-hot"] if wf_hot else COLORS["toggle-on"]) if b.weapon_filter_only else (COLORS["hover"] if wf_hot else COLORS["toggle-off"]),
+                border=COLORS["btn-border"] if b.weapon_filter_only else (COLORS["card-hover-border"] if wf_hot else COLORS["toggle-border"]),
             )
         count_txt = f"{len(b.visible):,} {'skins' if b.skins_mode else 'weapons'}"
         cw = p.width(count_txt, lay.small)
@@ -1252,7 +1240,7 @@ def _draw_loadout_board(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetL
             icon_box = ab.Rect(card.x + 10 * s, card.y + 8 * s, icon_s * 1.25, icon_s)
             tex = b.icon_texture(slot.icon_vtex, priority=True) if slot.icon_vtex else None
             if tex is not None:
-                _draw_bordered_rect(p, icon_box, STAGE_BG, COLORS["stage-border"], 5 * s, max(1.0, round(s)))
+                _draw_bordered_rect(p, icon_box, COLORS["card-well"], COLORS["stage-border"], 5 * s, max(1.0, round(s)))
                 _draw_radial_glow(p, icon_box.inset(1 * s), slot.accent_rgb, alpha=0.14 if slot.occupied else 0.08)
                 icon_draws.append((icon_box, tex))
             else:
@@ -1358,7 +1346,7 @@ def _draw_icon_grid(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
                 # Pure-black (#000000) icon stage inside the card with subtle rarity radial spotlight.
                 label_h = round(35 * s)
                 stage_r = ab.Rect(card.x + 4 * s, card.y + label_h, card.w - 8 * s, max(1.0, card.h - label_h - 4 * s))
-                p.rect(stage_r, STAGE_BG, 4 * s)
+                p.rect(stage_r, COLORS["card-well"], 4 * s)
                 _draw_radial_glow(p, stage_r, item.accent_rgb, alpha=0.14 if (selected or hovered) else 0.09)
 
                 # Crisp rarity/side accent bar along the bottom edge of the icon well.
@@ -1582,7 +1570,7 @@ def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
             pri_lbl,
             lay,
             bg=COLORS["btn-hot"] if pri_hot else COLORS["btn"],
-            text_color=COLORS["accent-dark-text"],
+            border=COLORS["btn-border"],
             size=lay.text,
         )
     else:
@@ -1593,7 +1581,7 @@ def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
             pri_lbl,
             lay,
             bg=COLORS["btn-hot"] if pri_hot else COLORS["btn"],
-            text_color=COLORS["accent-dark-text"],
+            border=COLORS["btn-border"],
             size=lay.text,
         )
 
