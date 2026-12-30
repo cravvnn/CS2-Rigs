@@ -18,18 +18,37 @@ import numpy as np
 from . import proc
 from .converter import Converter, PackageEntry
 
-CATALOGUE_VERSION = 3
+CATALOGUE_VERSION = 4
 
 PROP_ROLE = "prop"  # the value of core.targets.ROLE_PROP on every imported prop object
 PROP_KEY_PROP = "cs2rig_prop_key"
 PROP_STATE_PROP = "cs2rig_prop"
 PROP_ROOT_PROP = "cs2rig_prop_root"
 PROP_LED_PROP = "cs2rig_prop_led"
+CHICKEN_SKIN_PROP = "cs2rig_chicken_skin"
 
 KIND_C4 = "c4"
 KIND_GRENADE = "grenade"
 KIND_EQUIPMENT = "equipment"
 KIND_CHICKEN = "chicken"
+KIND_UTILITY = "utility"
+UTILITY_KINDS = (KIND_C4, KIND_GRENADE, KIND_EQUIPMENT)
+
+CHICKEN_MATERIALS_PREFIX = "materials/models/chicken/"
+CHICKEN_BREED_ORDER = ("chicken", "chicken_polish", "chicken_silkie", "chicken_roasted")
+CHICKEN_BREED_LABELS = {
+    "chicken": "Catalan",
+    "chicken_polish": "Polish",
+    "chicken_silkie": "Silkie",
+    "chicken_roasted": "Roasted",
+}
+_CHICKEN_SKIN_PREFIXES = (
+    ("chicken_catalana_", "chicken", "Catalan"),
+    ("chicken_catalan_", "chicken", "Catalan"),
+    ("chicken_polish_", "chicken_polish", "Polish"),
+    ("chicken_silkie_", "chicken_silkie", "Silkie"),
+    ("chicken_roasted_", "chicken_roasted", "Roasted"),
+)
 
 # The handheld defuse multimeter: its 22-bone skeleton has the body on the
 # `multimeter` root bone and two ten-bone cable chains, `cable_a000`..`009`
@@ -111,6 +130,25 @@ class PropState:
         return self.key == "c4"
 
 
+@dataclass(frozen=True)
+class ChickenSkin:
+    """One CS2 chicken skin material discovered from pak01_dir.vpk."""
+
+    key: str  # e.g. "chicken_silkie_leopard"
+    label: str  # e.g. "Silkie · Leopard"
+    breed_key: str  # "chicken", "chicken_polish", "chicken_silkie", "chicken_roasted"
+    material_path: str  # e.g. "materials/models/chicken/chicken_silkie_leopard.vmat_c"
+
+    @property
+    def short_label(self) -> str:
+        """Variant name without the breed prefix, e.g. 'Leopard'."""
+        return self.label.split(" · ", 1)[-1] if " · " in self.label else self.label
+
+    @property
+    def breed_label(self) -> str:
+        return CHICKEN_BREED_LABELS.get(self.breed_key, self.breed_key)
+
+
 PROP_SPECS = (
     PropSpec("c4", "C4 Explosive", KIND_C4, ("weapon_c4",), ("weapons/models/c4",)),
     PropSpec("hegrenade", "HE Grenade", KIND_GRENADE, ("weapon_hegrenade",), ("weapons/models/grenade/hegrenade",)),
@@ -143,6 +181,27 @@ PROP_SPECS = (
 )
 
 PROP_KEYS = tuple(spec.key for spec in PROP_SPECS)
+
+
+def prop_group(kind: str) -> str:
+    """Top-level category for a curated prop kind: KIND_UTILITY or KIND_CHICKEN."""
+    return KIND_CHICKEN if kind == KIND_CHICKEN else KIND_UTILITY
+
+
+def is_utility_prop(prop: Prop | PropSpec) -> bool:
+    return prop.kind in UTILITY_KINDS
+
+
+def is_chicken_prop(prop: Prop | PropSpec) -> bool:
+    return prop.kind == KIND_CHICKEN
+
+
+def utility_specs() -> tuple[PropSpec, ...]:
+    return tuple(spec for spec in PROP_SPECS if spec.kind in UTILITY_KINDS)
+
+
+def chicken_specs() -> tuple[PropSpec, ...]:
+    return tuple(spec for spec in PROP_SPECS if spec.kind == KIND_CHICKEN)
 
 
 def spec_for(key: str) -> PropSpec | None:
@@ -195,12 +254,108 @@ def resolve_props(entries: list[PackageEntry]) -> list[Prop]:
     return found
 
 
+def _entry_path(entry) -> str:
+    return entry if isinstance(entry, str) else getattr(entry, "path", "")
+
+
+def _clean_skin_variant(variant: str) -> str:
+    tokens = [tok for tok in variant.split("_") if tok]
+    if not tokens:
+        return "Default"
+    return " ".join(tok[:1].upper() + tok[1:].lower() for tok in tokens)
+
+
+def discover_chicken_skins(entries) -> list[ChickenSkin]:
+    """Discover every real CS2 chicken skin `.vmat_c` under `materials/models/chicken/`."""
+    found: list[ChickenSkin] = []
+    seen: set[str] = set()
+    breed_rank = {k: i for i, k in enumerate(CHICKEN_BREED_ORDER)}
+
+    for raw_entry in entries:
+        path = _entry_path(raw_entry).replace("\\", "/").lstrip("/")
+        low = path.lower()
+        if not low.startswith(CHICKEN_MATERIALS_PREFIX):
+            continue
+        if low.endswith(".vmat_c"):
+            compiled = path
+            stem = low[len(CHICKEN_MATERIALS_PREFIX) : -len(".vmat_c")]
+        elif low.endswith(".vmat"):
+            compiled = path + "_c"
+            stem = low[len(CHICKEN_MATERIALS_PREFIX) : -len(".vmat")]
+        else:
+            continue
+        if not stem or "/" in stem or stem in seen:
+            continue
+        for prefix, breed_key, breed_label in _CHICKEN_SKIN_PREFIXES:
+            if stem.startswith(prefix) and len(stem) > len(prefix):
+                variant = stem[len(prefix) :]
+                seen.add(stem)
+                found.append(
+                    ChickenSkin(
+                        key=stem,
+                        label=f"{breed_label} · {_clean_skin_variant(variant)}",
+                        breed_key=breed_key,
+                        material_path=compiled,
+                    )
+                )
+                break
+
+    found.sort(key=lambda skin: (breed_rank.get(skin.breed_key, 99), skin.label.casefold(), skin.key))
+    return found
+
+
+def skins_for_breed(skins: list[ChickenSkin], breed_key: str) -> list[ChickenSkin]:
+    return [skin for skin in skins if skin.breed_key == breed_key]
+
+
+def skin_by_key(skins: list[ChickenSkin], key: str) -> ChickenSkin | None:
+    low = str(key or "").strip().lower()
+    if not low:
+        return None
+    return next((skin for skin in skins if skin.key.lower() == low), None)
+
+
+def skin_by_material(skins: list[ChickenSkin], material_path: str) -> ChickenSkin | None:
+    norm = str(material_path or "").replace("\\", "/").strip().lstrip("/").lower()
+    if not norm:
+        return None
+    if norm.endswith(".vmat"):
+        norm += "_c"
+    return next((skin for skin in skins if skin.material_path.lower() == norm), None)
+
+
 def to_json(props: list[Prop]) -> list[dict]:
     return [asdict(prop) for prop in props]
 
 
 def from_json(rows: list[dict]) -> list[Prop]:
     return [Prop(key=str(row["key"]), label=str(row["label"]), kind=str(row["kind"]), model=str(row["model"])) for row in rows]
+
+
+def skins_to_json(skins: list[ChickenSkin]) -> list[dict]:
+    return [asdict(skin) for skin in skins]
+
+
+def skins_from_json(rows: list[dict]) -> list[ChickenSkin]:
+    return [
+        ChickenSkin(
+            key=str(row["key"]),
+            label=str(row["label"]),
+            breed_key=str(row["breed_key"]),
+            material_path=str(row["material_path"]),
+        )
+        for row in rows
+    ]
+
+
+def _write_catalogue(cache_file: Path, props: list[Prop], skins: list[ChickenSkin]) -> None:
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = proc.temp_name(cache_file)
+    tmp.write_text(
+        json.dumps({"version": CATALOGUE_VERSION, "props": to_json(props), "chicken_skins": skins_to_json(skins)}),
+        encoding="utf-8",
+    )
+    proc.replace_file(tmp, cache_file)
 
 
 def load_or_build_props(
@@ -212,7 +367,7 @@ def load_or_build_props(
     """The prop list from cache_file, or built from the package listing and cached."""
     try:
         data = json.loads(cache_file.read_text(encoding="utf-8"))
-        if data.get("version") == CATALOGUE_VERSION:
+        if data.get("version") == CATALOGUE_VERSION and "props" in data:
             return from_json(data["props"])
     except (OSError, ValueError, KeyError, TypeError):
         pass
@@ -221,12 +376,32 @@ def load_or_build_props(
     if listing is None:
         listing = converter.list_package(package)
     props = resolve_props(listing)
-
-    cache_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp = proc.temp_name(cache_file)
-    tmp.write_text(json.dumps({"version": CATALOGUE_VERSION, "props": to_json(props)}), encoding="utf-8")
-    proc.replace_file(tmp, cache_file)
+    skins = discover_chicken_skins(listing)
+    _write_catalogue(cache_file, props, skins)
     return props
+
+
+def load_or_build_chicken_skins(
+    converter: Converter,
+    package: Path,
+    cache_file: Path,
+    entries=None,
+) -> list[ChickenSkin]:
+    """The CS2 chicken skin list from cache_file, or discovered from the package listing and cached."""
+    try:
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+        if data.get("version") == CATALOGUE_VERSION and isinstance(data.get("chicken_skins"), list):
+            return skins_from_json(data["chicken_skins"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+    listing = entries() if callable(entries) else entries
+    if listing is None:
+        listing = converter.list_package(package)
+    props = resolve_props(listing)
+    skins = discover_chicken_skins(listing)
+    _write_catalogue(cache_file, props, skins)
+    return skins
 
 
 # --------------------------------------------------------------------------- #

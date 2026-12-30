@@ -17,7 +17,7 @@ from bpy_extras.io_utils import ImportHelper
 
 from . import asset_browser, attachments as attachment_mod
 from . import campath as campath_mod
-from . import clip_browser, clip_previews, combat_vfx, econ_icons, eyes, fp_rig, fx_previews, gloves, hdri, importer, loadouts, map_radar, mapcrop as mapcrop_mod, maplive as maplive_mod, mapnav, maps, nla, paint, patches, prop_browser, props as props_mod, rig, session, stickers, studio, studio_browser, updater, vfx_browser, viewmodel, weapon_rig, weather_coat, world_fx, world_props
+from . import clip_browser, clip_previews, combat_vfx, econ_icons, eyes, fp_rig, fx_previews, gloves, hdri, importer, loadouts, map_browser, map_radar, mapcrop as mapcrop_mod, maplive as maplive_mod, mapnav, maps, nla, paint, patches, prop_browser, props as props_mod, rig, session, stickers, studio, studio_browser, updater, vfx_browser, viewmodel, weapon_rig, weather_coat, world_fx, world_props
 from .core import attachments as attachments_core
 from .core import cache as cache_mod
 from .core import campath as campath_core
@@ -77,6 +77,17 @@ _NO_PATCH_SLOTS: list[tuple[str, str, str]] = [
 _hdri_items: list[tuple[str, str, str]] = []
 _hdri_skies: dict[str, hdri_core.Skybox] = {}
 _prop_items: list[tuple[str, str, str]] = []
+_prop_utility_items: list[tuple[str, str, str]] = []
+_prop_chicken_items: list[tuple[str, str, str]] = []
+_prop_category_items: list[tuple[str, str, str]] = [
+    ("utility", "Utility & Gear", "C4, grenades, defuse kit, handheld defuser, and Zeus x27"),
+    ("chickens", "Chickens", "CS2 chicken breeds, chick, roasted chicken, egg, and all CS2 chicken skins"),
+]
+_chicken_skins: dict[str, props_core.ChickenSkin] = {}
+_chicken_skins_by_breed: dict[str, list[tuple[str, str, str]]] = {}
+_chicken_skin_enum_items: list[tuple[str, str, str]] = [
+    ("DEFAULT", "Default", "Use the breed's default CS2 skin"),
+]
 _map_job: maps.BuildJob | None = None
 _preview_job: clip_previews.PreviewJob | None = None
 _thumb_count_cache: tuple[float, tuple[int, int] | None] | None = None
@@ -1224,6 +1235,68 @@ def _on_weather_setting_changed(self, context) -> None:
         self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update Weather."
 
 
+def _prop_category_for_key(key: str) -> str:
+    spec = props_core.spec_for(key)
+    if spec is not None and props_core.is_chicken_prop(spec):
+        return "chickens"
+    return "utility"
+
+
+def _prop_enum(self, context):
+    if not _prop_items:
+        return [("NONE", "No props", "Read the game files to list the CS2 utility models")]
+    # In the 3D Viewport N-panel, filter the Prop dropdown cleanly by the 2-button category toggle;
+    # keep all 16 identifiers valid for headless/scripted assignment.
+    if context is not None and getattr(context, "area", None) is not None and context.area.type == "VIEW_3D":
+        cat = str(getattr(self, "cs2rig_prop_category", "utility") or "utility")
+        if cat == "chickens" and _prop_chicken_items:
+            return _prop_chicken_items
+        if cat == "utility" and _prop_utility_items:
+            return _prop_utility_items
+    return _prop_items
+
+
+def _chicken_skin_enum(self, context):
+    prop_key = str(getattr(self, "cs2rig_prop", "") or "")
+    items: list[tuple[str, str, str]] = [("DEFAULT", "Default", "Use the breed's default CS2 skin")]
+    items.extend(_chicken_skins_by_breed.get(prop_key, ()))
+    _chicken_skin_enum_items[:] = items
+    return _chicken_skin_enum_items
+
+
+def _on_prop_category_changed(self, context) -> None:
+    global _syncing_prop
+    if _syncing_prop:
+        return
+    cat = str(getattr(self, "cs2rig_prop_category", "utility") or "utility")
+    target_items = _prop_chicken_items if cat == "chickens" else _prop_utility_items
+    if not target_items:
+        return
+    valid = {item[0] for item in target_items}
+    _syncing_prop = True
+    try:
+        if getattr(self, "cs2rig_prop", "") not in valid:
+            self.cs2rig_prop = target_items[0][0]
+        self.cs2rig_chicken_skin = "DEFAULT"
+    finally:
+        _syncing_prop = False
+
+
+def _on_prop_changed(self, context) -> None:
+    global _syncing_prop
+    if _syncing_prop:
+        return
+    key = str(getattr(self, "cs2rig_prop", "") or "")
+    _syncing_prop = True
+    try:
+        want_cat = _prop_category_for_key(key)
+        if getattr(self, "cs2rig_prop_category", "utility") != want_cat:
+            self.cs2rig_prop_category = want_cat
+        self.cs2rig_chicken_skin = "DEFAULT"
+    finally:
+        _syncing_prop = False
+
+
 def _sync_prop_controls(context) -> None:
     """Point the Props dropdown, C4 code and Cable Sag slider at the prop being acted on."""
     global _syncing_prop
@@ -1239,11 +1312,16 @@ def _sync_prop_controls(context) -> None:
                 wm.cs2rig_c4_code = props_mod.c4_code(target)
             return
         key = props_mod.prop_key(root)
+        wm.cs2rig_prop_category = _prop_category_for_key(key)
         _choose(wm, "cs2rig_prop", key, _prop_items)
         if key == "c4":
             wm.cs2rig_c4_code = props_mod.c4_code(root)
         elif key == props_mod.DEFUSER_KEY:
             wm.cs2rig_cable_sag = props_mod.defuser_sag(root)
+        elif _chicken_skins_by_breed.get(key):
+            skin_key = props_mod.chicken_skin_key(root)
+            valid_skins = {"DEFAULT", *(item[0] for item in _chicken_skins_by_breed.get(key, ()))}
+            wm.cs2rig_chicken_skin = skin_key if skin_key in valid_skins else "DEFAULT"
     finally:
         _syncing_prop = False
 
@@ -1548,15 +1626,34 @@ def _fill_hdri(current: session.Session) -> None:
 
 
 def _fill_props(context: bpy.types.Context, current: session.Session) -> None:
-    """List the utility models the game ships: C4, grenades, defuse kit, Zeus x27 and the chicken."""
+    """List the utility models and CS2 chicken skins the game ships."""
     try:
         found = props_mod.available_props(current)
     except (RuntimeError, OSError) as exc:  # the rest of the panel still works without props
         log_mod.logger.warning("listing the CS2 utility props failed: %s", exc)
         return
     _prop_items[:] = [(prop.key, prop.label, prop.model) for prop in found]
+    _prop_utility_items[:] = [(prop.key, prop.label, prop.model) for prop in found if props_core.is_utility_prop(prop)]
+    _prop_chicken_items[:] = [(prop.key, prop.label, prop.model) for prop in found if props_core.is_chicken_prop(prop)]
+
+    _chicken_skins.clear()
+    _chicken_skins_by_breed.clear()
+    try:
+        skins = props_mod.available_chicken_skins(current)
+    except (RuntimeError, OSError) as exc:
+        log_mod.logger.warning("listing the CS2 chicken skins failed: %s", exc)
+        skins = []
+    for skin in skins:
+        _chicken_skins[skin.key] = skin
+        _chicken_skins_by_breed.setdefault(skin.breed_key, []).append(
+            (skin.key, skin.short_label, skin.material_path)
+        )
+
     if context is not None:
-        _choose(context.window_manager, "cs2rig_prop", "c4", _prop_items)
+        wm = context.window_manager
+        wm.cs2rig_prop_category = "utility"
+        _choose(wm, "cs2rig_prop", "c4", _prop_items)
+        wm.cs2rig_chicken_skin = "DEFAULT"
 
 
 def _fill_stickers(context: bpy.types.Context, sticker_list: list[stickers_mod.StickerKit]) -> None:
@@ -3442,7 +3539,13 @@ class CS2RIG_OT_import_prop(bpy.types.Operator):
 
     @_reports_errors
     def execute(self, context):
-        root = props_mod.import_prop(context, session.get(), context.window_manager.cs2rig_prop)
+        wm = context.window_manager
+        prop_key = wm.cs2rig_prop
+        skin_key = getattr(wm, "cs2rig_chicken_skin", "DEFAULT")
+        skin = _chicken_skins.get(skin_key) if skin_key not in ("", "DEFAULT") else None
+        if skin is not None and skin.breed_key != prop_key:
+            skin = None
+        root = props_mod.import_prop(context, session.get(), prop_key, skin=skin)
         _sync_prop_controls(context)
         self.report({"INFO"}, f"Imported {props_mod.prop_label(root)}.")
         return {"FINISHED"}
@@ -6158,7 +6261,12 @@ def _draw_props(layout, context) -> None:
         row.label(text=wprop.name, icon="OBJECT_DATA")
         row.operator("cs2rig.remove_world_prop", text="Remove World Prop", icon="X")
     if _prop_items:
+        cat_row = body.row(align=True)
+        cat_row.use_property_split = False
+        cat_row.prop(wm, "cs2rig_prop_category", expand=True)
         body.prop(wm, "cs2rig_prop")
+        if _chicken_skins_by_breed.get(wm.cs2rig_prop):
+            body.prop(wm, "cs2rig_chicken_skin")
         row = body.row(align=True)
         row.operator("cs2rig.import_prop", icon="IMPORT")
         row.operator("cs2rig.remove_prop", text="", icon="X")
@@ -6271,6 +6379,7 @@ def _draw_map(
         return
     body.use_property_split = True
     wm = context.window_manager
+    body.operator("cs2rig.browse_maps", text="Browse Maps", icon="VIEWZOOM")
     if any(m.source == "workshop" for m in _maps.values()):
         src_row = body.row(align=True)
         src_row.prop(wm, "cs2rig_map_source", expand=True)
@@ -6751,14 +6860,11 @@ class CS2RIG_PT_main(bpy.types.Panel):
         brow1 = browsers.row(align=True)
         brow1.operator("cs2rig.browse_assets", text="Assets", icon="ASSET_MANAGER")
         brow1.operator("cs2rig.browse_clips", text="Clips", icon="ACTION")
+        brow1.operator("cs2rig.browse_combat_vfx", text="Live FX", icon="SHADERFX")
         brow2 = browsers.row(align=True)
-        brow2.operator("cs2rig.browse_combat_vfx", text="Live FX", icon="SHADERFX")
         brow2.operator("cs2rig.browse_world_props", text="Props", icon="MESH_CUBE")
-        brow3 = browsers.row(align=True)
-        brow3.operator("cs2rig.browse_studio", text="Looks", icon="WORLD")
-        radar_op = brow3.operator("cs2rig.map_radar", text="Radar", icon="TRACKING")
-        if scene_maps:
-            radar_op.map_name = _target_live_map(context) or next(iter(scene_maps))
+        brow2.operator("cs2rig.browse_maps", text="Maps", icon="WORLD")
+        brow2.operator("cs2rig.browse_studio", text="Looks", icon="LIGHT_SUN")
 
         has_weapon = bool(wkey)
         eff_weapon = wroot if wroot is not None else weapon_target
@@ -6973,6 +7079,7 @@ def register():
     vfx_browser.register()
     prop_browser.register()
     asset_browser.register()
+    map_browser.register()
     map_radar.register()
     attachment_mod.register_handlers()
     world_fx.register_handlers()
@@ -7184,10 +7291,23 @@ def register():
         items=_patch_slot_enum,
         update=_on_patch_slot_changed,
     )
+    wm.cs2rig_prop_category = EnumProperty(
+        name="Prop Category",
+        description="Switch between Utility & Gear props and CS2 Chickens",
+        items=_prop_category_items,
+        default="utility",
+        update=_on_prop_category_changed,
+    )
     wm.cs2rig_prop = EnumProperty(
         name="Prop",
-        description="The CS2 utility model to import: C4, a grenade, the defuse kit, Zeus x27 or the chicken",
-        items=lambda self, context: _prop_items or [("NONE", "No props", "Read the game files to list the CS2 utility models")],
+        description="The CS2 utility model to import: C4, a grenade, the defuse kit, Zeus x27 or a chicken",
+        items=_prop_enum,
+        update=_on_prop_changed,
+    )
+    wm.cs2rig_chicken_skin = EnumProperty(
+        name="Skin",
+        description="CS2 chicken skin material to apply when importing this breed",
+        items=_chicken_skin_enum,
     )
     wm.cs2rig_c4_code = StringProperty(
         name="C4 Code",
@@ -7715,9 +7835,11 @@ def register():
     )
     wm.cs2rig_pov_fov = FloatProperty(
         name="Viewmodel FOV",
-        description="Source 2 4:3 Hor+ viewmodel_fov (54 to 68 degrees)",
-        min=vm_core.FOV_MIN,
-        max=vm_core.FOV_MAX,
+        description="Source 2 4:3 Hor+ viewmodel_fov (CS2 standard 54 to 68 degrees; extended creative range 30 to 120)",
+        min=30.0,
+        max=120.0,
+        soft_min=vm_core.FOV_MIN,
+        soft_max=90.0,
         default=vm_core.DEFAULT_FOV,
         step=10,
         precision=1,
@@ -7725,11 +7847,11 @@ def register():
     )
     wm.cs2rig_pov_offset_x = FloatProperty(
         name="Offset X",
-        description="viewmodel_offset_x in inches (positive moves right)",
-        min=-5.0,
-        max=5.0,
-        soft_min=-2.0,
-        soft_max=2.5,
+        description="viewmodel_offset_x in inches (CS2 standard -2.0 to 2.5; extended creative range -20 to 20, positive moves right)",
+        min=-20.0,
+        max=20.0,
+        soft_min=-8.0,
+        soft_max=8.0,
         default=2.5,
         step=10,
         precision=2,
@@ -7737,11 +7859,11 @@ def register():
     )
     wm.cs2rig_pov_offset_y = FloatProperty(
         name="Offset Y",
-        description="viewmodel_offset_y in inches (positive moves forward)",
-        min=-5.0,
-        max=5.0,
-        soft_min=-2.0,
-        soft_max=2.0,
+        description="viewmodel_offset_y in inches (CS2 standard -2.0 to 2.0; extended creative range -20 to 20, positive moves forward)",
+        min=-20.0,
+        max=20.0,
+        soft_min=-8.0,
+        soft_max=8.0,
         default=0.0,
         step=10,
         precision=2,
@@ -7749,11 +7871,11 @@ def register():
     )
     wm.cs2rig_pov_offset_z = FloatProperty(
         name="Offset Z",
-        description="viewmodel_offset_z in inches (positive moves up)",
-        min=-5.0,
-        max=5.0,
-        soft_min=-2.0,
-        soft_max=2.0,
+        description="viewmodel_offset_z in inches (CS2 standard -2.0 to 2.0; extended creative range -20 to 20, positive moves up)",
+        min=-20.0,
+        max=20.0,
+        soft_min=-8.0,
+        soft_max=8.0,
         default=-1.5,
         step=10,
         precision=2,
@@ -8080,6 +8202,7 @@ def register():
 def unregister():
     global _exit_hooked, _map_job, _preview_job, _glove_job, _finish_job
     map_radar.unregister()
+    map_browser.unregister()
     asset_browser.unregister()
     prop_browser.unregister()
     vfx_browser.unregister()
@@ -8214,7 +8337,9 @@ def unregister():
         "cs2rig_gen_code",
         "cs2rig_c4_code",
         "cs2rig_cable_sag",
+        "cs2rig_chicken_skin",
         "cs2rig_prop",
+        "cs2rig_prop_category",
         "cs2rig_holster_slot",
         "cs2rig_holster_weapon",
         "cs2rig_nametag_text",

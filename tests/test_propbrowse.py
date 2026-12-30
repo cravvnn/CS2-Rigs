@@ -54,11 +54,11 @@ def test_core_propbrowse_has_zero_bpy_imports():
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    for forbidden in ("bpy", "mathutils", "numpy"):
+                    for forbidden in ("bpy", "bmesh", "mathutils", "numpy"):
                         assert not alias.name.startswith(forbidden), f"Forbidden {forbidden} import: {alias.name}"
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
-                for forbidden in ("bpy", "mathutils", "numpy"):
+                for forbidden in ("bpy", "bmesh", "mathutils", "numpy"):
                     assert not mod.startswith(forbidden), f"Forbidden {forbidden} import: {mod}"
 
 
@@ -442,5 +442,91 @@ def test_export_models_batch_preserves_glb_sidecar_textures_and_heals(tmp_path: 
     res2 = conv.export_models_batch(pkg, [m1, m2], out_dir_fn, materials=True)
     assert len(calls) == 1
     assert (res2[m1].parent / "barrel_a_color.png").is_file()
+
+
+def test_prop_thumb_name_is_unique_per_chicken_skin_material():
+    base = pb.prop_thumb_name("models/chicken/chicken_silkie.vmdl_c")
+    leopard = pb.prop_thumb_name(
+        "models/chicken/chicken_silkie.vmdl_c",
+        "materials/models/chicken/chicken_silkie_leopard.vmat_c",
+    )
+    leopard_alt = pb.prop_thumb_name(
+        "models\\chicken\\chicken_silkie.vmdl",
+        "materials\\models\\chicken\\chicken_silkie_leopard.vmat",
+    )
+    tiger = pb.prop_thumb_name(
+        "models/chicken/chicken_silkie.vmdl_c",
+        "materials/models/chicken/chicken_silkie_tiger.vmat_c",
+    )
+    assert leopard == leopard_alt
+    assert len({base, leopard, tiger}) == 3
+
+
+def test_utility_and_chickens_featured_categories_and_tree_order(tmp_path: Path):
+    assert pb.CATALOGUE_VERSION == 2
+    main_vpk = tmp_path / "pak01_dir.vpk"
+    _write_test_vpk(
+        main_vpk,
+        [
+            "weapons/models/c4/weapon_c4.vmdl_c",
+            "weapons/models/c4/defuse_multimeter.vmdl_c",
+            "weapons/models/grenade/hegrenade/weapon_hegrenade.vmdl_c",
+            "weapons/models/grenade/flashbang/weapon_flashbang.vmdl_c",
+            "weapons/models/grenade/smokegrenade/weapon_smokegrenade.vmdl_c",
+            "weapons/models/grenade/molotov/weapon_molotov.vmdl_c",
+            "weapons/models/grenade/incendiary/weapon_incendiarygrenade.vmdl_c",
+            "weapons/models/grenade/decoy/weapon_decoy.vmdl_c",
+            "weapons/models/defuser/defuser.vmdl_c",
+            "weapons/models/taser/weapon_pist_taser.vmdl_c",
+            "models/chicken/chicken.vmdl_c",
+            "models/chicken/chicken_polish.vmdl_c",
+            "models/chicken/chicken_silkie.vmdl_c",
+            "models/chicken/chick.vmdl_c",
+            "models/chicken/chicken_roasted.vmdl_c",
+            "models/chicken/egg_pristine.vmdl_c",
+            "models/chicken/chicknegg.vmdl_c",
+            "models/props/cs_italy/dead_chicken.vmdl_c",
+            "models/chicken_feed/chicken_feed.vmdl_c",
+            "models/chicken_feed/chicken_feed_bag.vmdl_c",
+            "materials/models/chicken/chicken_silkie_leopard.vmat_c",
+            "materials/models/chicken/chicken_polish_pink.vmat_c",
+            "materials/models/chicken/chicken_catalan_red_yellow_gradient.vmat_c",
+            "models/props_crates/wooden_crate_01.vmdl_c",
+        ],
+    )
+    vpk.clear_cache()
+
+    items = pb.scan_world_props(main_vpk)
+    tree = pb.build_tree(items)
+    assert [n.key for n in tree[:4]] == [pb.ALL_NODE, pb.UTILITY_NODE, pb.CHICKENS_NODE, pb.THEMES_NODE]
+    assert tree[1].label == "Utility & Gear"
+    assert tree[2].label == "Chickens & Skins"
+
+    cnt = pb.counts(items, tree)
+    assert cnt[pb.UTILITY_NODE] == 10
+    assert cnt[pb.CHICKENS_NODE] == 13  # 6 curated + 4 extra chicken props + 3 skins
+    assert cnt[pb.THEMES_NODE] == 1  # wooden_crate_01 only (no duplicated chicken models)
+    assert cnt[pb.ALL_NODE] == 24
+
+    util_items = pb.filter_props(items, tree[1])
+    assert len(util_items) == 10
+    assert all(it.prop_kind == "utility" and it.curated_key for it in util_items)
+
+    chicken_items = pb.filter_props(items, tree[2])
+    assert len(chicken_items) == 13
+    leopard = next(it for it in chicken_items if it.label == "Silkie · Leopard")
+    assert leopard.curated_key == "chicken_silkie"
+    assert leopard.material_path == "materials/models/chicken/chicken_silkie_leopard.vmat_c"
+    assert leopard.prop_kind == "chicken"
+
+    # Serialization round-trip preserves new optional fields cleanly.
+    rt = pb.WorldProp.from_dict(leopard.to_dict())
+    assert rt == leopard
+    # Legacy JSON without optional fields still loads cleanly.
+    legacy = pb.WorldProp.from_dict(
+        {"key": "models/x.vmdl", "label": "X", "model_path": "models/x.vmdl_c", "package": "", "group": "theme", "category": "crates"}
+    )
+    assert legacy.prop_kind == "" and legacy.curated_key == "" and legacy.material_path == ""
+
 
 

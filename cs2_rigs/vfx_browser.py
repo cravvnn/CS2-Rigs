@@ -684,9 +684,10 @@ class CS2RIG_OT_browse_combat_vfx(bpy.types.Operator):
         close_browser()
         clip_browser.close_browser()
         studio_browser.close_browser()
-        from . import prop_browser
+        from . import map_browser, prop_browser
 
         prop_browser.close_browser()
+        map_browser.close_browser()
 
         profiles: dict[str, vfx_core.WeaponVfxProfile] = {}
         preview_dir: Path | None = None

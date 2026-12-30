@@ -1504,22 +1504,93 @@ def _newer_tiled(p, textures, size, wear, out, strip_rows: int | None = None):
 # glove cuff fit
 # --------------------------------------------------------------------------- #
 MIN_CUFF_SCALE = 0.74
-MAX_CUFF_SCALE = 1.0  # strict: taper loose cuffs inward only; never inflate past rest shape
-MAX_CUFF_STRETCH = 1.0  # never expand a cuff wider than its rest shape
+MAX_CUFF_SCALE = 1.18  # capped smooth outward expansion for thick muscular bare wrists
+MAX_CUFF_STRETCH = 1.18
 CUFF_CLEARANCE = 0.0025  # metres (~2.5 mm) of gap kept outside the wrist's radial contour
 BARE_WRIST_MAX_RADIUS = 0.044  # metres: bare wrist skin threshold (sleeves sit at or above 4.4 cm)
 ARM_WEIGHT_MIN = 0.50  # minimum combined arm/hand bone weight for a body vertex to count as arm geometry
 BARE_ARM_ISLAND_T_MIN = 0.55  # forearm skin tubes extend proximally below t=0.55; watches/bracelets sit above
 SLEEVE_MAX_T_BARE = 1.12  # sleeves extending far past the wrist (e.g. SWAT R t=1.23) are never bare arms
-TUCK_COLLAR_MARGIN_T = 0.035  # axial margin strictly past local per-angle cuff lip (~9 mm inside the glove)
-TUCK_RAMP_SPAN_T = 0.050  # smooth axial ramp width inside the glove interior cavity
-TUCK_WALL_CLEARANCE = 0.004  # keep interior bare-arm stub at least 4 mm inside the fitted glove wall
+TUCK_COLLAR_MARGIN_T = 0.006  # axial margin strictly past local per-angle cuff lip
+TUCK_RAMP_SPAN_T = 0.032  # maximum smooth axial ramp width inside the glove interior cavity
+TUCK_WALL_CLEARANCE = 0.0045  # keep interior bare-arm stub at least 4.5 mm inside the fitted glove inner wall
 TUCK_MIN_RADIUS_RATIO = 0.72  # never collapse any tucked interior vertex below 72% of its rest radius
 CUFF_INNER_MIN_RADIUS = 0.015  # metres: ignore tiny inner-hand/thumb-loop vertices (e.g. Hand Wraps)
 CUFF_ARM_ORDER = 4  # Fourier harmonics of the smooth wrist contour
 CUFF_SHAPE_ORDER = 4  # Fourier harmonics of the cuff's smooth inner contour
 CUFF_PROFILE_SAMPLES = 360
 CUFF_INNER_SECTORS = 24
+
+
+def sleeved_cuff_bounds(t_sleeve_end: float) -> tuple[float, float, float, float]:
+    """Return `(t_geom_full, t_geom_fade, t_w_full, t_w_fade)` strictly clamped proximal to the wrist."""
+    t_geom_fade = min(float(t_sleeve_end) - 0.005, 0.990)
+    t_geom_full = min(float(t_sleeve_end) - 0.045, 0.935, t_geom_fade - 0.010)
+    t_w_fade = min(float(t_sleeve_end), 1.000)
+    t_w_full = min(float(t_sleeve_end) - 0.040, 0.945, t_w_fade - 0.010)
+    return t_geom_full, t_geom_fade, t_w_full, t_w_fade
+
+
+def accessory_overlaps_cuff_rim(t_min: float, t_max: float, t_rim: float) -> bool:
+    """True when a watch or bracelet island genuinely overlaps the glove's cuff rim."""
+    return float(t_max) > float(t_rim) + 0.008 and float(t_min) <= float(t_rim) + 0.05
+
+
+def is_interior_wrist_cap(
+    t_min: float,
+    wrist_radii,
+    t_rim: float,
+    *,
+    shares_forearm_mat: bool,
+    max_bare_radius: float = BARE_WRIST_MAX_RADIUS,
+) -> bool:
+    """True for a small disconnected hem/cap ring strictly inside the glove sharing the forearm material."""
+    if not shares_forearm_mat or float(t_min) < float(t_rim) + 0.015:
+        return False
+    radii = np.asarray(wrist_radii, dtype=np.float64)
+    radii = radii[np.isfinite(radii)]
+    if len(radii) == 0:
+        return False
+    return float(np.median(radii)) < float(max_bare_radius)
+
+
+def slice_arm_edges_at_t(
+    edges: np.ndarray,
+    t_vals: np.ndarray,
+    u_vals: np.ndarray,
+    v_vals: np.ndarray,
+    t_plane: float,
+    valid_mask: np.ndarray | None = None,
+) -> list[tuple[int, int, float, float, float]]:
+    """Intersect mesh edges straddling `t = t_plane`; return `(v0, v1, alpha, u, v)` tuples."""
+    if len(edges) == 0:
+        return []
+    v0 = edges[:, 0]
+    v1 = edges[:, 1]
+    if valid_mask is not None:
+        keep = valid_mask[v0] & valid_mask[v1]
+        if not np.any(keep):
+            return []
+        v0 = v0[keep]
+        v1 = v1[keep]
+    t0 = t_vals[v0]
+    t1 = t_vals[v1]
+    dt = t1 - t0
+    tp = float(t_plane)
+    straddle = ((t0 - tp) * (t1 - tp) <= 0.0) & (np.abs(dt) > 1e-6)
+    if not np.any(straddle):
+        return []
+    sv0 = v0[straddle]
+    sv1 = v1[straddle]
+    st0 = t0[straddle]
+    sdt = dt[straddle]
+    alphas = np.clip((tp - st0) / sdt, 0.0, 1.0)
+    su = u_vals[sv0] * (1.0 - alphas) + u_vals[sv1] * alphas
+    sv = v_vals[sv0] * (1.0 - alphas) + v_vals[sv1] * alphas
+    return [
+        (int(i0), int(i1), float(a), float(ua), float(va))
+        for i0, i1, a, ua, va in zip(sv0, sv1, alphas, su, sv)
+    ]
 
 
 def is_arm_hand_bone(bone_name: str, side: str) -> bool:
@@ -1639,7 +1710,7 @@ def interior_tuck_shifts(
     *,
     center: tuple[float, float] = (0.0, 0.0),
     collar_margin_t: float = TUCK_COLLAR_MARGIN_T,
-    ramp_span_t: float = TUCK_RAMP_SPAN_T,
+    ramp_span_t: float | None = None,
     wall_clearance: float = TUCK_WALL_CLEARANCE,
     min_radius_ratio: float = TUCK_MIN_RADIUS_RATIO,
     n_sectors: int = CUFF_INNER_SECTORS,
@@ -1650,8 +1721,9 @@ def interior_tuck_shifts(
     visible forearm skin outside or at the glove opening is 100% untouched (zero
     pencil-wrist pinching). Only bare-arm vertices strictly inside the glove
     cavity (`t > t_rim_local(theta) + collar_margin_t`) whose radial distance
-    exceeds the fitted glove's local wall minus `wall_clearance` are gently
-    nudged inward, and never below `min_radius_ratio` of their rest radius.
+    exceeds the fitted glove's local inner wall minus `wall_clearance` are gently
+    nudged inward, ramping adaptively before `t_arm_end`, and never below
+    `min_radius_ratio` of their rest radius.
     """
     bt = np.asarray(body_t, dtype=np.float64)
     bu = np.asarray(body_u, dtype=np.float64) - float(center[0])
@@ -1702,6 +1774,13 @@ def interior_tuck_shifts(
     if len(cand) == 0:
         return shifts
 
+    if ramp_span_t is None:
+        t_arm_end = float(np.max(bt[cand]))
+        t_rim_med = float(np.median(sector_t_rim))
+        eff_ramp = min(TUCK_RAMP_SPAN_T, max(0.012, (t_arm_end - t_rim_med) * 0.55))
+    else:
+        eff_ramp = max(1e-4, float(ramp_span_t))
+
     ang_window = math.pi / 6.0  # +/- 30 degrees around vertex angle
     t_window = 0.035
     for idx in cand:
@@ -1712,12 +1791,12 @@ def interior_tuck_shifts(
         near = (np.abs(gt - ti) <= t_window) & (ang_diff <= ang_window)
         if not near.any():
             continue
-        r_wall = float(np.percentile(gr[near], 80))
+        r_wall = float(np.percentile(gr[near], 35))
         r_limit = r_wall - float(wall_clearance)
         if ri <= r_limit:
             continue  # already safely inside the fitted glove wall
         ts = float(t_start[idx])
-        te = ts + float(ramp_span_t)
+        te = ts + eff_ramp
         if ti >= te:
             ramp = 1.0
         else:
@@ -1846,7 +1925,7 @@ def cuff_fit(
     *,
     clearance: float = CUFF_CLEARANCE,
     min_scale: float = MIN_CUFF_SCALE,
-    max_scale: float = MAX_CUFF_SCALE,
+    max_scale: float = 1.0,
 ) -> CuffFit | None:
     """How much to shrink a glove cuff around a bare wrist, or None when it fits."""
     arm = np.asarray(arm_points, dtype=np.float64)
@@ -1911,7 +1990,12 @@ def filter_bare_wrist_points(
 
 
 def _cuff_inner_contour(cuff_uv: np.ndarray, grid: np.ndarray) -> np.ndarray | None:
-    """Estimate the cuff's smooth inner-wall radial contour around the origin at `grid` angles."""
+    """Estimate the cuff's smooth cuff-wall radial contour around the origin at `grid` angles.
+
+    Uses the per-sector median (`p50`) rather than low inner-fold percentiles so
+    inner wrist-liner creases do not mask oversized outer bell collars on Sport,
+    Driver, and Moto gloves.
+    """
     cuff_r = np.hypot(cuff_uv[:, 0], cuff_uv[:, 1])
     cuff_theta = np.arctan2(cuff_uv[:, 1], cuff_uv[:, 0])
     n_sectors = CUFF_INNER_SECTORS
@@ -1922,7 +2006,7 @@ def _cuff_inner_contour(cuff_uv: np.ndarray, grid: np.ndarray) -> np.ndarray | N
     for s in range(n_sectors):
         vals = cuff_r[idx == s]
         if len(vals) > 0:
-            sector_r[s] = float(np.percentile(vals, 15))
+            sector_r[s] = float(np.percentile(vals, 50))
     valid = np.isfinite(sector_r)
     if int(np.sum(valid)) < 4:
         return None
@@ -1951,14 +2035,15 @@ def cuff_profile_fit(
     arm_order: int = CUFF_ARM_ORDER,
     cuff_order: int = CUFF_SHAPE_ORDER,
 ) -> CuffProfileFit | None:
-    """Per-angle radial fit of a loose glove cuff inward onto a bare wrist.
+    """Per-angle radial fit of a glove cuff onto a bare wrist (inward taper or capped expansion).
 
     `arm_points` are bare-wrist skin samples `(t, u, v)` at the cuff rim slice;
     `cuff_points` are cuff rim samples. Watches/bracelets/sleeves are rejected
     via `filter_bare_wrist_points`, the wrist contour is fitted around its local
     2D centroid `(u0, v0)`, tiny inner-hand/thumb-loop vertices (`r < 1.5 cm`)
-    are excluded from the cuff inner contour, and scale is strictly capped at
-    `min(1.0, max_scale, stretch)` so cuffs NEVER inflate past their rest shape.
+    are excluded from the cuff wall contour, and per-angle scale is bounded to
+    `[min_scale, min(max_scale, stretch)]` so slim wrists taper oversized bell
+    collars inward while thick muscular wrists expand smoothly without ballooning.
     """
     filtered = filter_bare_wrist_points(arm_points)
     if filtered is None:
@@ -1986,7 +2071,7 @@ def cuff_profile_fit(
     if arm_radius <= 1e-6 or cuff_radius <= 1e-6:
         return None
 
-    cap = min(1.0, float(max_scale), float(stretch))
+    cap = min(float(max_scale), float(stretch))
     grid = np.linspace(-math.pi, math.pi, CUFF_PROFILE_SAMPLES, endpoint=False)
     arm_hull = _convex_hull(arm_uv)
     arm_hull_radial = _hull_radial(arm_hull, grid)
@@ -2011,8 +2096,8 @@ def cuff_profile_fit(
     target = _fourier_values(arm_coeffs, grid)
     shape = _fourier_values(cuff_coeffs, grid)
     ratios = np.clip(target / shape, min_scale, cap)
-    if float(np.min(ratios)) >= cap - 1e-4:
-        return None  # cuff inner wall is already snug around this wrist
+    if float(np.max(np.abs(ratios - 1.0))) < 0.01:
+        return None  # cuff wall is already a close fit at every angle
     return CuffProfileFit(
         arm_coeffs=tuple(float(value) for value in arm_coeffs),
         cuff_coeffs=tuple(float(value) for value in cuff_coeffs),

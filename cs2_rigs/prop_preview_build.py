@@ -25,7 +25,10 @@ if str(_ADDON_DIR.parent) not in sys.path:
     sys.path.insert(0, str(_ADDON_DIR.parent))
 _package = _ADDON_DIR.name
 converter_mod = importlib.import_module(f"{_package}.core.converter")
+eyes_core = importlib.import_module(f"{_package}.core.eyes")
+finish_mod = importlib.import_module(f"{_package}.core.finish")
 propbrowse = importlib.import_module(f"{_package}.core.propbrowse")
+props_core = importlib.import_module(f"{_package}.core.props")
 proc_mod = importlib.import_module(f"{_package}.core.proc")
 world_props_mod = importlib.import_module(f"{_package}.world_props")
 
@@ -309,6 +312,207 @@ def _export_batch_for_items(
     return exported
 
 
+def _is_default_vtex(path: str) -> bool:
+    low = str(path or "").replace("\\", "/").strip().lower()
+    return not low or "/default/default_" in low or low.startswith("materials/default/")
+
+
+def _compile_vtex(path: str) -> str:
+    norm = str(path or "").replace("\\", "/").strip().lstrip("/")
+    return norm if norm.endswith("_c") else norm + "_c"
+
+
+def _find_tex_node_for_socket(socket) -> bpy.types.Node | None:
+    if socket is None or not socket.is_linked:
+        return None
+    visited: set[int] = set()
+    stack = [socket.links[0].from_node]
+    while stack:
+        node = stack.pop()
+        if id(node) in visited:
+            continue
+        visited.add(id(node))
+        if node.type == "TEX_IMAGE":
+            return node
+        for inp in node.inputs:
+            if inp.is_linked:
+                stack.append(inp.links[0].from_node)
+    return None
+
+
+def _attach_detail_layer(
+    tree: bpy.types.NodeTree,
+    shader: bpy.types.Node,
+    layer: props_core.DetailLayer,
+    detail_png: Path,
+) -> None:
+    base_input = shader.inputs.get("Base Color")
+    if base_input is None:
+        return
+    base_socket = base_input.links[0].from_socket if base_input.is_linked else None
+    uv = tree.nodes.new("ShaderNodeTexCoord")
+    mapping = tree.nodes.new("ShaderNodeVectorMath")
+    mapping.operation = "MULTIPLY_ADD"
+    mapping.inputs[1].default_value = (layer.scale[0], layer.scale[1], 1.0)
+    mapping.inputs[2].default_value = (layer.location[0], layer.location[1], 0.0)
+    detail = tree.nodes.new("ShaderNodeTexImage")
+    img = bpy.data.images.load(str(detail_png), check_existing=False)
+    try:
+        img.colorspace_settings.name = "sRGB"
+    except (TypeError, ValueError):
+        pass
+    img.alpha_mode = "CHANNEL_PACKED"
+    detail.image = img
+    detail.extension = "REPEAT"
+    mix = tree.nodes.new("ShaderNodeMix")
+    mix.data_type = "RGBA"
+    mix.blend_type = "MULTIPLY"
+    mix.clamp_result = True
+    mix.inputs[0].default_value = layer.blend
+    tree.links.new(uv.outputs["UV"], mapping.inputs[0])
+    tree.links.new(mapping.outputs["Vector"], detail.inputs["Vector"])
+    if base_socket is not None:
+        tree.links.new(base_socket, mix.inputs[6])
+    else:
+        mix.inputs[6].default_value = tuple(base_input.default_value)
+    tree.links.new(detail.outputs["Color"], mix.inputs[7])
+    tree.links.new(mix.outputs[2], base_input)
+
+
+def _apply_skin_override(
+    conv: converter_mod.Converter,
+    main_package: Path,
+    cache_dir: Path,
+    objects: list[bpy.types.Object],
+    *,
+    material_path: str = "",
+    skin_color_png: str = "",
+) -> None:
+    """Apply an override chicken skin `.vmat_c` (or direct color PNG) onto imported preview meshes."""
+    color_png: Path | None = Path(skin_color_png) if skin_color_png else None
+    normal_png: Path | None = None
+    detail: props_core.DetailLayer | None = None
+    detail_png: Path | None = None
+
+    if material_path:
+        norm_mat = material_path.replace("\\", "/").lstrip("/")
+        compiled_mat = norm_mat if norm_mat.endswith("_c") else norm_mat + "_c"
+        mat_key = compiled_mat.removesuffix("_c")
+        values = finish_mod.read_material(cache_dir / "materials", mat_key)
+        if values is None:
+            dump = finish_mod.split_dump(conv.dump(main_package, compiled_mat))
+            block = dump.get(mat_key) or (next(iter(dump.values())) if dump else None)
+            values = finish_mod.material_values(block) if block is not None else {}
+            if values:
+                try:
+                    finish_mod.store_material(cache_dir / "materials", mat_key, values)
+                except OSError:
+                    pass
+        stem = mat_key.rsplit("/", 1)[-1]
+        skin_dir = cache_dir / "chicken_skins" / stem
+        if color_png is None or not color_png.is_file():
+            color_vtex = values.get("g_tColor", "")
+            if isinstance(color_vtex, str) and not _is_default_vtex(color_vtex):
+                try:
+                    color_png = conv.export_texture(main_package, _compile_vtex(color_vtex), skin_dir, ".png")
+                except Exception:
+                    color_png = None
+        norm_vtex = values.get("g_tNormal", "")
+        if isinstance(norm_vtex, str) and not _is_default_vtex(norm_vtex):
+            try:
+                normal_png = conv.export_texture(main_package, _compile_vtex(norm_vtex), skin_dir, ".png")
+            except Exception:
+                normal_png = None
+        detail = props_core.detail_layer(values)
+        if detail is not None and detail.blend > 0.0 and not _is_default_vtex(detail.texture):
+            try:
+                detail_png = conv.export_texture(main_package, _compile_vtex(detail.texture), skin_dir, ".png")
+            except Exception:
+                detail_png = None
+
+    if color_png is None or not color_png.is_file():
+        return
+
+    seen: set[int] = set()
+    for obj in objects:
+        if obj.type != "MESH":
+            continue
+        for slot in obj.material_slots:
+            mat = slot.material
+            if mat is None or id(mat) in seen or mat.node_tree is None:
+                continue
+            seen.add(id(mat))
+            tree = mat.node_tree
+            shader = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if shader is None:
+                continue
+            base_input = shader.inputs.get("Base Color")
+            base_node = _find_tex_node_for_socket(base_input) or next(
+                (n for n in tree.nodes if n.type == "TEX_IMAGE" and n.label.upper() == "BASE COLOR"),
+                None,
+            )
+            if base_node is None:
+                base_node = tree.nodes.new("ShaderNodeTexImage")
+            cimg = bpy.data.images.load(str(color_png), check_existing=False)
+            try:
+                cimg.colorspace_settings.name = "sRGB"
+            except (TypeError, ValueError):
+                pass
+            cimg.alpha_mode = "CHANNEL_PACKED"
+            base_node.image = cimg
+            if base_input is not None:
+                tree.links.new(base_node.outputs["Color"], base_input)
+            if normal_png is not None and normal_png.is_file():
+                n_node = _find_tex_node_for_socket(shader.inputs.get("Normal"))
+                if n_node is not None:
+                    nimg = bpy.data.images.load(str(normal_png), check_existing=False)
+                    try:
+                        nimg.colorspace_settings.name = "Non-Color"
+                    except (TypeError, ValueError):
+                        pass
+                    n_node.image = nimg
+            if detail is not None and detail.blend > 0.0 and detail_png is not None and detail_png.is_file():
+                _attach_detail_layer(tree, shader, detail, detail_png)
+
+
+def _apply_default_chicken_detail(
+    conv: converter_mod.Converter,
+    main_package: Path,
+    cache_dir: Path,
+    objects: list[bpy.types.Object],
+) -> None:
+    """Apply `g_tDetail` face atlas for default chicken thumbnails when no skin override is given."""
+    seen: set[int] = set()
+    for obj in objects:
+        if obj.type != "MESH":
+            continue
+        for slot in obj.material_slots:
+            mat = slot.material
+            if mat is None or id(mat) in seen or mat.node_tree is None:
+                continue
+            seen.add(id(mat))
+            vmat = mat.get("vmat")
+            if vmat is None:
+                continue
+            try:
+                flat = eyes_core.flatten_vmat_prop(vmat)[2]
+            except Exception:
+                continue
+            layer = props_core.detail_layer(flat)
+            if layer is None or layer.blend <= 0.0 or _is_default_vtex(layer.texture):
+                continue
+            shader = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if shader is None:
+                continue
+            try:
+                det_dir = cache_dir / "textures" / propbrowse.prop_cache_digest(layer.texture)
+                det_png = conv.export_texture(main_package, _compile_vtex(layer.texture), det_dir, ".png")
+            except Exception:
+                continue
+            if det_png.is_file():
+                _attach_detail_layer(mat.node_tree, shader, layer, det_png)
+
+
 def _render_item_warm(
     scene: bpy.types.Scene,
     cam: bpy.types.Object,
@@ -316,9 +520,16 @@ def _render_item_warm(
     glb: Path,
     blend_path: Path,
     target_png: Path,
+    *,
+    conv: converter_mod.Converter | None = None,
+    main_package: Path | None = None,
+    cache_dir: Path | None = None,
+    material_path: str = "",
+    skin_color_png: str = "",
 ) -> bool:
     """Import `glb` into the warm scene, pre-bake `.blend` asset, render PNG, and purge temp datablocks."""
-    need_blend = not (blend_path.is_file() and blend_path.stat().st_size > 0)
+    has_skin_override = bool(material_path or skin_color_png)
+    need_blend = (not has_skin_override) and not (blend_path.is_file() and blend_path.stat().st_size > 0)
     need_png = not (target_png.is_file() and target_png.stat().st_size > 0)
     if not need_blend and not need_png:
         return True
@@ -343,6 +554,26 @@ def _render_item_warm(
             if obj.type == "ARMATURE" and obj.pose is not None:
                 for pbone in obj.pose.bones:
                     pbone.matrix_basis.identity()
+
+        meshes = [obj for obj in objects if obj.type == "MESH"]
+        has_hd = any("body_hd" in obj.name.casefold() or obj.name.casefold().endswith("_hd") for obj in meshes)
+        for obj in meshes:
+            low_name = obj.name.casefold()
+            if (has_hd and "legacy" in low_name) or "eholster" in low_name:
+                obj.hide_render = True
+                obj.hide_set(True)
+
+        if has_skin_override and conv is not None and main_package is not None and cache_dir is not None:
+            _apply_skin_override(
+                conv,
+                main_package,
+                cache_dir,
+                objects,
+                material_path=material_path,
+                skin_color_png=skin_color_png,
+            )
+        elif conv is not None and main_package is not None and cache_dir is not None:
+            _apply_default_chicken_detail(conv, main_package, cache_dir, objects)
 
         new_images = {img for img in bpy.data.images if img not in imgs_before}
         _harden_materials(objects, new_images)
@@ -411,11 +642,14 @@ def run(job: dict) -> int:
     need_export: list[dict] = []
     for item in items:
         model_path = str(item["model_path"])
-        thumb_name = str(item.get("thumb_name") or propbrowse.prop_thumb_name(model_path))
+        material_path = str(item.get("material_path", "") or "")
+        skin_color_png = str(item.get("skin_color_png", "") or "")
+        thumb_name = str(item.get("thumb_name") or propbrowse.prop_thumb_name(model_path, material_path))
         target_png = thumb_dir / thumb_name
         blend_path = world_props_mod.prop_asset_blend_path(cache_dir, model_path)
-        if not (target_png.is_file() and target_png.stat().st_size > 0) or not (
-            blend_path.is_file() and blend_path.stat().st_size > 0
+        has_skin = bool(material_path or skin_color_png)
+        if not (target_png.is_file() and target_png.stat().st_size > 0) or (
+            not has_skin and not (blend_path.is_file() and blend_path.stat().st_size > 0)
         ):
             need_export.append(item)
 
@@ -425,11 +659,14 @@ def run(job: dict) -> int:
     for item in items:
         model_path = str(item["model_path"])
         package_name = str(item.get("package", "") or "")
-        thumb_name = str(item.get("thumb_name") or propbrowse.prop_thumb_name(model_path))
+        material_path = str(item.get("material_path", "") or "")
+        skin_color_png = str(item.get("skin_color_png", "") or "")
+        thumb_name = str(item.get("thumb_name") or propbrowse.prop_thumb_name(model_path, material_path))
         target_png = thumb_dir / thumb_name
         blend_path = world_props_mod.prop_asset_blend_path(cache_dir, model_path)
+        has_skin = bool(material_path or skin_color_png)
         if (target_png.is_file() and target_png.stat().st_size > 0) and (
-            blend_path.is_file() and blend_path.stat().st_size > 0
+            has_skin or (blend_path.is_file() and blend_path.stat().st_size > 0)
         ):
             rendered += 1
             continue
@@ -437,7 +674,19 @@ def run(job: dict) -> int:
         if glb is None or not glb.is_file():
             continue
         try:
-            if _render_item_warm(scene, cam, lights, glb, blend_path, target_png):
+            if _render_item_warm(
+                scene,
+                cam,
+                lights,
+                glb,
+                blend_path,
+                target_png,
+                conv=conv,
+                main_package=main_package,
+                cache_dir=cache_dir,
+                material_path=material_path,
+                skin_color_png=skin_color_png,
+            ):
                 rendered += 1
         except Exception as exc:
             print(f"PROP_THUMB_ERR {model_path}: {exc}", flush=True)
@@ -482,11 +731,14 @@ def run_daemon(config: dict) -> None:
         to_export: list[dict] = []
         for item in items:
             model_path = str(item["model_path"])
-            thumb_name = str(item.get("thumb_name") or propbrowse.prop_thumb_name(model_path))
+            material_path = str(item.get("material_path", "") or "")
+            skin_color_png = str(item.get("skin_color_png", "") or "")
+            thumb_name = str(item.get("thumb_name") or propbrowse.prop_thumb_name(model_path, material_path))
             target_png = thumb_dir / thumb_name
             blend_path = world_props_mod.prop_asset_blend_path(cache_dir, model_path)
-            if not (target_png.is_file() and target_png.stat().st_size > 0) or not (
-                blend_path.is_file() and blend_path.stat().st_size > 0
+            has_skin = bool(material_path or skin_color_png)
+            if not (target_png.is_file() and target_png.stat().st_size > 0) or (
+                not has_skin and not (blend_path.is_file() and blend_path.stat().st_size > 0)
             ):
                 to_export.append(item)
 
@@ -495,12 +747,15 @@ def run_daemon(config: dict) -> None:
         for item in items:
             model_path = str(item["model_path"])
             package_name = str(item.get("package", "") or "")
-            thumb_name = str(item.get("thumb_name") or propbrowse.prop_thumb_name(model_path))
+            material_path = str(item.get("material_path", "") or "")
+            skin_color_png = str(item.get("skin_color_png", "") or "")
+            thumb_name = str(item.get("thumb_name") or propbrowse.prop_thumb_name(model_path, material_path))
             target_png = thumb_dir / thumb_name
             blend_path = world_props_mod.prop_asset_blend_path(cache_dir, model_path)
+            has_skin = bool(material_path or skin_color_png)
 
             if (target_png.is_file() and target_png.stat().st_size > 0) and (
-                blend_path.is_file() and blend_path.stat().st_size > 0
+                has_skin or (blend_path.is_file() and blend_path.stat().st_size > 0)
             ):
                 _emit({"event": "done", "thumb_name": thumb_name, "ok": True})
                 continue
@@ -512,7 +767,19 @@ def run_daemon(config: dict) -> None:
 
             ok = False
             try:
-                ok = _render_item_warm(scene, cam, lights, glb, blend_path, target_png)
+                ok = _render_item_warm(
+                    scene,
+                    cam,
+                    lights,
+                    glb,
+                    blend_path,
+                    target_png,
+                    conv=conv,
+                    main_package=main_package,
+                    cache_dir=cache_dir,
+                    material_path=material_path,
+                    skin_color_png=skin_color_png,
+                )
             except Exception as exc:
                 print(f"PROP_THUMB_ERR {model_path}: {exc}", flush=True)
                 ok = False

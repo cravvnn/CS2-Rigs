@@ -556,7 +556,12 @@ def remove_map(scene: bpy.types.Scene, name: str) -> None:
 
     mapcrop_mod.forget_map(scene, name)
     maplive_mod.forget_map(scene, name)
-    map_world = scene.world if scene.world is not None and scene.world.get(MAP_NAME_PROP) == name else None
+    map_world = (
+        scene.world
+        if scene.world is not None
+        and (scene.world.get(MAP_NAME_PROP) == name or scene.world.get("cs2rig_live_map") == name)
+        else None
+    )
     if map_world is not None:
         scene.world = None
     collections = [top, *top.children_recursive]
@@ -584,10 +589,21 @@ def remove_map(scene: bpy.types.Scene, name: str) -> None:
             or image.name == f"CS2 Lightmap {name} irradiance"
         ):
             bpy.data.images.remove(image)
-    if bool(scene.get("cs2rig_auto_exposure")) and not maps_in_scene(scene):
-        scene.view_settings.exposure = 0.0
-        if "cs2rig_auto_exposure" in scene.keys():
-            del scene["cs2rig_auto_exposure"]
+    if not maps_in_scene(scene):
+        if bool(scene.get("cs2rig_auto_exposure")):
+            scene.view_settings.exposure = 0.0
+            if "cs2rig_auto_exposure" in scene.keys():
+                del scene["cs2rig_auto_exposure"]
+        if bool(scene.get("cs2rig_auto_look")):
+            if getattr(scene.view_settings, "view_transform", "") == "AgX" and getattr(
+                scene.view_settings, "look", ""
+            ) == "AgX - Medium High Contrast":
+                try:
+                    scene.view_settings.look = "None"
+                except (TypeError, ValueError):
+                    pass
+            if "cs2rig_auto_look" in scene.keys():
+                del scene["cs2rig_auto_look"]
 
 
 def is_environment_only(collection: bpy.types.Collection | None) -> bool:
@@ -799,7 +815,7 @@ def apply_map_probes(
     world = _stored_world(name, "probe", int(chosen["index"]), str(chosen["world"]), source, link)
     if world is None:
         return None
-    maplive_mod.reset(scene, name, collection)
+    maplive_mod.reset(scene, name, collection, restore_indirect=False)
     scene.world = world
     show_map_lights(collection, True)
     return int(chosen["index"])
@@ -832,12 +848,27 @@ def _is_factory_default_world(world: bpy.types.World) -> bool:
     return abs(col[0] - 0.050876) < 0.01 and abs(col[1] - 0.050876) < 0.01 and abs(col[2] - 0.050876) < 0.01
 
 
+def _is_replaceable_world(world: bpy.types.World | None) -> bool:
+    """True for Blender's factory default world or any CS2 Rigs-managed world."""
+    if world is None:
+        return True
+    if _is_factory_default_world(world) or world.name == SKY_WORLD:
+        return True
+    return bool(
+        world.get("cs2rig_studio_world")
+        or world.get("cs2rig_hdri")
+        or world.get("cs2rig_hdri_world")
+        or world.get(MAP_NAME_PROP)
+        or world.get("cs2rig_live_map")
+    )
+
+
 def _apply_sky_exposure(
     scene: bpy.types.Scene,
     world: bpy.types.World | None,
     collection: bpy.types.Collection | None,
 ) -> None:
-    """Apply the map's calibrated exposure EV offset when the scene uses default/auto exposure."""
+    """Apply the map's calibrated exposure EV offset and AgX contrast look when using defaults."""
     ev = 0.0
     if world is not None and SKY_EXPOSURE_EV_PROP in world.keys():
         ev = float(world[SKY_EXPOSURE_EV_PROP])
@@ -850,6 +881,15 @@ def _apply_sky_exposure(
             scene["cs2rig_auto_exposure"] = True
         elif "cs2rig_auto_exposure" in scene.keys():
             del scene["cs2rig_auto_exposure"]
+    if (
+        getattr(scene.view_settings, "view_transform", "") == "AgX"
+        and getattr(scene.view_settings, "look", "") in ("None", "NONE")
+    ):
+        try:
+            scene.view_settings.look = "AgX - Medium High Contrast"
+            scene["cs2rig_auto_look"] = True
+        except (TypeError, ValueError):
+            pass
 
 
 def add_sky(
@@ -867,8 +907,14 @@ def add_sky(
     """
     if collection is not None:
         show_map_lights(collection, use_map)
-    if scene.world is not None and not _is_factory_default_world(scene.world) and scene.world.name != SKY_WORLD:
-        return False
+    if scene.world is not None:
+        replaceable = (
+            _is_replaceable_world(scene.world)
+            if use_map
+            else (_is_factory_default_world(scene.world) or scene.world.name == SKY_WORLD)
+        )
+        if not replaceable:
+            return False
     world = None
     if use_map and collection is not None and name:
         world = _map_world(name, library, collection, link)
@@ -892,7 +938,7 @@ def apply_map_sky(
     """Put this map's real sky in the scene and show its lights again."""
     from . import maplive as maplive_mod
 
-    maplive_mod.reset(scene, name, collection)
+    maplive_mod.reset(scene, name, collection, restore_indirect=False)
     source = library
     if source is None and is_environment_only(collection):
         source = maplive_mod.env_library(collection)

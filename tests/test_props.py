@@ -407,3 +407,84 @@ def test_a_deeper_sag_lowers_the_middle_of_the_cable():
     low = pr.cable_point_at(start, end, 0.5, 0.1)[2]
     deeper = pr.cable_point_at(start, end, 0.5, 0.3)[2]
     assert deeper < low < 1.0
+
+
+# --------------------------------------------------------------------------- #
+# utility vs chicken grouping and CS2 chicken skin discovery
+# --------------------------------------------------------------------------- #
+SAMPLE_CHICKEN_MATS = [
+    "materials/models/chicken/chick_yellow.vmat_c",
+    "materials/models/chicken/chick_yellow_fur.vmat_c",
+    "materials/models/chicken/chicken_roasted.vmat_c",
+    "materials/models/chicken/chicken_roasted_silkie.vmat_c",
+    "materials/models/chicken/chicken_catalan_black.vmat_c",
+    "materials/models/chicken/chicken_catalan_red_yellow_gradient.vmat_c",
+    "materials/models/chicken/chicken_catalana_blue_and_light_orange.vmat_c",
+    "materials/models/chicken/chicken_polish_pink.vmat_c",
+    "materials/models/chicken/chicken_polish_orange_with_black_stripes.vmat_c",
+    "materials/models/chicken/chicken_silkie_leopard.vmat_c",
+    "materials/models/chicken/chicken_silkie_tiger.vmat_c",
+    "materials/models/chicken/chicken_silkie_leopard_color_psd_14ebdf5a.vtex_c",
+]
+
+
+def test_prop_specs_group_cleanly_into_utility_and_chickens():
+    assert len(pr.utility_specs()) == 10
+    assert len(pr.chicken_specs()) == 6
+    assert all(pr.is_utility_prop(s) and not pr.is_chicken_prop(s) for s in pr.utility_specs())
+    assert all(pr.is_chicken_prop(s) and not pr.is_utility_prop(s) for s in pr.chicken_specs())
+    assert pr.prop_group(pr.KIND_C4) == pr.KIND_UTILITY
+    assert pr.prop_group(pr.KIND_GRENADE) == pr.KIND_UTILITY
+    assert pr.prop_group(pr.KIND_EQUIPMENT) == pr.KIND_UTILITY
+    assert pr.prop_group(pr.KIND_CHICKEN) == pr.KIND_CHICKEN
+
+
+def test_discover_chicken_skins_parses_all_breeds_and_skips_base_mats():
+    skins = pr.discover_chicken_skins(entries(REAL_MODELS + SAMPLE_CHICKEN_MATS))
+    by_key = {skin.key: skin for skin in skins}
+    assert set(by_key) == {
+        "chicken_catalan_black",
+        "chicken_catalan_red_yellow_gradient",
+        "chicken_catalana_blue_and_light_orange",
+        "chicken_polish_pink",
+        "chicken_polish_orange_with_black_stripes",
+        "chicken_silkie_leopard",
+        "chicken_silkie_tiger",
+        "chicken_roasted_silkie",
+    }
+    assert by_key["chicken_silkie_leopard"].label == "Silkie · Leopard"
+    assert by_key["chicken_silkie_leopard"].short_label == "Leopard"
+    assert by_key["chicken_silkie_leopard"].breed_key == "chicken_silkie"
+    assert by_key["chicken_polish_pink"].label == "Polish · Pink"
+    assert by_key["chicken_polish_pink"].breed_key == "chicken_polish"
+    assert by_key["chicken_catalan_red_yellow_gradient"].label == "Catalan · Red Yellow Gradient"
+    assert by_key["chicken_catalan_red_yellow_gradient"].breed_key == "chicken"
+    assert by_key["chicken_catalana_blue_and_light_orange"].label == "Catalan · Blue And Light Orange"
+    assert by_key["chicken_catalana_blue_and_light_orange"].breed_key == "chicken"
+    assert by_key["chicken_roasted_silkie"].label == "Roasted · Silkie"
+    assert by_key["chicken_roasted_silkie"].breed_key == "chicken_roasted"
+
+    assert len(pr.skins_for_breed(skins, "chicken")) == 3
+    assert len(pr.skins_for_breed(skins, "chicken_polish")) == 2
+    assert len(pr.skins_for_breed(skins, "chicken_silkie")) == 2
+    assert pr.skin_by_key(skins, "chicken_silkie_leopard") == by_key["chicken_silkie_leopard"]
+    assert (
+        pr.skin_by_material(skins, "materials/models/chicken/chicken_polish_pink.vmat")
+        == by_key["chicken_polish_pink"]
+    )
+
+
+def test_chicken_skins_cache_round_trips_alongside_props(tmp_path):
+    assert pr.CATALOGUE_VERSION == 4
+    converter = FakeConverter(entries(REAL_MODELS + SAMPLE_CHICKEN_MATS))
+    cache_file = tmp_path / "props.json"
+    skins1 = pr.load_or_build_chicken_skins(converter, Path("pak01_dir.vpk"), cache_file)
+    assert converter.calls == 1
+    assert len(skins1) == 8
+    skins2 = pr.load_or_build_chicken_skins(converter, Path("pak01_dir.vpk"), cache_file)
+    assert converter.calls == 1
+    assert skins2 == skins1
+    props1 = pr.load_or_build_props(converter, Path("pak01_dir.vpk"), cache_file)
+    assert converter.calls == 1
+    assert len(props1) == 16
+

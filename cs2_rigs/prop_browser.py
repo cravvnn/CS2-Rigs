@@ -22,10 +22,11 @@ import gpu
 from bpy.app.handlers import persistent
 from gpu_extras.batch import batch_for_shader
 
-from . import clip_browser, session, studio_browser, world_props
+from . import clip_browser, props as props_rt, session, studio_browser, world_props
 from .core import log as log_mod
 from .core import proc as proc_mod
 from .core import propbrowse as pb
+from .core import props as props_core
 
 # Pure black, zero-grid preview canvas.
 STAGE_BG: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
@@ -48,6 +49,8 @@ COLORS.update(
         "badge-theme": (0.43, 0.62, 0.86, 1.0),
         "badge-map": (0.87, 0.62, 0.26, 1.0),
         "badge-tech": (0.62, 0.56, 0.68, 1.0),
+        "badge-utility": (0.36, 0.72, 0.94, 1.0),
+        "badge-chicken": (0.94, 0.68, 0.30, 1.0),
         "toggle-on": (0.25, 0.46, 0.72, 1.0),
         "toggle-off": (0.18, 0.18, 0.20, 1.0),
     }
@@ -111,7 +114,7 @@ class PropThumbWorker:
 
     def request(self, prop: pb.WorldProp, *, priority: bool = True) -> None:
         """Queue `prop` for background 3D rendering (`priority=True` = LIFO immediate, `False` = prefetch)."""
-        tname = pb.prop_thumb_name(prop.model_path)
+        tname = pb.prop_thumb_name(prop.model_path, prop.material_path)
         target = self._thumb_dir / tname
         if target.is_file() and target.stat().st_size > 0:
             return
@@ -318,6 +321,7 @@ class PropThumbWorker:
                     {
                         "model_path": prop.model_path,
                         "package": prop.package,
+                        "material_path": prop.material_path,
                         "thumb_name": tname,
                     }
                     for tname, prop in batch
@@ -437,7 +441,7 @@ class PropBrowser:
             idx = self.focus + offset
             if 0 <= idx < len(self.visible):
                 neighbor = self.visible[idx]
-                tname = pb.prop_thumb_name(neighbor.model_path)
+                tname = pb.prop_thumb_name(neighbor.model_path, neighbor.material_path)
                 if tname in self._thumb_textures:
                     continue
                 if self.thumb_dir is not None:
@@ -449,7 +453,7 @@ class PropBrowser:
 
     def thumbnail_texture(self, prop: pb.WorldProp):
         """Return a cached GPU texture for `prop`, or queue background rendering if uncached."""
-        tname = pb.prop_thumb_name(prop.model_path)
+        tname = pb.prop_thumb_name(prop.model_path, prop.material_path)
         if tname in self._thumb_textures:
             self._thumb_images.move_to_end(tname)
             return self._thumb_textures[tname]
@@ -616,6 +620,10 @@ def _draw_search(p: clip_browser.Painter, b: PropBrowser, lay: pb.Layout, now: f
 def _badge_for_prop(prop: pb.WorldProp) -> tuple[str, tuple[float, float, float, float]]:
     if prop.is_technical:
         return ("TECH", COLORS["badge-tech"])
+    if prop.prop_kind == props_core.KIND_UTILITY or prop.category == pb.UTILITY_NODE:
+        return ("UTILITY", COLORS["badge-utility"])
+    if prop.prop_kind == props_core.KIND_CHICKEN or prop.category == pb.CHICKENS_NODE:
+        return ("SKIN" if prop.material_path else "CHICKEN", COLORS["badge-chicken"])
     if prop.package:
         return ("MAP VPK", COLORS["badge-map"])
     if prop.group == "map":
@@ -716,7 +724,7 @@ def _draw_preview(p: clip_browser.Painter, b: PropBrowser, lay: pb.Layout) -> No
             )
             _draw_textured_rect(img_rect, tex)
         else:
-            tname = pb.prop_thumb_name(prop.model_path)
+            tname = pb.prop_thumb_name(prop.model_path, prop.material_path)
             if b.worker is not None and b.worker.has_failed(tname):
                 status = "3D preview unavailable"
             else:
@@ -738,7 +746,8 @@ def _draw_preview(p: clip_browser.Painter, b: PropBrowser, lay: pb.Layout) -> No
         _, badge_col = _badge_for_prop(prop)
         p.text(caption.x, y, p.fit(sub, lay.small, caption.w), lay.small, badge_col)
         y -= 16 * s
-        p.text(caption.x, y, p.fit(prop.model_path, lay.small, caption.w), lay.small, COLORS["faint"])
+        path_line = prop.material_path if prop.material_path else prop.model_path
+        p.text(caption.x, y, p.fit(path_line, lay.small, caption.w), lay.small, COLORS["faint"])
 
     # Toggles row: Snap Floor, Link Cache & Technical.
     _draw_toggle(p, lay.snap_toggle, "Snap Floor", b.snap_floor, b.hover[0] == "snap_floor", lay)
@@ -840,9 +849,39 @@ def _on_load_pre(*_args) -> None:
     close_browser()
 
 
+def _resolve_chicken_skin(sess: session.Session, prop: pb.WorldProp) -> props_core.ChickenSkin | None:
+    if not prop.material_path:
+        return None
+    skins = props_rt.available_chicken_skins(sess)
+    found = props_core.skin_by_material(skins, prop.material_path)
+    if found is not None:
+        return found
+    stem = prop.material_path.replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".vmat_c").removesuffix(".vmat")
+    return props_core.ChickenSkin(
+        key=stem,
+        label=prop.label,
+        breed_key=prop.curated_key or "chicken",
+        material_path=prop.material_path,
+    )
+
+
 def _import_selected(context: bpy.types.Context, browser: PropBrowser, prop: pb.WorldProp) -> bool:
     try:
         sess = session.get()
+        if prop.curated_key:
+            skin = _resolve_chicken_skin(sess, prop)
+            root = props_rt.import_prop(context, sess, prop.curated_key, skin=skin)
+            # Standalone curated props (not hand-attached defusers) follow the 3D cursor.
+            if not (props_rt.defuser_is(root) and props_rt.defuser_attached(root)):
+                cursor = context.scene.cursor.location
+                root.location.x += cursor.x
+                root.location.y += cursor.y
+                if browser.snap_floor:
+                    root.location.z += cursor.z
+                root.update_tag()
+                context.view_layer.update()
+            browser.message = f"Imported: {props_rt.prop_label(root) or root.name}"
+            return True
         root = world_props.import_world_prop(
             context,
             sess,
@@ -872,8 +911,10 @@ class CS2RIG_OT_browse_world_props(bpy.types.Operator):
         close_browser()
         clip_browser.close_browser()
         studio_browser.close_browser()
-        from . import vfx_browser
+        from . import asset_browser, map_browser, vfx_browser
 
+        asset_browser.close_browser()
+        map_browser.close_browser()
         vfx_browser.close_browser()
 
         try:

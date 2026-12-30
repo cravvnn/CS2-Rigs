@@ -73,6 +73,7 @@ from .map_build import (
     PROBE_WORLDS_PROP,
     SKY_CYCLES_ATTR,
     SKY_EXPOSURE_EV_PROP,
+    SKY_INDIRECT_NODE_NAME,
     SKY_WORLD_PROP,
     WORLD_KIND_PROP,
 )
@@ -748,12 +749,100 @@ def _capture_world_base(local, base) -> None:
     local[LIVE_BASE_TINT_PROP] = [float(channel) for channel in base_tint]
 
 
+def _sky_needs_indirect_split(world) -> bool:
+    """True for a map sky world lacking the EEVEE/Cycles indirect sky split."""
+    if world is None or getattr(world, "node_tree", None) is None:
+        return False
+    tree = world.node_tree
+    if (
+        tree.nodes.get(SKY_INDIRECT_NODE_NAME) is not None
+        and tree.nodes.get("CS2 Sky Indirect Mix") is not None
+    ):
+        return False
+    env = next((n for n in tree.nodes if n.type == "TEX_ENVIRONMENT" and n.image is not None), None)
+    bg = next((n for n in tree.nodes if n.type == "BACKGROUND"), None)
+    return env is not None and bg is not None and bg.inputs["Color"].is_linked
+
+
+def _inject_legacy_sky_indirect(scene, name: str, collection, world) -> bool:
+    """Inject the indirect sky split and exposure calibration onto a local legacy sky world."""
+    if world is None or world.library is not None or not _sky_needs_indirect_split(world):
+        return False
+    from . import map_build as build_mod
+    from . import maps as maps_mod
+
+    tree = world.node_tree
+    env = next((n for n in tree.nodes if n.type == "TEX_ENVIRONMENT" and n.image is not None), None)
+    bg = next((n for n in tree.nodes if n.type == "BACKGROUND"), None)
+    if env is None or bg is None:
+        return False
+
+    base_strength = None
+    if LIVE_BASE_STRENGTH_PROP in world.keys():
+        try:
+            base_strength = float(world[LIVE_BASE_STRENGTH_PROP])
+        except (TypeError, ValueError):
+            base_strength = None
+    if base_strength is None and "cs2rig_sky_strength" in world.keys():
+        try:
+            base_strength = float(world["cs2rig_sky_strength"])
+        except (TypeError, ValueError):
+            base_strength = None
+    if base_strength is None:
+        base_node = tree.nodes.get(LIGHTMAP_SKY_BASE_NODE)
+        if base_node is not None:
+            try:
+                base_strength = float(base_node.outputs[0].default_value)
+            except Exception:
+                base_strength = None
+    if base_strength is None:
+        try:
+            base_strength = float(bg.inputs["Strength"].default_value)
+        except Exception:
+            base_strength = 1.0
+
+    mean_lum = build_mod._sky_exr_mean_luminance(env.image)
+    eff_mean = mean_lum * max(0.01, float(base_strength))
+    diffuse_scale = maplights.calibrate_sky_diffuse_scale(eff_mean)
+    glossy_scale = max(diffuse_scale, maplights.calibrate_sky_glossy_scale(eff_mean))
+    injected = build_mod._inject_sky_indirect_split(world, diffuse_scale, glossy_scale)
+
+    if SKY_EXPOSURE_EV_PROP not in world.keys():
+        sun_obj = _source_sun(scene, name, collection)
+        sun_energy = float(sun_obj.data.energy) if (sun_obj is not None and sun_obj.data is not None) else 0.0
+        ev = maplights.calibrate_sky_exposure_ev(eff_mean, sun_energy)
+        world[SKY_EXPOSURE_EV_PROP] = float(ev)
+        if scene is not None:
+            maps_mod._apply_sky_exposure(scene, world, collection)
+    return injected
+
+
+def _ensure_sky_indirect_split(scene, name: str, collection=None):
+    """Ensure an active map sky world has the EEVEE/Cycles indirect sky split without mutating libraries."""
+    if scene is None:
+        return None
+    world = scene.world
+    if world is None or world.get(MAP_NAME_PROP) != name or world.get(WORLD_KIND_PROP, "sky") != "sky":
+        return world
+    if not _sky_needs_indirect_split(world):
+        return world
+    if world.library is not None:
+        local = _ensure_live_world(scene, name, collection)
+        if local is not None:
+            _inject_legacy_sky_indirect(scene, name, collection, local)
+        return local
+    _inject_legacy_sky_indirect(scene, name, collection, world)
+    return world
+
+
 def _ensure_live_world(scene, name: str, collection=None):
     """A local copy of the scene's CS2 sky world for this map, with the EXR still linked."""
     if scene is None:
         return None
     existing = _live_world_for(scene, name)
     if existing is not None:
+        if _sky_needs_indirect_split(existing):
+            _inject_legacy_sky_indirect(scene, name, collection, existing)
         return existing
     base = scene.world
     if base is not None and base.get(LIVE_MAP_PROP):
@@ -785,6 +874,8 @@ def _ensure_live_world(scene, name: str, collection=None):
             pass
     _capture_world_base(local, base)
     scene.world = local
+    if local.get(MAP_NAME_PROP) == name and local.get(WORLD_KIND_PROP, "sky") == "sky" and _sky_needs_indirect_split(local):
+        _inject_legacy_sky_indirect(scene, name, collection, local)
     return local
 
 
@@ -2157,6 +2248,7 @@ def _apply_state(scene, name: str, collection, st: dict) -> None:
             _apply_sky(world, st)
     else:
         _restore_world(scene, name, collection)
+        _ensure_sky_indirect_split(scene, name, collection)
     _apply_lights(scene, name, collection, st, lightmap_active)
     _apply_fog(scene, name, collection, st)
     _apply_props(scene, name, collection, st)
@@ -2270,7 +2362,7 @@ def initialize(scene, name: str, collection=None) -> None:
         or _live_lights_collection(scene, name) is not None
         or _live_collection(scene, name, LIVE_PROPS_SUFFIX) is not None
     ):
-        reset(scene, name, collection)
+        reset(scene, name, collection, restore_indirect=False)
     cycles_flag = 1.0 if _is_cycles_engine(scene) else 0.0
     for view_layer in scene.view_layers:
         if WETNESS_ATTR not in view_layer.keys():
@@ -2287,9 +2379,10 @@ def initialize(scene, name: str, collection=None) -> None:
     animated = _animated_collection(collection)
     if animated is not None:
         _set_layer_exclude(scene, animated, False)
+    _ensure_sky_indirect_split(scene, name, collection)
 
 
-def reset(scene, name: str, collection=None, *, clear_state: bool = True) -> bool:
+def reset(scene, name: str, collection=None, *, clear_state: bool = True, restore_indirect: bool = True) -> bool:
     """Remove every live change for this map and put its own sky, sun and lamps back."""
     if scene is None:
         return False
@@ -2329,6 +2422,8 @@ def reset(scene, name: str, collection=None, *, clear_state: bool = True) -> boo
                 changed = True
             except Exception:
                 pass
+    if restore_indirect:
+        _ensure_sky_indirect_split(scene, name, collection)
     return changed
 
 
@@ -2337,7 +2432,7 @@ def forget_map(scene, name: str) -> None:
     if scene is None:
         return
     collection = _collection(scene, name)
-    reset(scene, name, collection, clear_state=True)
+    reset(scene, name, collection, clear_state=True, restore_indirect=False)
     store_state(scene, name, None)
     for suffix in (LIVE_LIGHTS_SUFFIX, LIVE_PROPS_SUFFIX):
         _remove_live_collection(scene, name, suffix)

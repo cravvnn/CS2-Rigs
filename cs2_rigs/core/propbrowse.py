@@ -13,14 +13,34 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import proc, vpk
+from . import proc, props as props_core, vpk
+from .converter import PackageEntry
 
-CATALOGUE_VERSION = 1
+CATALOGUE_VERSION = 2
 PROP_LIB_VERSION = 2
 
 ALL_NODE = "all"
+UTILITY_NODE = "utility"
+CHICKENS_NODE = "chickens"
 THEMES_NODE = "themes"
 MAPS_NODE = "maps"
+
+FEATURED_CATEGORIES: tuple[str, ...] = (
+    UTILITY_NODE,
+    CHICKENS_NODE,
+)
+
+FEATURED_LABELS: dict[str, str] = {
+    UTILITY_NODE: "Utility & Gear",
+    CHICKENS_NODE: "Chickens & Skins",
+}
+
+_EXTRA_CHICKEN_MODELS: tuple[tuple[str, str, str], ...] = (
+    ("models/chicken/chicknegg.vmdl_c", "Chick & Egg", "chicken"),
+    ("models/props/cs_italy/dead_chicken.vmdl_c", "Dead Chicken", "cs_italy"),
+    ("models/chicken_feed/chicken_feed.vmdl_c", "Chicken Feed", "chicken_feed"),
+    ("models/chicken_feed/chicken_feed_bag.vmdl_c", "Chicken Feed Bag", "chicken_feed"),
+)
 
 THEME_CATEGORIES: tuple[str, ...] = (
     "crates",
@@ -82,7 +102,7 @@ MAP_LABELS: dict[str, str] = {
     "other_maps": "Other Maps",
 }
 
-CATEGORY_LABELS: dict[str, str] = {**THEME_LABELS, **MAP_LABELS}
+CATEGORY_LABELS: dict[str, str] = {**FEATURED_LABELS, **THEME_LABELS, **MAP_LABELS}
 
 SCROLLBAR_GRAB = 12.0  # strip width at a column's right edge (before UI scale) that grabs its scrollbar
 
@@ -176,23 +196,27 @@ _ACRONYMS: dict[str, str] = {
 
 @dataclass(frozen=True)
 class WorldProp:
-    """One CS2 world prop entry in the Prop Browser."""
+    """One CS2 prop entry in the Prop Browser (world prop, curated utility, or chicken/skin)."""
 
     key: str
     label: str
     model_path: str
     package: str
-    group: str  # "theme" | "map"
+    group: str  # "featured" | "theme" | "map"
     category: str
     subcategory: str = ""
     is_technical: bool = False
     search_text: str = ""
+    prop_kind: str = ""  # "" | "utility" | "chicken"
+    curated_key: str = ""
+    material_path: str = ""
 
     def __post_init__(self) -> None:
         if not self.search_text:
             cat_label = CATEGORY_LABELS.get(self.category, self.category)
             pkg = self.package[:-4] if self.package.endswith(".vpk") else self.package
-            text = f"{self.label} {self.category} {cat_label} {self.subcategory} {self.key} {pkg}".lower()
+            mat_stem = self.material_path.rsplit("/", 1)[-1].removesuffix(".vmat_c").removesuffix(".vmat") if self.material_path else ""
+            text = f"{self.label} {self.category} {cat_label} {self.subcategory} {self.key} {pkg} {self.prop_kind} {self.curated_key} {mat_stem}".lower()
             object.__setattr__(self, "search_text", text)
 
     @property
@@ -200,7 +224,7 @@ class WorldProp:
         return CATEGORY_LABELS.get(self.category, self.category.replace("_", " ").title())
 
     def to_dict(self) -> dict:
-        return {
+        row = {
             "key": self.key,
             "label": self.label,
             "model_path": self.model_path,
@@ -210,6 +234,13 @@ class WorldProp:
             "subcategory": self.subcategory,
             "is_technical": self.is_technical,
         }
+        if self.prop_kind:
+            row["prop_kind"] = self.prop_kind
+        if self.curated_key:
+            row["curated_key"] = self.curated_key
+        if self.material_path:
+            row["material_path"] = self.material_path
+        return row
 
     @classmethod
     def from_dict(cls, data: dict) -> WorldProp:
@@ -222,6 +253,9 @@ class WorldProp:
             category=str(data.get("category", "generic")),
             subcategory=str(data.get("subcategory", "")),
             is_technical=bool(data.get("is_technical", False)),
+            prop_kind=str(data.get("prop_kind", "")),
+            curated_key=str(data.get("curated_key", "")),
+            material_path=str(data.get("material_path", "")),
         )
 
 
@@ -232,7 +266,7 @@ class BrowseNode:
     key: str
     label: str
     depth: int
-    group: str = ""  # "", "theme", "map"
+    group: str = ""  # "", "featured", "theme", "map"
 
     def holds(self, item: WorldProp) -> bool:
         if self.key == ALL_NODE:
@@ -252,15 +286,27 @@ def normalize_model_path(model_path: str) -> str:
     return norm
 
 
-def prop_cache_digest(model_path: str) -> str:
-    """Deterministic 16-char SHA1 digest for a prop model path."""
+def normalize_material_path(material_path: str) -> str:
+    """Normalize a VPK material path to forward-slash `.vmat_c` (or '' when empty)."""
+    norm = str(material_path or "").replace("\\", "/").strip().lstrip("/")
+    if not norm:
+        return ""
+    if norm.lower().endswith(".vmat"):
+        norm += "_c"
+    return norm
+
+
+def prop_cache_digest(model_path: str, material_path: str = "") -> str:
+    """Deterministic 16-char SHA1 digest for a prop model (and optional override material)."""
     norm = normalize_model_path(model_path).lower()
-    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
+    mat = normalize_material_path(material_path).lower()
+    seed = f"{norm}|{mat}" if mat else norm
+    return hashlib.sha1(seed.encode("utf-8")).hexdigest()[:16]
 
 
-def prop_thumb_name(model_path: str) -> str:
+def prop_thumb_name(model_path: str, material_path: str = "") -> str:
     """Deterministic `<sha1[:16]>.png` cache filename for a prop's 3D thumbnail."""
-    return f"{prop_cache_digest(model_path)}.png"
+    return f"{prop_cache_digest(model_path, material_path)}.png"
 
 
 def prop_blend_name(model_path: str) -> str:
@@ -385,29 +431,139 @@ def _entry_paths(raw_entries: Iterable) -> list[str]:
     return out
 
 
+def _build_featured_props(
+    all_paths: list[str],
+) -> tuple[list[WorldProp], set[str]]:
+    """Build curated Utility & Gear and Chickens & Skins items, returning `(items, claimed_model_keys)`."""
+    pkg_entries = [PackageEntry(path=p, size=0) for p in all_paths]
+    curated = props_core.resolve_props(pkg_entries)
+    skins = props_core.discover_chicken_skins(pkg_entries)
+
+    featured: list[WorldProp] = []
+    claimed_keys: set[str] = set()
+    curated_by_key = {p.key: p for p in curated}
+
+    # 1. Utility & Gear (10 curated utility/gear props).
+    for prop in curated:
+        if not props_core.is_utility_prop(prop):
+            continue
+        low = prop.model.replace("\\", "/").lstrip("/").lower()
+        key = low[:-2] if low.endswith("_c") else low
+        claimed_keys.add(key)
+        featured.append(
+            WorldProp(
+                key=f"curated:{prop.key}",
+                label=prop.label,
+                model_path=prop.model,
+                package="",
+                group="featured",
+                category=UTILITY_NODE,
+                subcategory=prop.kind,
+                is_technical=False,
+                prop_kind=props_core.KIND_UTILITY,
+                curated_key=prop.key,
+            )
+        )
+
+    # 2. Chickens & Skins: curated base chickens, extra chicken world props, and all discovered CS2 chicken skins.
+    for prop in curated:
+        if not props_core.is_chicken_prop(prop):
+            continue
+        low = prop.model.replace("\\", "/").lstrip("/").lower()
+        key = low[:-2] if low.endswith("_c") else low
+        claimed_keys.add(key)
+        featured.append(
+            WorldProp(
+                key=f"curated:{prop.key}",
+                label=prop.label,
+                model_path=prop.model,
+                package="",
+                group="featured",
+                category=CHICKENS_NODE,
+                subcategory="Base Model",
+                is_technical=False,
+                prop_kind=props_core.KIND_CHICKEN,
+                curated_key=prop.key,
+            )
+        )
+
+    paths_lower = {p.replace("\\", "/").lstrip("/").lower(): p.replace("\\", "/").lstrip("/") for p in all_paths}
+    for rel_path, label, subcat in _EXTRA_CHICKEN_MODELS:
+        actual = paths_lower.get(rel_path.lower())
+        if not actual:
+            continue
+        low = actual.lower()
+        key = low[:-2] if low.endswith("_c") else low
+        if key in claimed_keys:
+            continue
+        claimed_keys.add(key)
+        featured.append(
+            WorldProp(
+                key=key,
+                label=label,
+                model_path=actual,
+                package="",
+                group="featured",
+                category=CHICKENS_NODE,
+                subcategory=subcat,
+                is_technical=False,
+                prop_kind=props_core.KIND_CHICKEN,
+            )
+        )
+
+    for skin in skins:
+        breed_prop = curated_by_key.get(skin.breed_key)
+        if breed_prop is None:
+            continue
+        featured.append(
+            WorldProp(
+                key=f"chicken_skin:{skin.key}",
+                label=skin.label,
+                model_path=breed_prop.model,
+                package="",
+                group="featured",
+                category=CHICKENS_NODE,
+                subcategory=skin.breed_label,
+                is_technical=False,
+                prop_kind=props_core.KIND_CHICKEN,
+                curated_key=skin.breed_key,
+                material_path=skin.material_path,
+            )
+        )
+
+    return featured, claimed_keys
+
+
 def scan_world_props(
     main_package: Path,
     maps_dir: Path | None = None,
     *,
     main_entries: Iterable | Callable[[], Iterable] | None = None,
 ) -> list[WorldProp]:
-    """Scan `pak01_dir.vpk` and optional `maps/*.vpk` for every CS2 world prop.
+    """Scan `pak01_dir.vpk` and optional `maps/*.vpk` for every CS2 prop (curated Utility, Chickens & Skins, and world props).
 
     Skips character, weapon, player, arms, and skybox models, and skips Hammer
     `entities/` and `worldnodes/` brush chunks from map VPKs.
     """
     main_pkg = Path(main_package)
     if main_entries is None:
-        raw_main = vpk.list_entries(main_pkg, path_filter="models/", extensions="vmdl_c")
-    elif callable(main_entries):
-        raw_main = main_entries()
+        raw_models = vpk.list_entries(main_pkg, path_filter="models/", extensions="vmdl_c")
+        raw_weapons = vpk.list_entries(main_pkg, path_filter="weapons/models/", extensions="vmdl_c")
+        raw_chicken_mats = vpk.list_entries(main_pkg, path_filter=props_core.CHICKEN_MATERIALS_PREFIX, extensions="vmat_c")
+        raw_main_paths = _entry_paths(raw_models)
+        featured_paths = raw_main_paths + _entry_paths(raw_weapons) + _entry_paths(raw_chicken_mats)
     else:
-        raw_main = main_entries
+        raw_main = main_entries() if callable(main_entries) else main_entries
+        raw_main_paths = _entry_paths(raw_main)
+        featured_paths = raw_main_paths
 
     props: list[WorldProp] = []
-    seen_keys: set[str] = set()
+    featured, claimed_keys = _build_featured_props(featured_paths)
+    props.extend(featured)
+    seen_keys: set[str] = set(claimed_keys)
+    seen_keys.update(it.key for it in featured)
 
-    for rel_path in _entry_paths(raw_main):
+    for rel_path in raw_main_paths:
         norm = rel_path.replace("\\", "/").lstrip("/")
         low = norm.lower()
         if _is_excluded_prop(low, from_map_vpk=False):
@@ -464,7 +620,14 @@ def scan_world_props(
                         )
                     )
 
-    props.sort(key=lambda item: (item.label.casefold(), item.key))
+    featured_order = {it.key: idx for idx, it in enumerate(featured)}
+
+    def _sort_key(item: WorldProp):
+        if item.group == "featured":
+            return (0, featured_order.get(item.key, 9999), item.label.casefold(), item.key)
+        return (1, 0, item.label.casefold(), item.key)
+
+    props.sort(key=_sort_key)
     return props
 
 
@@ -526,9 +689,11 @@ def load_or_build_catalogue(
 
 
 def build_tree(items: list[WorldProp] | None = None) -> list[BrowseNode]:
-    """Build the left category tree: All Props, Themes, and Maps."""
+    """Build the left category tree: All Props, Utility & Gear, Chickens & Skins, Themes, and Maps."""
     nodes: list[BrowseNode] = [
         BrowseNode(ALL_NODE, "All Props", 0),
+        BrowseNode(UTILITY_NODE, FEATURED_LABELS[UTILITY_NODE], 0, group="featured"),
+        BrowseNode(CHICKENS_NODE, FEATURED_LABELS[CHICKENS_NODE], 0, group="featured"),
         BrowseNode(THEMES_NODE, "Themes", 0, group="theme"),
     ]
     for cat in THEME_CATEGORIES:
@@ -635,7 +800,7 @@ def counts(
                 total += 1
                 if it.group == "theme":
                     themes += 1
-                else:
+                elif it.group == "map":
                     maps += 1
                 cat = it.category
                 by_cat[cat] = by_cat.get(cat, 0) + 1
@@ -646,7 +811,7 @@ def counts(
                 total += 1
                 if it.group == "theme":
                     themes += 1
-                else:
+                elif it.group == "map":
                     maps += 1
                 cat = it.category
                 by_cat[cat] = by_cat.get(cat, 0) + 1
@@ -660,7 +825,7 @@ def counts(
             total += 1
             if it.group == "theme":
                 themes += 1
-            else:
+            elif it.group == "map":
                 maps += 1
             cat = it.category
             by_cat[cat] = by_cat.get(cat, 0) + 1
@@ -674,7 +839,7 @@ def counts(
             total += 1
             if it.group == "theme":
                 themes += 1
-            else:
+            elif it.group == "map":
                 maps += 1
             cat = it.category
             by_cat[cat] = by_cat.get(cat, 0) + 1

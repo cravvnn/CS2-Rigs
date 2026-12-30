@@ -866,3 +866,466 @@ def test_preset_state_preserves_lamp_overrides_and_default_state_clears_them():
     # Mutating returned containers does not mutate current
     night["muted_lamps"].append("lamp_c")
     assert current["muted_lamps"] == ["lamp_a"]
+
+
+# ---------------------------------------------------------------------------
+# Runtime bpy-mocked tests for maps.py & maplive.py (v0.11.2 fixes)
+# ---------------------------------------------------------------------------
+
+
+class _FakeDictObj:
+    """Minimal Blender ID-like stub supporting custom properties via dict access."""
+
+    def __init__(self, name: str, *, library=None, **props):
+        self.name = name
+        self.library = library
+        self.users = 1
+        self.use_fake_user = False
+        self._props = dict(props)
+
+    def get(self, key, default=None):
+        return self._props.get(key, default)
+
+    def keys(self):
+        return list(self._props.keys())
+
+    def __contains__(self, key):
+        return key in self._props
+
+    def __getitem__(self, key):
+        return self._props[key]
+
+    def __setitem__(self, key, value):
+        self._props[key] = value
+
+    def __delitem__(self, key):
+        del self._props[key]
+
+
+class _FakeSocket:
+    def __init__(self, name: str, default_value=None):
+        self.name = name
+        self.identifier = name
+        self.default_value = default_value
+        self.links = []
+
+    @property
+    def is_linked(self) -> bool:
+        return bool(self.links)
+
+
+class _FakeNode:
+    def __init__(self, name: str, node_type: str, *, image=None):
+        self.name = name
+        self.type = node_type
+        self.image = image
+        self.inputs = {}
+        self.outputs = {}
+        self.location = type("Loc", (), {"x": 0.0, "y": 0.0})()
+        if node_type == "BACKGROUND":
+            self.inputs = {
+                "Color": _FakeSocket("Color", (0.050876, 0.050876, 0.050876, 1.0)),
+                "Strength": _FakeSocket("Strength", 1.0),
+            }
+        elif node_type == "OUTPUT_WORLD":
+            self.inputs = {"Surface": _FakeSocket("Surface")}
+        elif node_type == "TEX_ENVIRONMENT":
+            self.inputs = {"Vector": _FakeSocket("Vector")}
+            self.outputs = {"Color": _FakeSocket("Color")}
+        elif node_type == "MAPPING":
+            self.inputs = {"Rotation": _FakeSocket("Rotation", [0.0, 0.0, -1.5707963])}
+
+
+class _FakeNodeList(list):
+    def get(self, name: str, default=None):
+        return next((n for n in self if n.name == name), default)
+
+
+class _FakeWorld(_FakeDictObj):
+    def __init__(self, name: str, *, library=None, nodes=None, **props):
+        super().__init__(name, library=library, **props)
+        self.color = (0.05, 0.05, 0.05)
+        self.node_tree = type("Tree", (), {"nodes": _FakeNodeList(nodes or []), "links": []})()
+        self.mist_settings = type("Mist", (), {"start": 0.0, "depth": 100.0, "falloff": "LINEAR"})()
+        self._store = None
+
+    def copy(self):
+        copied_nodes = []
+        for n in self.node_tree.nodes:
+            cn = _FakeNode(n.name, n.type, image=n.image)
+            for k, sock in n.inputs.items():
+                cs = _FakeSocket(sock.name, sock.default_value)
+                cs.links = list(sock.links)
+                cn.inputs[k] = cs
+            copied_nodes.append(cn)
+        w = _FakeWorld(self.name + ".copy", library=None, nodes=copied_nodes, **dict(self._props))
+        w._store = self._store
+        if self._store is not None:
+            self._store.append(w)
+        return w
+
+
+class _FakeCollection(_FakeDictObj):
+    def __init__(self, name: str, *, library=None, children=None, objects=None, **props):
+        super().__init__(name, library=library, **props)
+        self.children = _FakeNamedList(children or [])
+        self.objects = _FakeNamedList(objects or [])
+        self.hide_viewport = False
+        self.hide_render = False
+        self.users_scene = []
+
+    @property
+    def children_recursive(self):
+        out = []
+        for c in self.children:
+            out.append(c)
+            out.extend(c.children_recursive)
+        return out
+
+    @property
+    def all_objects(self):
+        out = list(self.objects)
+        for c in self.children_recursive:
+            out.extend(c.objects)
+        return out
+
+
+class _FakeNamedList(list):
+    def get(self, name: str, default=None):
+        return next((item for item in self if item.name == name), default)
+
+    def link(self, item):
+        if item not in self:
+            self.append(item)
+
+    def remove(self, item):
+        if item in self:
+            super().remove(item)
+
+
+class _FakeWorlds(_FakeNamedList):
+    def new(self, name: str):
+        w = _FakeWorld(name)
+        w._store = self
+        self.append(w)
+        return w
+
+
+class _FakeViewLayer(_FakeDictObj):
+    def __init__(self, name: str = "ViewLayer"):
+        super().__init__(name)
+        self.use_pass_mist = False
+        self.use_pass_z = False
+        self.layer_collection = type("LC", (), {"collection": None, "children": [], "exclude": False, "hide_viewport": False})()
+
+    def update(self):
+        pass
+
+
+class _FakeScene(_FakeDictObj):
+    def __init__(self, name: str = "Scene"):
+        super().__init__(name)
+        self._world = None
+        self.collection = _FakeCollection("Scene Collection")
+        self.view_layers = [_FakeViewLayer()]
+        self.view_settings = type("VS", (), {"exposure": 0.0, "view_transform": "AgX", "look": "None"})()
+        self.render = type("Render", (), {"engine": "BLENDER_EEVEE", "use_compositing": False})()
+        self.compositing_node_group = None
+        self.camera = None
+
+    @property
+    def world(self):
+        return self._world
+
+    @world.setter
+    def world(self, value):
+        if self._world is not None and self._world is not value:
+            self._world.users = max(0, self._world.users - 1)
+        self._world = value
+        if value is not None:
+            value.users = max(1, value.users)
+
+
+def _load_runtime_maps_and_maplive(monkeypatch):
+    """Import cs2_rigs.maps and cs2_rigs.maplive with an isolated fake bpy/mathutils."""
+    import importlib
+    import sys
+    import types
+
+    worlds = _FakeWorlds()
+    collections = _FakeNamedList()
+    objects = _FakeNamedList()
+    images = _FakeNamedList()
+    node_groups = _FakeNamedList()
+    libraries = _FakeNamedList()
+    scene = _FakeScene()
+
+    def _batch_remove(items):
+        for item in list(items):
+            for store in (objects, collections, worlds, images):
+                if item in store:
+                    store.remove(item)
+            if item in scene.collection.children:
+                scene.collection.children.remove(item)
+
+    fake_bpy = types.ModuleType("bpy")
+    fake_bpy.types = types.SimpleNamespace(
+        Scene=object,
+        Collection=object,
+        World=object,
+        Library=object,
+        ViewLayer=object,
+        Context=object,
+        Object=object,
+        Image=object,
+        NodeTree=object,
+        Node=object,
+        Material=object,
+        ShaderNodeTree=object,
+        Light=object,
+        Action=object,
+    )
+    fake_bpy.data = types.SimpleNamespace(
+        worlds=worlds,
+        collections=collections,
+        objects=objects,
+        images=images,
+        node_groups=node_groups,
+        libraries=libraries,
+        batch_remove=_batch_remove,
+    )
+    fake_bpy.path = types.SimpleNamespace(abspath=lambda p: str(p))
+    fake_bpy.context = types.SimpleNamespace(scene=scene)
+    fake_bpy.app = types.SimpleNamespace(binary_path="blender", version=(5, 2, 1))
+
+    fake_mathutils = types.ModuleType("mathutils")
+    fake_mathutils.Matrix = object
+    fake_mathutils.Vector = lambda v: v
+
+    fake_bmesh = types.ModuleType("bmesh")
+
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        monkeypatch.syspath_prepend(repo_root)
+
+    for mod_name in list(sys.modules):
+        if mod_name == "cs2_rigs" or mod_name.startswith("cs2_rigs."):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.setitem(sys.modules, "bpy", fake_bpy)
+    monkeypatch.setitem(sys.modules, "mathutils", fake_mathutils)
+    monkeypatch.setitem(sys.modules, "bmesh", fake_bmesh)
+    if "numpy" not in sys.modules:
+        try:
+            importlib.import_module("numpy")
+        except ImportError:
+            fake_np = types.ModuleType("numpy")
+            fake_np.isscalar = lambda x: isinstance(x, (int, float, complex, str, bytes))
+            fake_np.ndarray = ()
+            monkeypatch.setitem(sys.modules, "numpy", fake_np)
+
+    # Stub cs2_rigs package __init__ so importing maps/maplive does not pull the full add-on.
+    pkg = types.ModuleType("cs2_rigs")
+    pkg.__path__ = [str(Path(__file__).resolve().parents[1] / "cs2_rigs")]
+    monkeypatch.setitem(sys.modules, "cs2_rigs", pkg)
+
+    # Stub sibling modules lazily referenced by maps/maplive.
+    fake_mapcrop = types.ModuleType("cs2_rigs.mapcrop")
+    fake_mapcrop.forget_map = lambda s, n: None
+    fake_mapcrop.set_lights_visible = lambda n, on, col=None: None
+    fake_mapcrop.crop_lights_collection = lambda s, n: None
+    monkeypatch.setitem(sys.modules, "cs2_rigs.mapcrop", fake_mapcrop)
+
+    fake_session = types.ModuleType("cs2_rigs.session")
+    fake_session.Session = object
+    fake_session.get = lambda: None
+    monkeypatch.setitem(sys.modules, "cs2_rigs.session", fake_session)
+
+    maps_mod = importlib.import_module("cs2_rigs.maps")
+    maplive_mod = importlib.import_module("cs2_rigs.maplive")
+    map_build_mod = importlib.import_module("cs2_rigs.map_build")
+    return fake_bpy, scene, maps_mod, maplive_mod, map_build_mod
+
+
+def _make_legacy_sky_world(worlds, name: str, *, library=None, has_indirect: bool = False):
+    env_img = _FakeDictObj(f"CS2 Sky {name}", library=library)
+    env_node = _FakeNode("Environment Texture", "TEX_ENVIRONMENT", image=env_img)
+    bg_node = _FakeNode("Background", "BACKGROUND")
+    bg_node.inputs["Color"].links.append(type("Link", (), {"from_node": env_node, "from_socket": env_node.outputs["Color"]})())
+    out_node = _FakeNode("World Output", "OUTPUT_WORLD")
+    out_node.inputs["Surface"].links.append(type("Link", (), {"from_node": bg_node})())
+    nodes = [_FakeNode("Mapping", "MAPPING"), env_node, bg_node, out_node]
+    if has_indirect:
+        nodes.append(_FakeNode("CS2 Sky Indirect Mix", "MIX"))
+        nodes.append(_FakeNode("CS2 Sky Indirect Scale", "VECT_MATH"))
+    w = _FakeWorld(
+        f"CS2 Sky {name}",
+        library=library,
+        nodes=nodes,
+        cs2rig_map=name,
+        cs2rig_world_kind="sky",
+        cs2rig_sky_strength=1.0,
+    )
+    w._store = worlds
+    worlds.append(w)
+    return w
+
+
+def test_is_replaceable_world_covers_factory_studio_hdri_map_and_preserves_custom(monkeypatch):
+    fake_bpy, _scene, maps_mod, _maplive_mod, _build_mod = _load_runtime_maps_and_maplive(monkeypatch)
+
+    factory = _FakeWorld("World", nodes=[_FakeNode("Background", "BACKGROUND"), _FakeNode("World Output", "OUTPUT_WORLD")])
+    plain_sky = _FakeWorld(maps_mod.SKY_WORLD)
+    studio_world = _FakeWorld("CS2 Rigs Studio World", cs2rig_studio_world=True)
+    hdri_world = _FakeWorld("CS2 HDRI Office", cs2rig_hdri=True)
+    hdri_world_alt = _FakeWorld("CS2 HDRI Alt", cs2rig_hdri_world=True)
+    prev_map_world = _FakeWorld("CS2 Sky de_dust2", cs2rig_map="de_dust2")
+    live_map_world = _FakeWorld("CS2 Live Sky de_mirage", cs2rig_live_map="de_mirage")
+    custom_world = _FakeWorld("My Custom User Sky", nodes=[_FakeNode("Background", "BACKGROUND")])
+    edited_default = _FakeWorld("World", nodes=[_FakeNode("Background", "BACKGROUND")])
+    edited_default.node_tree.nodes[0].inputs["Color"].default_value = (0.8, 0.2, 0.1, 1.0)
+
+    assert maps_mod._is_replaceable_world(None) is True
+    assert maps_mod._is_replaceable_world(factory) is True
+    assert maps_mod._is_replaceable_world(plain_sky) is True
+    assert maps_mod._is_replaceable_world(studio_world) is True
+    assert maps_mod._is_replaceable_world(hdri_world) is True
+    assert maps_mod._is_replaceable_world(hdri_world_alt) is True
+    assert maps_mod._is_replaceable_world(prev_map_world) is True
+    assert maps_mod._is_replaceable_world(live_map_world) is True
+    assert maps_mod._is_replaceable_world(custom_world) is False
+    assert maps_mod._is_replaceable_world(edited_default) is False
+
+
+def test_add_sky_replaces_studio_and_hdri_worlds_but_preserves_custom(monkeypatch):
+    fake_bpy, scene, maps_mod, _maplive_mod, build_mod = _load_runtime_maps_and_maplive(monkeypatch)
+    monkeypatch.setattr(build_mod, "_sky_exr_mean_luminance", lambda img: 1.5)
+    monkeypatch.setattr(
+        build_mod,
+        "_inject_sky_indirect_split",
+        lambda world, d, g: (
+            world.node_tree.nodes.append(_FakeNode("CS2 Sky Indirect Mix", "MIX")),
+            world.node_tree.nodes.append(_FakeNode(build_mod.SKY_INDIRECT_NODE_NAME, "VECT_MATH")),
+            True,
+        )[-1],
+    )
+
+    lib = types.SimpleNamespace(filepath="C:/cache/maps/de_mirage/de_mirage.blend") if "types" in globals() else type("Lib", (), {"filepath": "C:/cache/maps/de_mirage/de_mirage.blend"})()
+    col = _FakeCollection("de_mirage", library=lib, cs2rig_map="de_mirage")
+    scene.collection.children.link(col)
+    sky = _make_legacy_sky_world(fake_bpy.data.worlds, "de_mirage", library=lib, has_indirect=True)
+
+    # 1. Replaces Studio World when use_map=True
+    studio_w = _FakeWorld("CS2 Rigs Studio World", cs2rig_studio_world=True)
+    scene.world = studio_w
+    assert maps_mod.add_sky(scene, "de_mirage", None, col, link=True, use_map=True) is True
+    assert scene.world is sky
+
+    # 2. Replaces HDRI World when use_map=True
+    hdri_w = _FakeWorld("CS2 HDRI Warehouse", cs2rig_hdri=True)
+    scene.world = hdri_w
+    assert maps_mod.add_sky(scene, "de_mirage", None, col, link=True, use_map=True) is True
+    assert scene.world is sky
+
+    # 3. Preserves Studio World when use_map=False
+    scene.world = studio_w
+    assert maps_mod.add_sky(scene, "de_mirage", None, col, link=True, use_map=False) is False
+    assert scene.world is studio_w
+
+    # 4. Preserves genuinely custom user world even when use_map=True
+    custom_w = _FakeWorld("Artist Custom World")
+    scene.world = custom_w
+    assert maps_mod.add_sky(scene, "de_mirage", None, col, link=True, use_map=True) is False
+    assert scene.world is custom_w
+
+
+def test_agx_medium_high_contrast_auto_apply_and_restore(monkeypatch):
+    fake_bpy, scene, maps_mod, _maplive_mod, _build_mod = _load_runtime_maps_and_maplive(monkeypatch)
+
+    col1 = _FakeCollection("de_mirage", cs2rig_map="de_mirage")
+    col2 = _FakeCollection("de_dust2", cs2rig_map="de_dust2")
+    scene.collection.children.link(col1)
+    scene.collection.children.link(col2)
+    sky1 = _make_legacy_sky_world(fake_bpy.data.worlds, "de_mirage", has_indirect=True)
+    sky1["cs2rig_sky_exposure_ev"] = -0.25
+
+    scene.view_settings.view_transform = "AgX"
+    scene.view_settings.look = "None"
+    maps_mod._apply_sky_exposure(scene, sky1, col1)
+    assert scene.view_settings.look == "AgX - Medium High Contrast"
+    assert scene["cs2rig_auto_look"] is True
+    assert scene.view_settings.exposure == pytest.approx(-0.25)
+    assert scene["cs2rig_auto_exposure"] is True
+
+    # Removing first of two maps keeps look & exposure while second map remains.
+    scene.world = sky1
+    maps_mod.remove_map(scene, "de_mirage")
+    assert scene.view_settings.look == "AgX - Medium High Contrast"
+    assert scene.get("cs2rig_auto_look") is True
+
+    # Removing last map restores look="None" and exposure=0.0 cleanly.
+    maps_mod.remove_map(scene, "de_dust2")
+    assert scene.view_settings.look == "None"
+    assert "cs2rig_auto_look" not in scene
+    assert scene.view_settings.exposure == pytest.approx(0.0)
+    assert "cs2rig_auto_exposure" not in scene
+
+    # Custom user look is never overwritten or tagged.
+    scene.view_settings.look = "AgX - High Contrast"
+    maps_mod._apply_sky_exposure(scene, sky1, None)
+    assert scene.view_settings.look == "AgX - High Contrast"
+    assert "cs2rig_auto_look" not in scene
+
+
+def test_legacy_sky_runtime_indirect_split_injection_reset_and_zero_orphans(monkeypatch):
+    fake_bpy, scene, maps_mod, maplive_mod, build_mod = _load_runtime_maps_and_maplive(monkeypatch)
+    injected_calls = []
+
+    def _fake_inject(world, d_scale, g_scale):
+        assert world.library is None, "Must never mutate a library-linked World datablock!"
+        injected_calls.append((world.name, d_scale, g_scale))
+        world.node_tree.nodes.append(_FakeNode("CS2 Sky Indirect Mix", "MIX"))
+        world.node_tree.nodes.append(_FakeNode(build_mod.SKY_INDIRECT_NODE_NAME, "VECT_MATH"))
+        world[build_mod.SKY_DIFFUSE_SCALE_PROP] = float(d_scale)
+        return True
+
+    monkeypatch.setattr(build_mod, "_sky_exr_mean_luminance", lambda img: 3.5)
+    monkeypatch.setattr(build_mod, "_inject_sky_indirect_split", _fake_inject)
+
+    lib = type("Lib", (), {"filepath": "C:/cache/maps/de_mirage/de_mirage.blend"})()
+    col = _FakeCollection("de_mirage", library=lib, cs2rig_map="de_mirage")
+    scene.collection.children.link(col)
+    legacy_sky = _make_legacy_sky_world(fake_bpy.data.worlds, "de_mirage", library=lib, has_indirect=False)
+
+    # Adding sky for a pre-v0.11.0 cached map injects CS2 Sky Indirect Mix onto a local live copy.
+    assert maps_mod.add_sky(scene, "de_mirage", None, col, link=True, use_map=True) is True
+    assert scene.world is not legacy_sky
+    assert scene.world.library is None
+    assert scene.world.name == "CS2 Live Sky de_mirage"
+    assert scene.world.node_tree.nodes.get("CS2 Sky Indirect Mix") is not None
+    assert scene.world.node_tree.nodes.get(build_mod.SKY_INDIRECT_NODE_NAME) is not None
+    assert legacy_sky.node_tree.nodes.get("CS2 Sky Indirect Mix") is None  # library untouched!
+    assert maplive_mod.has_state(scene, "de_mirage") is False
+    assert build_mod.SKY_EXPOSURE_EV_PROP in scene.world
+    assert injected_calls and 0.04 <= injected_calls[0][1] <= 0.45
+
+    # maplive.reset() keeps indirect split active and leaks zero orphan live worlds.
+    maplive_mod.reset(scene, "de_mirage", col)
+    assert scene.world.name == "CS2 Live Sky de_mirage"
+    assert scene.world.node_tree.nodes.get("CS2 Sky Indirect Mix") is not None
+    assert maplive_mod.has_state(scene, "de_mirage") is False
+    live_worlds = [w for w in fake_bpy.data.worlds if w.name.startswith("CS2 Live Sky ")]
+    assert len(live_worlds) == 1
+
+    # maps.apply_map_sky() keeps indirect split active and leaks zero orphan live worlds.
+    assert maps_mod.apply_map_sky(scene, "de_mirage", None, col) is True
+    assert scene.world.name == "CS2 Live Sky de_mirage"
+    assert scene.world.node_tree.nodes.get("CS2 Sky Indirect Mix") is not None
+    assert len([w for w in fake_bpy.data.worlds if w.name.startswith("CS2 Live Sky ")]) == 1
+
+    # maps.remove_map() removes the live sky copy cleanly with ZERO orphan worlds.
+    maps_mod.remove_map(scene, "de_mirage")
+    assert scene.world is None
+    assert [w for w in fake_bpy.data.worlds if w.name.startswith("CS2 Live Sky ")] == []
+    assert scene.view_settings.look == "None"
+    assert "cs2rig_auto_look" not in scene
+

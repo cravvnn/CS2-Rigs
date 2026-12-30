@@ -593,26 +593,102 @@ def test_cuff_profile_fit_ignores_nan_rows_cleanly():
     assert gloves.cuff_profile_fit(arm, cuff) is None
 
 
-def test_cuff_profile_fit_never_inflates_and_preserves_double_wall_thickness():
-    # Off-center bare wrist (centroid at (+0.008, -0.005)) with watch outlier at r=5.2 cm.
+def test_cuff_profile_fit_tapers_slim_bell_collar_despite_inner_liner_fold():
+    # Off-center slim bare wrist (centroid at (+0.008, -0.005)) with watch outlier at r=5.2 cm.
     arm = [(t, u + 0.008, v - 0.005) for t, u, v in ellipse_points(24, 0.027, 0.023, 0.90)]
     arm += [(0.90, 0.008 + 0.052, -0.005), (0.90, 0.008 + 0.051, -0.002)]  # watch outlier
-    # Double-wall Moto cuff (inner 3.5 cm, outer 4.2 cm -> 7 mm wall) + tiny inner thumb-loop verts (0.4 cm).
-    inner = [(t, u + 0.008, v - 0.005) for t, u, v in ellipse_points(24, 0.035, 0.033, 0.89)]
-    outer = [(t, u + 0.008, v - 0.005) for t, u, v in ellipse_points(24, 0.042, 0.040, 0.89)]
+    # Sport-style cuff with inner crease fold (2.8 cm), mid wall (3.7 cm), and outer bell (4.5 cm)
+    # plus tiny thumb-loop vertices (0.4 cm).
+    crease = [(t, u + 0.008, v - 0.005) for t, u, v in ellipse_points(24, 0.028, 0.027, 0.91)]
+    mid = [(t, u + 0.008, v - 0.005) for t, u, v in ellipse_points(24, 0.037, 0.035, 0.90)]
+    outer = [(t, u + 0.008, v - 0.005) for t, u, v in ellipse_points(24, 0.045, 0.043, 0.90)]
     thumb_loop = [(0.90, 0.008 + 0.004, -0.005), (0.90, 0.008 - 0.004, -0.005)]
-    fit = gloves.cuff_profile_fit(arm, inner + outer + thumb_loop, clearance=0.0025)
+    fit = gloves.cuff_profile_fit(arm, crease + mid + outer + thumb_loop, clearance=0.0025)
     assert fit is not None
     assert fit.center == pytest.approx((0.008, -0.005), abs=5e-4)
-    # Strictly inward-only: scale <= 1.0 and delta <= 0.0 at every angle!
+    # Median cuff wall (~3.7 cm) vs slim wrist (~2.95 cm) -> tapers inward at every angle!
     for i in range(72):
         theta = -math.pi + 2.0 * math.pi * i / 72.0
-        assert fit.scale_at(theta) <= 1.0 + 1e-9
-        assert fit.delta_at(theta) <= 1e-9
-    # Inner wall moves snug to ~2.95 cm while outer wall moves by the exact same delta -> 7 mm wall preserved!
+        assert fit.scale_at(theta) < 0.92
+        assert fit.delta_at(theta) < -0.004
     d0 = fit.delta_at(0.0)
-    assert 0.035 + d0 == pytest.approx(0.027 + 0.0025, abs=1.5e-3)
-    assert (0.042 + d0) - (0.035 + d0) == pytest.approx(0.007, abs=1e-6)
+    assert 0.037 + d0 == pytest.approx(0.027 + 0.0025, abs=1.5e-3)
+    # Wall thickness between mid and outer is preserved by uniform per-angle delta.
+    assert (0.045 + d0) - (0.037 + d0) == pytest.approx(0.008, abs=1e-6)
+
+
+def test_cuff_profile_fit_expands_smoothly_for_muscular_bare_wrist_with_cap():
+    # Muscular bare wrist (4.1 x 3.5 cm, like Crasswater) inside a 3.5 cm rest cuff.
+    arm = ellipse_points(24, 0.041, 0.035, 0.91)
+    cuff = ellipse_points(24, 0.035, 0.035, 0.91)
+    fit = gloves.cuff_profile_fit(arm, cuff, clearance=0.0025)
+    assert fit is not None
+    # Wide axis expands smoothly over the muscular wrist, capped at MAX_CUFF_STRETCH (1.18).
+    assert 1.10 < fit.scale_at(0.0) <= gloves.MAX_CUFF_STRETCH + 1e-9
+    assert fit.delta_at(0.0) > 0.005
+    # Even a very thick bare wrist (4.35 cm, just under BARE_WRIST_MAX_RADIUS) never balloons past cap.
+    very_thick = ellipse_points(24, 0.0435, 0.043, 0.91)
+    tiny_cuff = ellipse_points(24, 0.030, 0.030, 0.91)
+    capped = gloves.cuff_profile_fit(very_thick, tiny_cuff, clearance=0.0025)
+    assert capped is not None
+    for i in range(36):
+        theta = -math.pi + 2.0 * math.pi * i / 36.0
+        assert capped.scale_at(theta) == pytest.approx(gloves.MAX_CUFF_STRETCH, abs=1e-6)
+
+
+def test_sleeved_cuff_bounds_never_touch_hand_past_wrist():
+    for t_end in (1.074, 1.095, 1.166):
+        g_full, g_fade, w_full, w_fade = gloves.sleeved_cuff_bounds(t_end)
+        assert g_full < g_fade <= 0.990
+        assert w_full < w_fade <= 1.000
+    # Shorter sleeve ending before 0.99 scales proportionally and stays strictly ordered.
+    g_full, g_fade, w_full, w_fade = gloves.sleeved_cuff_bounds(0.96)
+    assert g_full < g_fade == pytest.approx(0.955)
+    assert w_full < w_fade == pytest.approx(0.960)
+
+
+def test_accessory_overlap_and_interior_wrist_cap_classification():
+    # Darryl L bracelets end at t=0.894 before Sporty t_rim=0.906 -> do NOT block cuff fitting.
+    assert not gloves.accessory_overlaps_cuff_rim(0.747, 0.812, 0.906)
+    assert not gloves.accessory_overlaps_cuff_rim(0.802, 0.894, 0.906)
+    # Moto gauntlet (t_rim=0.843) genuinely overlaps Darryl L lower bracelet -> protected.
+    assert gloves.accessory_overlaps_cuff_rim(0.802, 0.894, 0.843)
+    # Darryl R gold watch (t=0.758..0.965) overlaps Sporty & Driver rims -> 100% protected.
+    assert gloves.accessory_overlaps_cuff_rim(0.758, 0.965, 0.906)
+    assert gloves.accessory_overlaps_cuff_rim(0.758, 0.965, 0.894)
+
+    # Frank wetsuit hem cap (t_min=0.967, r_med=31.8 mm, same wetsuit material) -> interior wrist cap.
+    assert gloves.is_interior_wrist_cap(0.967, [0.030, 0.0318, 0.0368], 0.906, shares_forearm_mat=True)
+    # Different material or protruding watch/bracelet -> NOT an interior wrist cap.
+    assert not gloves.is_interior_wrist_cap(0.967, [0.030, 0.0318, 0.0368], 0.906, shares_forearm_mat=False)
+    assert not gloves.is_interior_wrist_cap(0.758, [0.050, 0.053, 0.058], 0.906, shares_forearm_mat=True)
+    assert not gloves.is_interior_wrist_cap(0.802, [0.037, 0.040, 0.044], 0.906, shares_forearm_mat=True)
+    assert not gloves.is_interior_wrist_cap(0.967, [0.048, 0.052, 0.056], 0.906, shares_forearm_mat=True)
+
+
+def test_slice_arm_edges_at_t_recovers_full_ring_on_sparse_low_poly_forearm():
+    # Sparse 8-vertex arm tube whose quads jump straight from t=0.80 across t_rim=0.906 to t=0.98.
+    n = 8
+    angles = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+    t_vals = np.concatenate((np.full(n, 0.80), np.full(n, 0.98)))
+    u_vals = np.concatenate((0.038 * np.cos(angles), 0.032 * np.cos(angles)))
+    v_vals = np.concatenate((0.030 * np.sin(angles), 0.026 * np.sin(angles)))
+    edges = np.column_stack((np.arange(n, dtype=np.int32), np.arange(n, 2 * n, dtype=np.int32)))
+
+    hits = gloves.slice_arm_edges_at_t(edges, t_vals, u_vals, v_vals, 0.906)
+    assert len(hits) == n
+    expected_alpha = (0.906 - 0.80) / (0.98 - 0.80)
+    for idx, (i0, i1, alpha, ua, va) in enumerate(hits):
+        assert i0 == idx and i1 == idx + n
+        assert alpha == pytest.approx(expected_alpha, abs=1e-6)
+        exp_r_u = (0.038 * (1.0 - expected_alpha) + 0.032 * expected_alpha) * math.cos(angles[idx])
+        exp_r_v = (0.030 * (1.0 - expected_alpha) + 0.026 * expected_alpha) * math.sin(angles[idx])
+        assert ua == pytest.approx(exp_r_u, abs=1e-6)
+        assert va == pytest.approx(exp_r_v, abs=1e-6)
+    # Resulting slice passes filter_bare_wrist_points with centered centroid.
+    flt = gloves.filter_bare_wrist_points([(0.906, ua, va) for _i0, _i1, _a, ua, va in hits])
+    assert flt is not None
+    assert flt[1] == pytest.approx((0.0, 0.0), abs=1e-5)
 
 
 def test_filter_bare_wrist_points_rejects_thick_sleeves_and_keeps_watch_wrists():
@@ -679,7 +755,7 @@ def test_classify_wrist_island_separates_bare_arms_accessories_and_sleeves():
     assert gloves.classify_wrist_island(0.72, 1.04, [0.054, 0.056, 0.060]) == "sleeve"
 
 
-def test_interior_tuck_shifts_never_pinch_visible_forearm_or_safe_interior():
+def test_interior_tuck_shifts_never_pinch_visible_forearm_and_tuck_short_stubs():
     # Slanted cuff: rim at t=0.86 on one side (+u) and t=0.92 on the opposite side (-u), radius 0.038 m.
     angles = np.linspace(-math.pi, math.pi, 48, endpoint=False)
     glove_t, glove_u, glove_v = [], [], []
@@ -690,18 +766,36 @@ def test_interior_tuck_shifts_never_pinch_visible_forearm_or_safe_interior():
             glove_u.append(0.038 * math.cos(a))
             glove_v.append(0.038 * math.sin(a))
 
-    # Visible bare forearm (t <= local_rim + margin) at r=0.037 -> MUST get 0.0 shift (no pencil wrist!).
-    # Safe deep interior (t=1.02, r=0.030 <= 0.038 - 0.004) -> MUST get 0.0 shift!
-    # Protruding deep interior (t=1.02, r=0.037 > 0.034) -> gently tucked inside r_wall - clearance, >= 0.72*r!
-    body_t = np.array([0.85, 0.89, 0.92, 0.95, 1.02, 1.02], dtype=np.float64)
+    # Visible bare forearm (t <= local_rim + 0.006) at r=0.037 -> MUST get 0.0 shift (no pencil wrist!).
+    # Safe deep interior (t=1.02, r=0.030 <= 0.038 - 0.0045) -> MUST get 0.0 shift!
+    # Protruding deep interior (t=1.02, r=0.037 > 0.0335) -> gently tucked inside r_wall - clearance, >= 0.72*r!
+    body_t = np.array([0.85, 0.865, 0.92, 0.925, 1.02, 1.02], dtype=np.float64)
     body_u = np.array([0.037, 0.037, -0.037, -0.037, 0.030, 0.037], dtype=np.float64)
     body_v = np.zeros(6, dtype=np.float64)
 
     shifts = gloves.interior_tuck_shifts(body_t, body_u, body_v, glove_t, glove_u, glove_v)
     assert shifts[0] == 0.0  # outside cuff (+u, rim=0.86)
-    assert shifts[1] == 0.0  # within collar margin (+u, 0.89 < 0.86 + 0.035)
+    assert shifts[1] == 0.0  # within tight collar margin (+u, 0.865 < 0.86 + 0.006)
     assert shifts[2] == 0.0  # at slanted rim (-u, rim=0.92)
-    assert shifts[3] == 0.0  # within slanted collar margin (-u, 0.95 < 0.92 + 0.035)
+    assert shifts[3] == 0.0  # within slanted collar margin (-u, 0.925 < 0.92 + 0.006)
     assert shifts[4] == 0.0  # deep interior already well inside glove wall
-    assert shifts[5] < -0.001  # protruding deep interior gently nudged inside
+    assert shifts[5] < -0.002  # protruding deep interior nudged inside inner wall - 4.5 mm
     assert 0.037 + shifts[5] >= 0.037 * gloves.TUCK_MIN_RADIUS_RATIO - 1e-6
+
+    # Short muscular forearm stub ending at t=0.95 inside a straight cuff (t_rim=0.906, r=0.040):
+    # adaptive ramp reaches 100% full containment well before t=0.95 while t<=0.912 stays 0.0!
+    flat_gt, flat_gu, flat_gv = [], [], []
+    for a in angles:
+        for dt in np.linspace(0.0, 0.10, 8):
+            flat_gt.append(0.906 + dt)
+            flat_gu.append(0.040 * math.cos(a))
+            flat_gv.append(0.040 * math.sin(a))
+    stub_t = np.array([0.900, 0.910, 0.945, 0.950], dtype=np.float64)
+    stub_u = np.full(4, 0.041, dtype=np.float64)
+    stub_v = np.zeros(4, dtype=np.float64)
+    stub_shifts = gloves.interior_tuck_shifts(stub_t, stub_u, stub_v, flat_gt, flat_gu, flat_gv)
+    assert stub_shifts[0] == 0.0
+    assert stub_shifts[1] == 0.0
+    # Full containment at t=0.945..0.950 -> shifted all the way down to r_wall - 0.0045 = 0.0355 m.
+    assert 0.041 + stub_shifts[2] == pytest.approx(0.040 - gloves.TUCK_WALL_CLEARANCE, abs=5e-4)
+    assert 0.041 + stub_shifts[3] == pytest.approx(0.040 - gloves.TUCK_WALL_CLEARANCE, abs=5e-4)

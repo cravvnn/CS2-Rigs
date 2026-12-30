@@ -12,12 +12,15 @@ from __future__ import annotations
 import math
 import uuid
 
+from pathlib import Path
+
 import bpy
 import numpy as np
 from mathutils import Euler, Matrix, Vector
 
 from . import importer
 from .core import eyes as eyes_core
+from .core import finish as finish_mod
 from .core import props as props_mod
 from .core import targets
 from .session import Session, WEAPON_RIG_CLIP
@@ -28,6 +31,7 @@ PROP_KEY_PROP = props_mod.PROP_KEY_PROP
 PROP_STATE_PROP = props_mod.PROP_STATE_PROP
 PROP_ROOT_PROP = props_mod.PROP_ROOT_PROP
 PROP_LED_PROP = props_mod.PROP_LED_PROP
+CHICKEN_SKIN_PROP = props_mod.CHICKEN_SKIN_PROP
 
 C4_DISPLAY_MATERIAL = "weapon_c4_digits"
 C4_CODE_PROP = "cs2rig_c4_code"
@@ -168,6 +172,22 @@ def available_props(session: Session) -> list[props_mod.Prop]:
         session.cache.props_file,
         session.entries,
     )
+
+
+def available_chicken_skins(session: Session) -> list[props_mod.ChickenSkin]:
+    """Every CS2 chicken skin material in the installed game, cached alongside props."""
+    return props_mod.load_or_build_chicken_skins(
+        session.converter,
+        session.install.main_package,
+        session.cache.props_file,
+        session.entries,
+    )
+
+
+def chicken_skin_key(target) -> str:
+    """The applied CS2 chicken skin key on a chicken prop root, or '' for default."""
+    root = prop_root(target)
+    return str(root.get(CHICKEN_SKIN_PROP, "") or "") if root is not None else ""
 
 
 def _export(session: Session, prop: props_mod.Prop):
@@ -1023,17 +1043,272 @@ def _apply_detail_layers(session: Session, objects) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# chicken skins (materials/models/chicken/*.vmat_c)
+# --------------------------------------------------------------------------- #
+def _is_default_vtex(path: str) -> bool:
+    low = path.replace("\\", "/").strip().lower()
+    return not low or "/default/default_" in low or low.startswith("materials/default/")
+
+
+def _compile_vtex(path: str) -> str:
+    norm = path.replace("\\", "/").strip().lstrip("/")
+    return norm if norm.endswith("_c") else norm + "_c"
+
+
+def _load_packed_image(png_path: Path, *, colorspace: str = "sRGB", unique_name: str = "") -> bpy.types.Image:
+    image = bpy.data.images.load(str(png_path), check_existing=False)
+    if unique_name:
+        image.name = unique_name
+    try:
+        image.colorspace_settings.name = colorspace
+    except (TypeError, ValueError):
+        pass
+    if colorspace == "sRGB":
+        image.alpha_mode = "CHANNEL_PACKED"
+    if image.packed_file is None:
+        try:
+            image.pack()
+        except RuntimeError:
+            pass
+    return image
+
+
+def _read_skin_material_values(session: Session, material_path: str) -> dict:
+    try:
+        return session.material(material_path)
+    except Exception:
+        compiled = material_path.replace("\\", "/").lstrip("/")
+        if not compiled.endswith("_c"):
+            compiled += "_c"
+        dump = finish_mod.split_dump(session.converter.dump(session.install.main_package, compiled))
+        key = compiled.removesuffix("_c")
+        if key in dump:
+            return finish_mod.material_values(dump[key])
+        return finish_mod.material_values(next(iter(dump.values()))) if dump else {}
+
+
+def _export_skin_texture(session: Session, vtex_path: str, skin_dir: Path) -> Path | None:
+    if not isinstance(vtex_path, str) or _is_default_vtex(vtex_path):
+        return None
+    compiled = _compile_vtex(vtex_path)
+    try:
+        return session.converter.export_texture(session.install.main_package, compiled, skin_dir, ".png")
+    except Exception:
+        return None
+
+
+def _strip_detail_layer(tree: bpy.types.NodeTree, shader: bpy.types.Node) -> None:
+    """Remove any previously wired `cs2rig_detail_layer` nodes and restore direct Base Color."""
+    detail_nodes = [node for node in tree.nodes if node.get("cs2rig_detail_layer")]
+    if not detail_nodes:
+        return
+    base_input = shader.inputs.get("Base Color")
+    mix_node = next((node for node in detail_nodes if node.type == "MIX"), None)
+    upstream_socket = None
+    if mix_node is not None and len(mix_node.inputs) > 6 and mix_node.inputs[6].is_linked:
+        upstream_socket = mix_node.inputs[6].links[0].from_socket
+    for node in detail_nodes:
+        tree.nodes.remove(node)
+    if base_input is not None and upstream_socket is not None:
+        tree.links.new(upstream_socket, base_input)
+
+
+def _attach_detail_layer_from_png(
+    tree: bpy.types.NodeTree,
+    shader: bpy.types.Node,
+    layer: props_mod.DetailLayer,
+    detail_png: Path,
+    skin_key: str,
+) -> bool:
+    base_input = shader.inputs.get("Base Color")
+    if base_input is None:
+        return False
+    base_socket = base_input.links[0].from_socket if base_input.is_linked else None
+    x, y = shader.location.x, shader.location.y
+    uv = tree.nodes.new("ShaderNodeTexCoord")
+    uv.location = (x - 920, y + 340)
+    mapping = tree.nodes.new("ShaderNodeVectorMath")
+    mapping.operation = "MULTIPLY_ADD"
+    mapping.location = (x - 720, y + 340)
+    mapping.inputs[1].default_value = (layer.scale[0], layer.scale[1], 1.0)
+    mapping.inputs[2].default_value = (layer.location[0], layer.location[1], 0.0)
+    detail = tree.nodes.new("ShaderNodeTexImage")
+    detail.location = (x - 460, y + 340)
+    detail.image = _load_packed_image(detail_png, colorspace="sRGB", unique_name=f"{skin_key}_detail")
+    detail.extension = "REPEAT"
+    mix = tree.nodes.new("ShaderNodeMix")
+    mix.data_type = "RGBA"
+    mix.blend_type = "MULTIPLY"
+    mix.clamp_result = True
+    mix.location = (x - 180, y + 320)
+    mix.label = "Detail"
+    mix.inputs[0].default_value = layer.blend
+    tree.links.new(uv.outputs["UV"], mapping.inputs[0])
+    tree.links.new(mapping.outputs["Vector"], detail.inputs["Vector"])
+    if base_socket is not None:
+        tree.links.new(base_socket, mix.inputs[6])
+    else:
+        mix.inputs[6].default_value = tuple(base_input.default_value)
+    tree.links.new(detail.outputs["Color"], mix.inputs[7])
+    tree.links.new(mix.outputs[2], base_input)
+    for node in (uv, mapping, detail, mix):
+        node["cs2rig_detail_layer"] = True
+    return True
+
+
+def _find_image_node_for_socket(socket) -> bpy.types.Node | None:
+    if socket is None or not socket.is_linked:
+        return None
+    visited: set[int] = set()
+    stack = [socket.links[0].from_node]
+    while stack:
+        node = stack.pop()
+        if id(node) in visited:
+            continue
+        visited.add(id(node))
+        if node.type == "TEX_IMAGE":
+            return node
+        for inp in node.inputs:
+            if inp.is_linked:
+                stack.append(inp.links[0].from_node)
+    return None
+
+
+def _is_orm_node(node: bpy.types.Node, shader: bpy.types.Node) -> bool:
+    """True when `node` feeds Metallic or Roughness (channel-packed glTF ORM image)."""
+    for sock_name in ("Metallic", "Roughness"):
+        if _find_image_node_for_socket(shader.inputs.get(sock_name)) is node:
+            return True
+    return False
+
+
+def apply_chicken_skin(
+    session: Session,
+    root: bpy.types.Object,
+    skin: props_mod.ChickenSkin,
+) -> bool:
+    """Apply a CS2 chicken skin `.vmat_c` onto an imported chicken prop using a unique material copy."""
+    if root is None or skin is None:
+        return False
+    values = _read_skin_material_values(session, skin.material_path)
+    color_vtex = values.get("g_tColor")
+    if not isinstance(color_vtex, str) or not color_vtex.strip():
+        raise RuntimeError(f"Chicken skin '{skin.label}' has no g_tColor texture in {skin.material_path}.")
+
+    skin_dir = session.cache.version_dir / "chicken_skins" / skin.key
+    color_png = _export_skin_texture(session, color_vtex, skin_dir)
+    if color_png is None or not color_png.is_file():
+        raise RuntimeError(f"Could not export base color texture for chicken skin '{skin.label}'.")
+
+    normal_png = _export_skin_texture(session, values.get("g_tNormal", ""), skin_dir)
+    ao_png = _export_skin_texture(session, values.get("g_tAmbientOcclusion", ""), skin_dir)
+    detail = props_mod.detail_layer(values)
+    detail_png = _export_skin_texture(session, detail.texture, skin_dir) if (detail is not None and detail.blend > 0.0) else None
+
+    meshes = [obj for obj in [root, *root.children_recursive] if obj.type == "MESH"]
+    copied: dict[int, bpy.types.Material] = {}
+    applied = False
+
+    for obj in meshes:
+        for slot in obj.material_slots:
+            orig = slot.material
+            if orig is None:
+                continue
+            if id(orig) in copied:
+                slot.material = copied[id(orig)]
+                continue
+            mat = orig.copy()
+            mat.name = f"{skin.key}"
+            copied[id(orig)] = mat
+            slot.material = mat
+            if mat.node_tree is None:
+                continue
+            tree = mat.node_tree
+            shader = next((node for node in tree.nodes if node.type == "BSDF_PRINCIPLED"), None)
+            if shader is None:
+                continue
+            _strip_detail_layer(tree, shader)
+
+            # Update Base Color texture node (creating one if missing).
+            base_input = shader.inputs.get("Base Color")
+            base_node = _find_image_node_for_socket(base_input)
+            if base_node is None:
+                base_node = next(
+                    (n for n in tree.nodes if n.type == "TEX_IMAGE" and n.label.upper() == "BASE COLOR"),
+                    None,
+                )
+            if base_node is None:
+                base_node = tree.nodes.new("ShaderNodeTexImage")
+                base_node.label = "BASE COLOR"
+                base_node.location = (shader.location.x - 420, shader.location.y + 220)
+            base_node.image = _load_packed_image(color_png, colorspace="sRGB", unique_name=f"{skin.key}_color")
+            if base_input is not None:
+                tree.links.new(base_node.outputs["Color"], base_input)
+
+            # Update Normal Map texture node when present.
+            if normal_png is not None and normal_png.is_file():
+                norm_node = _find_image_node_for_socket(shader.inputs.get("Normal"))
+                if norm_node is None:
+                    norm_node = next(
+                        (n for n in tree.nodes if n.type == "TEX_IMAGE" and n.label.upper() == "NORMAL MAP"),
+                        None,
+                    )
+                if norm_node is not None:
+                    norm_node.image = _load_packed_image(normal_png, colorspace="Non-Color", unique_name=f"{skin.key}_normal")
+
+            # Update standalone AO texture node only when not shared with Metallic/Roughness ORM.
+            if ao_png is not None and ao_png.is_file():
+                ao_node = next(
+                    (
+                        n
+                        for n in tree.nodes
+                        if n.type == "TEX_IMAGE"
+                        and n.label.upper() == "OCCLUSION"
+                        and not _is_orm_node(n, shader)
+                    ),
+                    None,
+                )
+                if ao_node is not None:
+                    ao_node.image = _load_packed_image(ao_png, colorspace="Non-Color", unique_name=f"{skin.key}_ao")
+
+            if detail is not None and detail.blend > 0.0 and detail_png is not None and detail_png.is_file():
+                _attach_detail_layer_from_png(tree, shader, detail, detail_png, skin.key)
+            elif props_mod.DETAIL_TEXTURE not in values:
+                # Some CS2 chicken skin .vmat files omit g_tDetail entirely; keep the breed's default face atlas.
+                _apply_detail_layer(session, mat)
+
+            applied = True
+
+    if applied:
+        root[CHICKEN_SKIN_PROP] = skin.key
+        state = prop_state(root)
+        if state is not None:
+            root[PROP_STATE_PROP] = props_mod.serialize_state(
+                props_mod.PropState(key=state.key, label=skin.label, model=state.model, code=state.code)
+            )
+    return applied
+
+
+# --------------------------------------------------------------------------- #
 # import
 # --------------------------------------------------------------------------- #
-def import_prop(context: bpy.types.Context, session: Session, prop_key: str) -> bpy.types.Object:
+def import_prop(
+    context: bpy.types.Context,
+    session: Session,
+    prop_key: str,
+    *,
+    skin: props_mod.ChickenSkin | None = None,
+) -> bpy.types.Object:
     """Bring one CS2 utility model into the scene, upright, on the floor, in its own collection."""
     prop = next((item for item in available_props(session) if item.key == prop_key), None)
     if prop is None:
         raise RuntimeError(f"The game files do not hold the {prop_key} model.")
     agent = targets.find_agent_armature(context.active_object, context.selected_objects, context.scene.objects)
     glb = _export(session, prop)
-    objects, root, collection = _import_group(context, glb, prop.label)
-    _apply_detail_layers(session, objects)
+    label = skin.label if skin is not None else prop.label
+    objects, root, collection = _import_group(context, glb, label)
+    if skin is None:
+        _apply_detail_layers(session, objects)
     meshes = [obj for obj in objects if obj.type == "MESH"]
     _hide_unwanted(meshes)
     for obj in meshes:
@@ -1042,7 +1317,7 @@ def import_prop(context: bpy.types.Context, session: Session, prop_key: str) -> 
         obj[ROLE_PROP] = PROP_ROLE
         obj[PROP_KEY_PROP] = prop.key
         obj[targets.BODY_KIND_PROP] = targets.weapon_body_kind(part)
-    root.name = f"{prop.key}.prop"
+    root.name = f"{skin.key}.prop" if skin is not None else f"{prop.key}.prop"
     root[ROLE_PROP] = PROP_ROLE
     root[PROP_KEY_PROP] = prop.key
     root[PROP_ROOT_PROP] = True
@@ -1053,6 +1328,8 @@ def import_prop(context: bpy.types.Context, session: Session, prop_key: str) -> 
 
     state = props_mod.state_for(prop)
     root[PROP_STATE_PROP] = props_mod.serialize_state(state)
+    if skin is not None:
+        apply_chicken_skin(session, root, skin)
     if prop.is_c4:
         _build_c4_led(context, root, prop.key, state.code)
 

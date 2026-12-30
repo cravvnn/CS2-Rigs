@@ -1633,9 +1633,18 @@ def _sync_n_panel(context: bpy.types.Context) -> None:
         pass
 
 
-def _finish_slot_pick(context: bpy.types.Context, b: AssetBrowser, default_slot_id: str) -> None:
-    """Refresh scene state and auto-return to Loadout when picking for a Loadout slot."""
-    if b.return_to_loadout:
+def _finish_slot_pick(
+    context: bpy.types.Context,
+    b: AssetBrowser,
+    default_slot_id: str,
+    *,
+    always_return_if_rig: bool = True,
+) -> None:
+    """Refresh scene state and auto-return to Loadout after equipping into a rig or Loadout slot."""
+    should_return = bool(b.return_to_loadout) or (
+        always_return_if_rig and importer.find_character_rig(context) is not None
+    )
+    if should_return:
         slot_id = b.return_slot_id or default_slot_id
         b.return_to_loadout = False
         b.return_slot_id = ""
@@ -1708,13 +1717,9 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
             if wm is not None and bool(getattr(wm, "cs2rig_auto_rig", True)):
                 rig_mod.build(armature)
             b.message = f"Imported agent: {item.title}"
-            b.return_to_loadout = False
-            b.return_slot_id = ""
-            b.loadout_mode = "active"
-            b.switch_tab(ab.TAB_LOADOUT, reset_query=True)
-            b.refresh_scene_state(context)
-            b.selected_slot = 0
-            _sync_n_panel(context)
+            b.return_to_loadout = True
+            b.return_slot_id = "agent"
+            _finish_slot_pick(context, b, "agent", always_return_if_rig=True)
             return True
 
         if b.tab == ab.TAB_WEAPONS:
@@ -1788,8 +1793,7 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
             )
             stickers.apply_stickers_batch(sess, target, updated, replace_all=True)
             b.message = f"Applied {item.title} to sticker slot {next_slot + 1}"
-            b.refresh_scene_state(context)
-            _sync_n_panel(context)
+            _finish_slot_pick(context, b, "held", always_return_if_rig=False)
             return True
 
         if b.tab == ab.TAB_CHARMS:
@@ -1804,8 +1808,7 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
             pattern_val = attachments_core.clamp_pattern(int(b.seed))
             attachments.attach_charm(sess, context, target, charm, pattern=pattern_val)
             b.message = f"Attached charm: {item.title} (pattern {pattern_val})"
-            b.refresh_scene_state(context)
-            _sync_n_panel(context)
+            _finish_slot_pick(context, b, "held")
             return True
 
         return False
@@ -2040,10 +2043,11 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
         close_browser()
         clip_browser.close_browser()
         studio_browser.close_browser()
-        from . import map_radar, prop_browser, vfx_browser
+        from . import map_browser, map_radar, prop_browser, vfx_browser
 
         vfx_browser.close_browser()
         prop_browser.close_browser()
+        map_browser.close_browser()
         map_radar._finish_active()
 
         try:

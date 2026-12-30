@@ -25,11 +25,14 @@ args = sys.argv[sys.argv.index("--") + 1:]
 out_dir = Path(args[0])
 wear = float(args[1]) if len(args) > 1 else 0.15
 agent_keys = args[2].split(",") if len(args) > 2 else [
-    "ctm_sas/ctm_sas_variantg",
-    "tm_professional/tm_professional_varh",
+    "tm_professional/tm_professional_varj",
+    "tm_jungle_raider/tm_jungle_raider_variantb",
+    "ctm_diver/ctm_diver_variantb",
     "tm_professional/tm_professional_varf",
+    "tm_professional/tm_professional_varh",
+    "ctm_sas/ctm_sas_variantg",
 ]
-kit_names = args[3].split(",") if len(args) > 3 else ["sporty_slingshot", "slick_snakeskin_white", "glove_sport_flames_orange"]
+kit_names = args[3].split(",") if len(args) > 3 else ["sporty_purple", "glove_driver_brocade_crane_red", "sporty_light_blue"]
 out_dir.mkdir(parents=True, exist_ok=True)
 SIZE = 512
 
