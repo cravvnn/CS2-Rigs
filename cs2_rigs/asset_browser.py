@@ -14,6 +14,7 @@ stickers, charms, presets, and `CS2L1:` shareable loadout codes).
 from __future__ import annotations
 
 import atexit
+import math
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -56,33 +57,125 @@ _ICON_CACHE_MAX = 160
 _PREFETCH_CARDS = 12
 _TIMER_INTERVAL = 0.15
 
+def _rgba(hex_code: str, alpha: float = 1.0) -> tuple[float, float, float, float]:
+    h = hex_code.lstrip("#")
+    return (int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0, alpha)
+
+
 COLORS = dict(clip_browser.COLORS)
 COLORS.update(
     {
+        "shade": (0.0, 0.0, 0.0, 0.62),
+        "panel": _rgba("090b0f"),
+        "panel-border": _rgba("232836"),
+        "header": _rgba("0d1016"),
+        "pane": _rgba("0c0e13"),
+        "pane-border": _rgba("1b1f2a"),
+        "rule": _rgba("1c212c"),
+        "field": _rgba("090b0f"),
+        "field-border": _rgba("252b3a"),
+        "hover": _rgba("181d28"),
+        "selected": _rgba("171d2a"),
+        "bar": _rgba("313847"),
+        "bar-hot": _rgba("4c566b"),
+        "text": _rgba("eef1f6"),
+        "dim": _rgba("919bad"),
+        "faint": _rgba("5e677a"),
+        "accent": _rgba("e88d2a"),
+        "accent-hot": _rgba("f4a040"),
+        "accent-dark-text": _rgba("090b0f"),
         "stage": STAGE_BG,
-        "card-bg": (0.05, 0.05, 0.06, 1.0),
-        "card-hover": (0.11, 0.12, 0.15, 1.0),
-        "card-sel": (0.13, 0.21, 0.36, 1.0),
-        "tab-bg": (0.14, 0.14, 0.16, 1.0),
-        "tab-hot": (0.21, 0.22, 0.26, 1.0),
-        "tab-active": (0.21, 0.34, 0.58, 1.0),
-        "btn": (0.20, 0.32, 0.54, 1.0),
-        "btn-hot": (0.28, 0.44, 0.72, 1.0),
-        "btn-sec": (0.20, 0.20, 0.22, 1.0),
-        "btn-sec-hot": (0.28, 0.29, 0.33, 1.0),
-        "btn-hold": (0.20, 0.46, 0.34, 1.0),
-        "btn-hold-hot": (0.26, 0.58, 0.42, 1.0),
-        "toggle-on": (0.23, 0.44, 0.72, 1.0),
-        "toggle-off": (0.16, 0.16, 0.18, 1.0),
-        "slider-bg": (0.11, 0.11, 0.13, 1.0),
-        "slider-fill": (0.26, 0.46, 0.76, 1.0),
-        "slot-held": (0.18, 0.36, 0.28, 1.0),
+        "stage-border": _rgba("1a1f2b"),
+        "card-bg": _rgba("12151d"),
+        "card-border": _rgba("1f2533"),
+        "card-hover": _rgba("181d28"),
+        "card-hover-border": _rgba("333d52"),
+        "card-sel": _rgba("171c27"),
+        "card-sel-border": _rgba("e88d2a"),
+        "slot-empty-bg": _rgba("0f1218"),
+        "slot-empty-border": _rgba("1d2330"),
+        "slot-empty-hover": _rgba("161b26"),
+        "slot-well-empty": _rgba("141822"),
+        "slot-well-border": _rgba("242b3b"),
+        "tab-bg": _rgba("13161f"),
+        "tab-border": _rgba("222735"),
+        "tab-hot": _rgba("1c212f"),
+        "tab-active": _rgba("e88d2a"),
+        "btn": _rgba("e88d2a"),
+        "btn-hot": _rgba("f4a040"),
+        "btn-sec": _rgba("161a24"),
+        "btn-sec-border": _rgba("2a3142"),
+        "btn-sec-hot": _rgba("202636"),
+        "btn-hold": _rgba("1a6345"),
+        "btn-hold-border": _rgba("2a9066"),
+        "btn-hold-hot": _rgba("237e58"),
+        "toggle-on": _rgba("e88d2a"),
+        "toggle-off": _rgba("151922"),
+        "toggle-border": _rgba("262d3d"),
+        "slider-bg": _rgba("131720"),
+        "slider-border": _rgba("242b3b"),
+        "slider-fill": _rgba("274470"),
+        "slot-held": _rgba("18543c"),
     }
 )
 
 
 def _baseline(r: ab.Rect, size: float) -> float:
     return r.y + (r.h - size * 0.72) / 2
+
+
+def _draw_bordered_rect(
+    p: clip_browser.Painter,
+    r: ab.Rect,
+    fill,
+    border,
+    radius: float,
+    thickness: float = 1.0,
+) -> None:
+    """Draw a rounded rectangle with a crisp 1px hairline border."""
+    if r.w <= 0 or r.h <= 0:
+        return
+    t = max(1.0, thickness)
+    p.rect(r, border, radius)
+    p.rect(r.inset(t), fill, max(0.0, radius - t))
+
+
+def _draw_soft_shadow(p: clip_browser.Painter, r: ab.Rect, s: float, radius: float) -> None:
+    """Draw a clean multi-ring feathered drop shadow behind the floating obsidian modal."""
+    for spread, dy, alpha in ((14.0, 5.0, 0.08), (8.0, 3.0, 0.13), (3.5, 1.5, 0.19)):
+        sp = spread * s
+        oy = dy * s
+        p.rect(
+            ab.Rect(r.x - sp, r.y - sp - oy, r.w + 2.0 * sp, r.h + 2.0 * sp),
+            (0.0, 0.0, 0.0, alpha),
+            radius + sp * 0.55,
+        )
+
+
+def _draw_radial_glow(
+    p: clip_browser.Painter,
+    r: ab.Rect,
+    rgb: tuple[float, float, float],
+    *,
+    alpha: float = 0.13,
+    radius_frac: float = 0.50,
+) -> None:
+    """Draw a subtle radial spotlight glow behind an icon on a dark preview stage."""
+    if r.w <= 2 or r.h <= 2 or alpha <= 0.0:
+        return
+    cx = r.x + r.w * 0.5
+    cy = r.y + r.h * 0.5
+    rx = r.w * radius_frac
+    ry = r.h * radius_frac
+    center_col = (rgb[0], rgb[1], rgb[2], alpha)
+    edge_col = (rgb[0], rgb[1], rgb[2], 0.0)
+    steps = 20
+    prev = (cx + rx, cy)
+    for i in range(1, steps + 1):
+        ang = (2.0 * math.pi * i) / steps
+        curr = (cx + rx * math.cos(ang), cy + ry * math.sin(ang))
+        p._tri((cx, cy), prev, curr, center_col, edge_col, edge_col)
+        prev = curr
 
 
 def _draw_icon_fitted(r: ab.Rect, texture, *, pad: float = 4.0) -> None:
@@ -162,28 +255,42 @@ def inspect_scene_loadout(
     # 1. Agent slot
     if rig is not None:
         agent_key = str(rig.get(importer.AGENT_KEY_PROP, "") or "")
+        if not agent_key and "." in rig.name:
+            # Recover agent stem from names like `ctm_gendarmerie_variantc.fp_skeleton`.
+            stem = rig.name.split(".", 1)[0]
+            if sess is not None:
+                for cand in sess.agents_list():
+                    ckey = str(getattr(cand, "key", "") or "")
+                    if ckey.endswith(f"/{stem}") or ckey == stem:
+                        agent_key = ckey
+                        break
+            if not agent_key:
+                agent_key = stem
+        agent_obj = sess.agent_by_key(agent_key) if (sess is not None and agent_key) else None
+        side = agent_obj.side if agent_obj is not None else ("CT" if "ctm_" in agent_key.lower() else ("T" if "tm_" in agent_key.lower() else ""))
+        faction = agent_obj.faction if agent_obj is not None else ""
+        resolved_icon = icon_index.agent_icon(agent_key, faction) if agent_key else ""
         if importer.is_viewmodel_arms(rig):
+            fp_name = agent_obj.name.split(" | ", 1)[0] if (agent_obj and agent_obj.name) else agent_key.rsplit("/", 1)[-1]
             agent_slot = ab.LoadoutSlot(
                 slot_id="agent",
-                label="AGENT / RIG",
+                label="AGENT / FIRST-PERSON",
                 title="First-Person Arms",
-                subtitle=rig.name,
-                item_key="viewmodel_arms",
-                accent_rgb=ab.CT_RGB,
+                subtitle=fp_name or rig.name,
+                item_key=agent_key or "viewmodel_arms",
+                icon_vtex=resolved_icon,
+                accent_rgb=ab.CT_RGB if side == "CT" else (ab.T_RGB if side == "T" else ab.CT_RGB),
                 occupied=True,
             )
         else:
-            agent_obj = sess.agent_by_key(agent_key) if (sess is not None and agent_key) else None
             title = (agent_obj.name if agent_obj and agent_obj.name else agent_key or rig.name)
-            side = agent_obj.side if agent_obj is not None else ""
-            faction = agent_obj.faction if agent_obj is not None else ""
             agent_slot = ab.LoadoutSlot(
                 slot_id="agent",
                 label="AGENT",
                 title=title.split(" | ", 1)[0],
                 subtitle=title.split(" | ", 1)[1] if " | " in title else (faction or rig.name),
                 item_key=agent_key,
-                icon_vtex=icon_index.agent_icon(agent_key, faction),
+                icon_vtex=resolved_icon,
                 accent_rgb=ab.CT_RGB if side == "CT" else (ab.T_RGB if side == "T" else ab.DEFAULT_ACCENT_RGB),
                 occupied=True,
             )
@@ -353,7 +460,7 @@ def inspect_scene_loadout(
         gear_occ = True
     else:
         gear_title = "Defuse Kit / C4"
-        gear_sub = "Click Hold to equip C4 (T) or Defuser (CT)"
+        gear_sub = "Equip C4 (T) or Defuser (CT)"
         gear_vtex = icon_index.weapon_icon("c4")
         gear_occ = False
 
@@ -589,7 +696,7 @@ class AssetBrowser:
     icon_dir: Path | None = None
     worker: econ_icons.EconIconWorker | None = None
     sess: session.Session | None = None
-    tab: str = ab.TAB_LOADOUT
+    tab: str = ab.TAB_AGENTS
     category: str = ab.ALL_CATEGORY
     loadout_mode: str = "active"  # "active" | "presets"
     skins_mode: bool = False
@@ -615,7 +722,7 @@ class AssetBrowser:
 
     def __post_init__(self) -> None:
         if self.tab not in ab.TABS:
-            self.tab = ab.TAB_LOADOUT
+            self.tab = ab.TAB_AGENTS
         self.categories: list[ab.CategoryNode] = []
         self.counts: dict[str, int] = {}
         self.visible: list[ab.AssetItem] = []
@@ -628,8 +735,14 @@ class AssetBrowser:
         target = importer.find_weapon_target(context)
         self.active_weapon_key = importer.weapon_key(target) if target is not None else ""
         self.refresh_presets()
-        if self.tab == ab.TAB_LOADOUT and self.loadout_mode == "presets":
-            self.refilter()
+        if self.tab == ab.TAB_LOADOUT:
+            self.counts["active"] = sum(1 for s in self.loadout_slots if s.occupied)
+            self.counts["presets"] = len(self.preset_items)
+            if self.loadout_mode == "presets":
+                self.refilter()
+            elif self.selected_slot < 0 or self.selected_slot >= len(self.loadout_slots):
+                occ_idx = next((i for i, s in enumerate(self.loadout_slots) if s.occupied), 0)
+                self.selected_slot = occ_idx if self.loadout_slots else -1
 
     def refresh_presets(self) -> None:
         """Reload saved presets into showcase cards for the Loadout > Saved Presets view."""
@@ -704,7 +817,8 @@ class AssetBrowser:
         if tab == ab.TAB_LOADOUT and self.loadout_mode == "active":
             self.shown = None
             if self.loadout_slots:
-                self.selected_slot = 2 if len(self.loadout_slots) > 2 else 0
+                occ_idx = next((i for i, s in enumerate(self.loadout_slots) if s.occupied), 0)
+                self.selected_slot = occ_idx
         elif self.visible:
             self.shown = self.visible[0]
         else:
@@ -746,15 +860,23 @@ class AssetBrowser:
         kind = self.shown.payload.get("kind", "")
         return kind in ("skin", "glove", "sticker", "charm")
 
+    def show_gen_button(self) -> bool:
+        """Hide redundant clipboard paste button on Loadout active board (already in top toolbar)."""
+        return not (self.tab == ab.TAB_LOADOUT and self.loadout_mode == "active")
+
     def primary_label(self) -> str:
         if self.tab == ab.TAB_LOADOUT and self.loadout_mode == "active":
             if 0 <= self.selected_slot < len(self.loadout_slots):
                 sl = self.loadout_slots[self.selected_slot]
-                if sl.can_hold and sl.holster_slot:
+                if sl.can_hold and sl.holster_slot and sl.occupied:
                     return "Hold Weapon"
                 if sl.slot_id == "gear":
-                    return "Equip Gear"
-            return "Copy Share Code"
+                    return "Equip Gear" if not sl.occupied else "Hold C4"
+                target_tab = ab.slot_target_tab(sl.slot_id)
+                if target_tab:
+                    tlabel = ab.TAB_LABELS.get(target_tab, target_tab.title())
+                    return f"Change {tlabel}" if sl.occupied else f"Browse {tlabel}"
+            return "Save Preset"
         if self.shown is None:
             return "Apply"
         if self.tab == ab.TAB_AGENTS:
@@ -773,7 +895,7 @@ class AssetBrowser:
 
     def secondary_label(self) -> str:
         if self.tab == ab.TAB_LOADOUT and self.loadout_mode == "active":
-            return "Paste Code"
+            return ""
         if self.shown is None:
             return ""
         if self.tab == ab.TAB_WEAPONS:
@@ -864,12 +986,8 @@ def draw_browser(
     lay = ab.compute_layout(width, height, scale, covered)
     s = lay.scale
     p.rect(ab.Rect(0, 0, width, height), COLORS["shade"])
-    p.rect(
-        ab.Rect(lay.panel.x - 2 * s, lay.panel.y - 4 * s, lay.panel.w + 4 * s, lay.panel.h + 4 * s),
-        (0.0, 0.0, 0.0, 0.45),
-        10 * s,
-    )
-    p.rect(lay.panel, COLORS["panel"], 8 * s)
+    _draw_soft_shadow(p, lay.panel, s, 10 * s)
+    _draw_bordered_rect(p, lay.panel, COLORS["panel"], COLORS["panel-border"], 9 * s, max(1.0, round(s)))
 
     _draw_header(p, b, lay, now)
     _draw_rail(p, b, lay)
@@ -884,16 +1002,28 @@ def draw_browser(
 
 def _draw_header(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout, now: float) -> None:
     s, h = lay.scale, lay.header
-    p.rect(h, COLORS["header"], 8 * s)
-    p.rect(ab.Rect(h.x, h.y, h.w, h.h / 2), COLORS["header"])
-    p.rect(ab.Rect(h.x, h.y, h.w, max(1, round(s))), COLORS["rule"])
+    inner_h = ab.Rect(h.x + max(1.0, round(s)), h.y, max(0.0, h.w - 2 * max(1.0, round(s))), max(0.0, h.h - max(1.0, round(s))))
+    p.rect(inner_h, COLORS["header"], 8 * s)
+    p.rect(ab.Rect(inner_h.x, inner_h.y, inner_h.w, inner_h.h / 2), COLORS["header"])
+    p.rect(ab.Rect(inner_h.x, h.y, inner_h.w, max(1, round(s))), COLORS["rule"])
 
     # 6 tab pills.
     for idx, (tid, trect) in enumerate(lay.tab_rects):
         active = tid == b.tab
         hot = b.hover == ("tab", idx)
-        bg = COLORS["tab-active"] if active else (COLORS["tab-hot"] if hot else COLORS["tab-bg"])
-        p.rect(trect, bg, 5 * s)
+        if active:
+            p.rect(trect, COLORS["tab-active"], 5 * s)
+            txt_col = COLORS["accent-dark-text"]
+        else:
+            _draw_bordered_rect(
+                p,
+                trect,
+                COLORS["tab-hot"] if hot else COLORS["tab-bg"],
+                COLORS["card-hover-border"] if hot else COLORS["tab-border"],
+                5 * s,
+                max(1.0, round(s)),
+            )
+            txt_col = COLORS["text"] if hot else COLORS["dim"]
         lbl = ab.TAB_LABELS.get(tid, tid.title())
         fitted = p.fit(lbl, lay.text, max(12.0, trect.w - 8 * s))
         tw = p.width(fitted, lay.text)
@@ -902,13 +1032,12 @@ def _draw_header(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout, 
             _baseline(trect, lay.text),
             fitted,
             lay.text,
-            COLORS["text"] if active or hot else COLORS["dim"],
+            txt_col,
         )
 
     # Search box inside top header bar.
     sr = lay.search
-    p.rect(sr, COLORS["rule"], 5 * s)
-    p.rect(sr.inset(max(1, round(s))), COLORS["field"], 4 * s)
+    _draw_bordered_rect(p, sr, COLORS["field"], COLORS["field-border"], 5 * s, max(1.0, round(s)))
     cx, cy = sr.x + 12 * s, sr.y + sr.h / 2 + 1 * s
     p.ring(cx, cy, 4.0 * s, 1.3 * s, COLORS["dim"])
     p.segment((cx + 3.0 * s, cy - 3.0 * s), (cx + 6.0 * s, cy - 6.0 * s), 1.5 * s, COLORS["dim"])
@@ -922,13 +1051,13 @@ def _draw_header(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout, 
         placeholder = f"Search {ab.TAB_LABELS.get(b.tab, 'assets').lower()}..."
         p.text(sx, _baseline(sr, lay.small), p.fit(placeholder, lay.small, room), lay.small, COLORS["faint"])
     if now % 1.0 < 0.6:
-        p.rect(ab.Rect(sx, sr.y + 5 * s, max(1, round(1.2 * s)), sr.h - 10 * s), COLORS["ct"])
+        p.rect(ab.Rect(sx, sr.y + 5 * s, max(1, round(1.2 * s)), sr.h - 10 * s), COLORS["accent"])
 
     # Close button.
     hot = b.hover[0] == "close"
     c = lay.close
     if hot:
-        p.rect(c.inset(5 * s), COLORS["hover"], 4 * s)
+        _draw_bordered_rect(p, c.inset(5 * s), COLORS["hover"], COLORS["card-hover-border"], 4 * s, max(1.0, round(s)))
     arm = 5 * s
     colour = COLORS["text"] if hot else COLORS["dim"]
     ccx, ccy = c.x + c.w / 2, c.y + c.h / 2
@@ -938,27 +1067,31 @@ def _draw_header(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout, 
 
 def _draw_rail(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) -> None:
     s, view = lay.scale, lay.rail
-    p.rect(view, COLORS["pane"], 6 * s)
-    with p.clipped(view):
+    _draw_bordered_rect(p, view, COLORS["pane"], COLORS["pane-border"], 6 * s, max(1.0, round(s)))
+    with p.clipped(view.inset(max(1.0, round(s)))):
         for idx, node in enumerate(b.categories):
             r = ab.rail_row_rect(view, lay.row, b.rail_scroll, idx)
             if r.top < view.y or r.y > view.top:
                 continue
             active = node.key == b.category
             if active:
-                p.rect(r.inset(2 * s, 1 * s), COLORS["selected"], 4 * s)
-                p.rect(ab.Rect(r.x + 2 * s, r.y + 4 * s, 3 * s, r.h - 8 * s), COLORS["ct"], 1.5 * s)
+                p.rect(r.inset(3 * s, 1.5 * s), COLORS["selected"], 4 * s)
+                p.rect(ab.Rect(r.x + 3 * s, r.y + 5 * s, 2.5 * s, r.h - 10 * s), COLORS["accent"], 1.2 * s)
             elif b.hover == ("rail", idx):
-                p.rect(r.inset(2 * s, 1 * s), COLORS["hover"], 4 * s)
+                p.rect(r.inset(3 * s, 1.5 * s), COLORS["hover"], 4 * s)
             count = b.counts.get(node.key, 0)
-            num = f"{count:,}"
+            if b.tab == ab.TAB_LOADOUT and node.key == "active":
+                num = f"{count}/{len(b.loadout_slots)}"
+            else:
+                num = f"{count:,}"
             num_w = p.width(num, lay.small)
+            num_col = COLORS["text"] if active else (COLORS["dim"] if count else COLORS["faint"])
             p.text(
                 r.right - 10 * s - num_w,
                 _baseline(r, lay.small),
                 num,
                 lay.small,
-                COLORS["dim"] if count else COLORS["faint"],
+                num_col,
             )
             tx = r.x + 12 * s
             room = max(12.0, r.right - 14 * s - num_w - tx)
@@ -987,7 +1120,7 @@ def _draw_scrollbar(
     s = lay.scale
     hot = b.hover[0] == f"{name}_bar" or (b.dragging is not None and b.dragging[0] == name)
     w = (6 if hot else 4) * s
-    p.rect(ab.Rect(view.right - w - 1 * s, bar.y, w, bar.h), COLORS["bar-hot" if hot else "bar"], w / 2)
+    p.rect(ab.Rect(view.right - w - 2 * s, bar.y, w, bar.h), COLORS["bar-hot" if hot else "bar"], w / 2)
 
 
 def _draw_button(
@@ -997,12 +1130,16 @@ def _draw_button(
     lay: ab.AssetLayout,
     *,
     bg,
+    border=None,
     text_color=None,
     size: float | None = None,
 ) -> None:
     s = lay.scale
     sz = lay.small if size is None else size
-    p.rect(r, bg, 4 * s)
+    if border is not None:
+        _draw_bordered_rect(p, r, bg, border, 5 * s, max(1.0, round(s)))
+    else:
+        p.rect(r, bg, 5 * s)
     fitted = p.fit(label, sz, max(10.0, r.w - 8 * s))
     tw = p.width(fitted, sz)
     p.text(r.x + (r.w - tw) * 0.5, _baseline(r, sz), fitted, sz, text_color or COLORS["text"])
@@ -1019,6 +1156,7 @@ def _draw_center(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) 
             "Copy Code (CS2L1)",
             lay,
             bg=COLORS["btn-hot"] if b.hover[0] == "copy_code" else COLORS["btn"],
+            text_color=COLORS["accent-dark-text"],
         )
         _draw_button(
             p,
@@ -1026,6 +1164,7 @@ def _draw_center(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) 
             "Paste Code",
             lay,
             bg=COLORS["btn-sec-hot"] if b.hover[0] == "paste_code" else COLORS["btn-sec"],
+            border=COLORS["card-hover-border"] if b.hover[0] == "paste_code" else COLORS["btn-sec-border"],
         )
         _draw_button(
             p,
@@ -1033,6 +1172,7 @@ def _draw_center(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) 
             "Save Preset",
             lay,
             bg=COLORS["btn-sec-hot"] if b.hover[0] == "save_preset" else COLORS["btn-sec"],
+            border=COLORS["card-hover-border"] if b.hover[0] == "save_preset" else COLORS["btn-sec-border"],
         )
         _draw_button(
             p,
@@ -1040,33 +1180,30 @@ def _draw_center(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) 
             "Load Preset" if b.loadout_mode == "presets" else "Presets",
             lay,
             bg=COLORS["btn-sec-hot"] if b.hover[0] == "load_preset" else COLORS["btn-sec"],
+            border=COLORS["card-hover-border"] if b.hover[0] == "load_preset" else COLORS["btn-sec-border"],
         )
     elif b.tab == ab.TAB_WEAPONS:
-        sk_bg = (
-            COLORS["toggle-on"]
-            if b.skins_mode
-            else (COLORS["hover"] if b.hover[0] == "skins_toggle" else COLORS["toggle-off"])
-        )
+        sk_hot = b.hover[0] == "skins_toggle"
         _draw_button(
             p,
             lay.skins_toggle,
             "Skins: ON" if b.skins_mode else "Skins: OFF",
             lay,
-            bg=sk_bg,
+            bg=(COLORS["accent-hot"] if sk_hot else COLORS["toggle-on"]) if b.skins_mode else (COLORS["hover"] if sk_hot else COLORS["toggle-off"]),
+            border=None if b.skins_mode else (COLORS["card-hover-border"] if sk_hot else COLORS["toggle-border"]),
+            text_color=COLORS["accent-dark-text"] if b.skins_mode else COLORS["text"],
         )
         if b.skins_mode and b.active_weapon_key:
-            wf_bg = (
-                COLORS["toggle-on"]
-                if b.weapon_filter_only
-                else (COLORS["hover"] if b.hover[0] == "weapon_filter_toggle" else COLORS["toggle-off"])
-            )
+            wf_hot = b.hover[0] == "weapon_filter_toggle"
             wlabel = _weapon_title(b.sess, b.active_weapon_key)
             _draw_button(
                 p,
                 lay.weapon_filter_toggle,
                 f"Active: {wlabel}" if b.weapon_filter_only else f"Filter: {wlabel}",
                 lay,
-                bg=wf_bg,
+                bg=(COLORS["accent-hot"] if wf_hot else COLORS["toggle-on"]) if b.weapon_filter_only else (COLORS["hover"] if wf_hot else COLORS["toggle-off"]),
+                border=None if b.weapon_filter_only else (COLORS["card-hover-border"] if wf_hot else COLORS["toggle-border"]),
+                text_color=COLORS["accent-dark-text"] if b.weapon_filter_only else COLORS["text"],
             )
         count_txt = f"{len(b.visible):,} {'skins' if b.skins_mode else 'weapons'}"
         cw = p.width(count_txt, lay.small)
@@ -1085,48 +1222,84 @@ def _draw_center(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) 
 
 def _draw_loadout_board(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) -> None:
     s, view = lay.scale, lay.grid
-    p.rect(view, COLORS["pane"], 6 * s)
+    _draw_bordered_rect(p, view, COLORS["pane"], COLORS["pane-border"], 6 * s, max(1.0, round(s)))
     rects = ab.loadout_slot_rects(lay, b.loadout_slots, b.grid_scroll)
     icon_draws: list[tuple[ab.Rect, Any]] = []
 
-    with p.clipped(view):
+    with p.clipped(view.inset(max(1.0, round(s)))):
         for idx, (slot, (card, hold_btn)) in enumerate(zip(b.loadout_slots, rects)):
             if card.top < view.y or card.y > view.top:
                 continue
             selected = idx == b.selected_slot
             hovered = b.hover == ("slot", idx)
-            bg = COLORS["card-sel"] if selected else (COLORS["card-hover"] if hovered else COLORS["card-bg"])
-            p.rect(card, bg, 6 * s)
-            # Crisp rarity/side accent bar along the left edge.
-            p.rect(ab.Rect(card.x, card.y + 6 * s, 3.5 * s, card.h - 12 * s), (*slot.accent_rgb, 1.0), 1.5 * s)
+            if selected:
+                fill, border, bw = COLORS["card-sel"], COLORS["card-sel-border"], max(1.5, round(1.5 * s))
+            elif hovered:
+                fill = COLORS["card-hover"] if slot.occupied else COLORS["slot-empty-hover"]
+                border, bw = COLORS["card-hover-border"], max(1.0, round(s))
+            elif slot.occupied:
+                fill, border, bw = COLORS["card-bg"], COLORS["card-border"], max(1.0, round(s))
+            else:
+                fill, border, bw = COLORS["slot-empty-bg"], COLORS["slot-empty-border"], max(1.0, round(s))
+            _draw_bordered_rect(p, card, fill, border, 6 * s, bw)
 
-            # Pure-black icon box on the left side of the slot card.
-            icon_s = card.h - 14 * s
-            icon_box = ab.Rect(card.x + 10 * s, card.y + 7 * s, icon_s * 1.25, icon_s)
-            p.rect(icon_box, STAGE_BG, 4 * s)
+            # Crisp rarity/side accent bar along the left edge (muted when empty).
+            accent_alpha = 1.0 if slot.occupied else 0.38
+            p.rect(ab.Rect(card.x + 1.5 * s, card.y + 8 * s, 3.0 * s, card.h - 16 * s), (*slot.accent_rgb, accent_alpha), 1.5 * s)
+
+            # Thumbnail well on the left side of the slot card.
+            icon_s = card.h - 16 * s
+            icon_box = ab.Rect(card.x + 10 * s, card.y + 8 * s, icon_s * 1.25, icon_s)
             tex = b.icon_texture(slot.icon_vtex, priority=True) if slot.icon_vtex else None
             if tex is not None:
+                _draw_bordered_rect(p, icon_box, STAGE_BG, COLORS["stage-border"], 5 * s, max(1.0, round(s)))
+                _draw_radial_glow(p, icon_box.inset(1 * s), slot.accent_rgb, alpha=0.14 if slot.occupied else 0.08)
                 icon_draws.append((icon_box, tex))
+            else:
+                _draw_bordered_rect(p, icon_box, COLORS["slot-well-empty"], COLORS["slot-well-border"], 5 * s, max(1.0, round(s)))
+                tag = ab.slot_placeholder_tag(slot.slot_id)
+                tw = p.width(tag, lay.small)
+                p.text(
+                    icon_box.x + (icon_box.w - tw) * 0.5,
+                    _baseline(icon_box, lay.small),
+                    tag,
+                    lay.small,
+                    COLORS["faint"],
+                )
 
-            tx = icon_box.right + 10 * s
-            right_limit = (hold_btn.x - 8 * s) if hold_btn.w > 0 else (card.right - 10 * s)
+            tx = icon_box.right + 12 * s
+            right_limit = (hold_btn.x - 8 * s) if hold_btn.w > 0 else (card.right - 12 * s)
             room = max(20.0, right_limit - tx)
 
-            # Slot header label + HELD badge if applicable.
-            p.text(tx, card.top - 18 * s, p.fit(slot.label, lay.small, room), lay.small, (*slot.accent_rgb, 1.0))
+            # Slot header label + HELD or BROWSE pill.
+            label_col = (*slot.accent_rgb, 0.95) if slot.occupied else COLORS["dim"]
+            p.text(tx, card.top - 19 * s, p.fit(slot.label, lay.small, room), lay.small, label_col)
             if slot.is_held and slot.occupied:
                 badge = "IN HANDS"
-                bw = p.width(badge, lay.small) + 10 * s
-                br = ab.Rect(card.right - bw - 8 * s, card.top - 22 * s, bw, 16 * s)
-                p.rect(br, COLORS["slot-held"], 4 * s)
-                p.text(br.x + 5 * s, _baseline(br, lay.small), badge, lay.small, COLORS["text"])
+                bw_px = p.width(badge, lay.small) + 12 * s
+                br = ab.Rect(card.right - bw_px - 10 * s, card.top - 24 * s, bw_px, 17 * s)
+                _draw_bordered_rect(p, br, COLORS["slot-held"], COLORS["btn-hold-border"], 4 * s, max(1.0, round(s)))
+                p.text(br.x + 6 * s, _baseline(br, lay.small), badge, lay.small, COLORS["text"])
+            elif not slot.occupied and hold_btn.w <= 0 and ab.slot_target_tab(slot.slot_id):
+                badge = "+ Pick"
+                bw_px = p.width(badge, lay.small) + 14 * s
+                br = ab.Rect(card.right - bw_px - 10 * s, card.y + 10 * s, bw_px, 21 * s)
+                _draw_bordered_rect(
+                    p,
+                    br,
+                    COLORS["btn-sec-hot"] if hovered else COLORS["btn-sec"],
+                    COLORS["accent"] if hovered else COLORS["btn-sec-border"],
+                    4 * s,
+                    max(1.0, round(s)),
+                )
+                p.text(br.x + 7 * s, _baseline(br, lay.small), badge, lay.small, COLORS["text"] if hovered else COLORS["dim"])
 
             # Main title & subtitle.
             p.text(tx, card.top - 42 * s, p.fit(slot.title, lay.title, room), lay.title, COLORS["text"] if slot.occupied else COLORS["dim"])
             if slot.subtitle:
-                p.text(tx, card.top - 62 * s, p.fit(slot.subtitle, lay.small, room), lay.small, COLORS["dim"])
+                p.text(tx, card.top - 62 * s, p.fit(slot.subtitle, lay.small, room), lay.small, COLORS["dim"] if slot.occupied else COLORS["faint"])
 
-            # 1-click Hold button on holstered weapons & gear.
+            # 1-click Hold / Equip button on holstered weapons & gear.
             if hold_btn.w > 0:
                 hot_btn = b.hover == ("slot_hold", idx)
                 btn_lbl = "Hold" if slot.holster_slot else ("Equip" if not slot.occupied else "Hold C4")
@@ -1136,12 +1309,13 @@ def _draw_loadout_board(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetL
                     btn_lbl,
                     lay,
                     bg=COLORS["btn-hold-hot"] if hot_btn else COLORS["btn-hold"],
+                    border=COLORS["btn-hold-border"],
                 )
 
         if icon_draws:
             p.flush()
             for box, tex in icon_draws:
-                _draw_icon_fitted(box, tex, pad=3.0 * s)
+                _draw_icon_fitted(box, tex, pad=4.0 * s)
 
     total_h = ab.loadout_total_height(lay, len(b.loadout_slots))
     _draw_scrollbar(p, b, lay, "grid", view, total_h, b.grid_scroll)
@@ -1149,12 +1323,12 @@ def _draw_loadout_board(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetL
 
 def _draw_icon_grid(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) -> None:
     s, view = lay.scale, lay.grid
-    p.rect(view, COLORS["pane"], 6 * s)
+    _draw_bordered_rect(p, view, COLORS["pane"], COLORS["pane-border"], 6 * s, max(1.0, round(s)))
     count = len(b.visible)
     total_h = ab.grid_total_height(lay, count)
     icon_draws: list[tuple[ab.Rect, Any]] = []
 
-    with p.clipped(view):
+    with p.clipped(view.inset(max(1.0, round(s)))):
         if count == 0:
             msg = f"No items match '{b.query}'" if b.query else "No items in this category"
             p.text(view.x + 14 * s, view.top - 30 * s, p.fit(msg, lay.text, view.w - 28 * s), lay.text, COLORS["dim"])
@@ -1173,22 +1347,27 @@ def _draw_icon_grid(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
                 item = b.visible[idx]
                 selected = idx == b.focus
                 hovered = b.hover == ("card", idx)
-                bg = COLORS["card-sel"] if selected else (COLORS["card-hover"] if hovered else COLORS["card-bg"])
-                p.rect(card, bg, 5 * s)
+                if selected:
+                    bg, border, bw = COLORS["card-sel"], COLORS["card-sel-border"], max(1.5, round(1.5 * s))
+                elif hovered:
+                    bg, border, bw = COLORS["card-hover"], COLORS["card-hover-border"], max(1.0, round(s))
+                else:
+                    bg, border, bw = COLORS["card-bg"], COLORS["card-border"], max(1.0, round(s))
+                _draw_bordered_rect(p, card, bg, border, 6 * s, bw)
 
-                # Pure-black (#000000) icon stage inside the card.
-                label_h = round(34 * s)
+                # Pure-black (#000000) icon stage inside the card with subtle rarity radial spotlight.
+                label_h = round(35 * s)
                 stage_r = ab.Rect(card.x + 4 * s, card.y + label_h, card.w - 8 * s, max(1.0, card.h - label_h - 4 * s))
                 p.rect(stage_r, STAGE_BG, 4 * s)
+                _draw_radial_glow(p, stage_r, item.accent_rgb, alpha=0.14 if (selected or hovered) else 0.09)
 
-                # Bottom rarity/side accent bar.
-                p.rect(ab.Rect(card.x + 4 * s, card.y + label_h - 2 * s, card.w - 8 * s, 2.2 * s), (*item.accent_rgb, 1.0))
+                # Crisp rarity/side accent bar along the bottom edge of the icon well.
+                p.rect(ab.Rect(card.x + 5 * s, card.y + label_h - 2 * s, card.w - 10 * s, 2.2 * s), (*item.accent_rgb, 1.0), 1.0 * s)
 
                 tex = b.icon_texture(item.icon_vtex, priority=True) if item.icon_vtex else None
                 if tex is not None:
                     icon_draws.append((stage_r, tex))
                 else:
-                    # Subtle monogram placeholder while background batch extracts the real CS2 icon.
                     initials = "".join(w[:1] for w in item.title.split()[:2]).upper() or "?"
                     iw = p.width(initials, lay.title)
                     p.text(
@@ -1201,17 +1380,17 @@ def _draw_icon_grid(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
 
                 # Card title + subtitle.
                 p.text(
-                    card.x + 6 * s,
+                    card.x + 7 * s,
                     card.y + 18 * s,
-                    p.fit(item.title, lay.small, card.w - 12 * s),
+                    p.fit(item.title, lay.small, card.w - 14 * s),
                     lay.small,
                     COLORS["text"],
                 )
                 if item.subtitle:
                     p.text(
-                        card.x + 6 * s,
+                        card.x + 7 * s,
                         card.y + 5 * s,
-                        p.fit(item.subtitle, round(lay.small * 0.9), card.w - 12 * s),
+                        p.fit(item.subtitle, round(lay.small * 0.9), card.w - 14 * s),
                         round(lay.small * 0.9),
                         COLORS["dim"],
                     )
@@ -1227,7 +1406,7 @@ def _draw_icon_grid(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
         if icon_draws:
             p.flush()
             for box, tex in icon_draws:
-                _draw_icon_fitted(box, tex, pad=4.0 * s)
+                _draw_icon_fitted(box, tex, pad=5.0 * s)
 
     _draw_scrollbar(p, b, lay, "grid", view, total_h, b.grid_scroll)
 
@@ -1244,9 +1423,18 @@ def _draw_slider(
 ) -> None:
     s = lay.scale
     frac = min(1.0, max(0.0, float(fraction)))
-    p.rect(r, COLORS["hover"] if hot else COLORS["slider-bg"], 4 * s)
-    if frac > 0.0:
-        p.rect(ab.Rect(r.x, r.y, max(4 * s, r.w * frac), r.h), COLORS["slider-fill"], 4 * s)
+    _draw_bordered_rect(
+        p,
+        r,
+        COLORS["hover"] if hot else COLORS["slider-bg"],
+        COLORS["accent"] if hot else COLORS["slider-border"],
+        4 * s,
+        max(1.0, round(s)),
+    )
+    inner = r.inset(max(1.0, round(s)))
+    if frac > 0.0 and inner.w > 0:
+        fill_w = max(3 * s, inner.w * frac)
+        p.rect(ab.Rect(inner.x, inner.y, min(inner.w, fill_w), inner.h), COLORS["slider-fill"], 3 * s)
     p.text(r.x + 8 * s, _baseline(r, lay.small), label, lay.small, COLORS["text"])
     vw = p.width(value_text, lay.small, mono=True)
     p.text(r.right - 8 * s - vw, _baseline(r, lay.small), value_text, lay.small, COLORS["text"], mono=True)
@@ -1254,9 +1442,7 @@ def _draw_slider(
 
 def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) -> None:
     s, pane, stage, meta = lay.scale, lay.inspector, lay.stage, lay.meta
-    p.rect(pane, COLORS["pane"], 6 * s)
-    # Pure-black (#000000), ZERO-grid high-res icon stage!
-    p.rect(stage, STAGE_BG, 5 * s)
+    _draw_bordered_rect(p, pane, COLORS["pane"], COLORS["pane-border"], 6 * s, max(1.0, round(s)))
 
     # Resolve currently inspected item or Loadout Slot.
     title = ""
@@ -1265,6 +1451,7 @@ def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
     vtex = ""
     accent = ab.DEFAULT_ACCENT_RGB
     has_sel = False
+    empty_slot_tag = ""
 
     if b.tab == ab.TAB_LOADOUT and b.loadout_mode == "active":
         if 0 <= b.selected_slot < len(b.loadout_slots):
@@ -1275,6 +1462,8 @@ def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
             vtex = sl.icon_vtex
             accent = sl.accent_rgb
             has_sel = True
+            if not sl.occupied and not vtex:
+                empty_slot_tag = ab.slot_placeholder_tag(sl.slot_id)
     elif b.shown is not None:
         item = b.shown
         title = item.title
@@ -1301,17 +1490,27 @@ def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
     if has_sel:
         tex = b.icon_texture(vtex, priority=True) if vtex else None
         if tex is not None:
+            _draw_bordered_rect(p, stage, STAGE_BG, COLORS["stage-border"], 6 * s, max(1.0, round(s)))
+            _draw_radial_glow(p, stage.inset(1 * s), accent, alpha=0.16, radius_frac=0.52)
+            p.rect(ab.Rect(stage.x + 8 * s, stage.y + 4 * s, stage.w - 16 * s, 2.5 * s), (*accent, 1.0), 1.0 * s)
             p.flush()
-            _draw_icon_fitted(stage, tex, pad=10.0 * s)
+            _draw_icon_fitted(stage, tex, pad=12.0 * s)
+        elif empty_slot_tag:
+            _draw_bordered_rect(p, stage, COLORS["slot-well-empty"], COLORS["slot-well-border"], 6 * s, max(1.0, round(s)))
+            tw = p.width(empty_slot_tag, lay.title)
+            p.text(stage.x + (stage.w - tw) * 0.5, _baseline(stage, lay.title) + 8 * s, empty_slot_tag, lay.title, COLORS["dim"])
+            hint = "Click below to pick from showcase"
+            hw = p.width(hint, lay.small)
+            p.text(stage.x + (stage.w - hw) * 0.5, _baseline(stage, lay.small) - 12 * s, hint, lay.small, COLORS["faint"])
+            p.rect(ab.Rect(stage.x + 8 * s, stage.y + 4 * s, stage.w - 16 * s, 2.0 * s), (*accent, 0.45), 1.0 * s)
         else:
+            _draw_bordered_rect(p, stage, STAGE_BG, COLORS["stage-border"], 6 * s, max(1.0, round(s)))
             status = "Loading CS2 icon..." if (vtex and b.worker is not None and not b.worker.has_failed(vtex)) else "No preview icon"
             sw = p.width(status, lay.small)
             p.text(stage.x + (stage.w - sw) * 0.5, _baseline(stage, lay.small), status, lay.small, COLORS["dim"])
+            p.rect(ab.Rect(stage.x + 8 * s, stage.y + 4 * s, stage.w - 16 * s, 2.5 * s), (*accent, 1.0), 1.0 * s)
 
-        # Rarity/side stripe at bottom of inspector stage.
-        p.rect(ab.Rect(stage.x + 8 * s, stage.y + 4 * s, stage.w - 16 * s, 2.5 * s), (*accent, 1.0))
-
-        # Metadata text block.
+        # Metadata text block snug below the preview stage.
         y = meta.top - lay.title
         p.text(meta.x, y, p.fit(title, lay.title, meta.w), lay.title, COLORS["text"])
         y -= 18 * s
@@ -1321,6 +1520,7 @@ def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
         if detail_line:
             p.text(meta.x, y, p.fit(detail_line, lay.small, meta.w), lay.small, COLORS["dim"])
     else:
+        _draw_bordered_rect(p, stage, COLORS["slot-well-empty"], COLORS["slot-well-border"], 6 * s, max(1.0, round(s)))
         msg = "Select an asset to inspect"
         p.text(stage.x + (stage.w - p.width(msg, lay.text)) * 0.5, _baseline(stage, lay.text), msg, lay.text, COLORS["dim"])
 
@@ -1349,25 +1549,31 @@ def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
             hot=b.hover[0] == "seed_slider" or (b.dragging is not None and b.dragging[0] == "seed"),
         )
 
-    # Quick Inspect Link / !gen button.
-    _draw_button(
-        p,
-        lay.gen_btn,
-        "Paste !gen / Inspect / CS2L1:",
-        lay,
-        bg=COLORS["btn-sec-hot"] if b.hover[0] == "gen_btn" else COLORS["btn-sec"],
-    )
+    # Quick Inspect Link / !gen button (hidden on Loadout active board since toolbar already has Copy/Paste Code).
+    if b.show_gen_button():
+        gen_hot = b.hover[0] == "gen_btn"
+        _draw_button(
+            p,
+            lay.gen_btn,
+            "Paste !gen / Inspect / CS2L1:",
+            lay,
+            bg=COLORS["btn-sec-hot"] if gen_hot else COLORS["btn-sec"],
+            border=COLORS["card-hover-border"] if gen_hot else COLORS["btn-sec-border"],
+        )
 
     # Primary & Secondary action buttons.
     sec_lbl = b.secondary_label()
     pri_lbl = b.primary_label()
+    pri_hot = b.hover[0] == "primary_btn"
     if sec_lbl:
+        sec_hot = b.hover[0] == "secondary_btn"
         _draw_button(
             p,
             lay.secondary_btn,
             sec_lbl,
             lay,
-            bg=COLORS["btn-sec-hot"] if b.hover[0] == "secondary_btn" else COLORS["btn-sec"],
+            bg=COLORS["btn-sec-hot"] if sec_hot else COLORS["btn-sec"],
+            border=COLORS["card-hover-border"] if sec_hot else COLORS["btn-sec-border"],
             size=lay.text,
         )
         _draw_button(
@@ -1375,7 +1581,8 @@ def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
             lay.primary_btn,
             pri_lbl,
             lay,
-            bg=COLORS["btn-hot"] if b.hover[0] == "primary_btn" else COLORS["btn"],
+            bg=COLORS["btn-hot"] if pri_hot else COLORS["btn"],
+            text_color=COLORS["accent-dark-text"],
             size=lay.text,
         )
     else:
@@ -1385,7 +1592,8 @@ def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
             full_pri,
             pri_lbl,
             lay,
-            bg=COLORS["btn-hot"] if b.hover[0] == "primary_btn" else COLORS["btn"],
+            bg=COLORS["btn-hot"] if pri_hot else COLORS["btn"],
+            text_color=COLORS["accent-dark-text"],
             size=lay.text,
         )
 
@@ -1436,7 +1644,7 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
         if b.tab == ab.TAB_LOADOUT and b.loadout_mode == "active":
             if 0 <= b.selected_slot < len(b.loadout_slots):
                 sl = b.loadout_slots[b.selected_slot]
-                if sl.can_hold and sl.holster_slot:
+                if sl.can_hold and sl.holster_slot and sl.occupied:
                     b.message = swap_held_weapon(context, sl.holster_slot, instance_id=sl.instance_id, sess=sess)
                     b.refresh_scene_state(context)
                     _sync_n_panel(context)
@@ -1446,8 +1654,18 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
                     b.refresh_scene_state(context)
                     _sync_n_panel(context)
                     return True
-            code = copy_loadout_share_code(context, sess=sess)
-            b.message = f"Copied CS2L1 share code ({len(code)} chars) to clipboard"
+                target_tab = ab.slot_target_tab(sl.slot_id)
+                if target_tab:
+                    if target_tab == ab.TAB_WEAPONS and sl.slot_id == "held" and sl.occupied:
+                        b.skins_mode = True
+                    b.switch_tab(target_tab, reset_query=True)
+                    return True
+            pname = _auto_preset_name(context, sess)
+            preset = loadouts.capture_preset(context, sess, pname)
+            loadouts.preset_store().save(preset)
+            b.refresh_presets()
+            b.refresh_scene_state(context)
+            b.message = f"Saved loadout preset: {pname}"
             return True
 
         item = b.shown
@@ -1737,9 +1955,13 @@ def build_browser_from_session(
     context: bpy.types.Context,
     sess: session.Session,
     *,
-    initial_tab: str = ab.TAB_LOADOUT,
+    initial_tab: str = "",
 ) -> AssetBrowser:
-    """Construct a fully populated AssetBrowser from a live CS2 Rigs Session."""
+    """Construct a fully populated AssetBrowser from a live CS2 Rigs Session.
+
+    When `initial_tab` is empty, picks `Agents` when no rig is in the scene, or
+    `Weapons` (with Skins ON) once an agent or first-person rig is already loaded.
+    """
     icon_index = _build_econ_icon_index(sess)
     agents = sess.agents_list()
     weapons = sess.weapons_list()
@@ -1749,6 +1971,13 @@ def build_browser_from_session(
 
     icon_dir = sess.cache.version_dir / "econ_icons"
     worker = econ_icons.get_worker(sess.converter.cli, sess.install.main_package, icon_dir)
+
+    has_rig = importer.find_character_rig(context) is not None
+    if initial_tab in ab.TABS:
+        start_tab = initial_tab
+        start_skins = False
+    else:
+        start_tab, start_skins = ab.default_initial_tab(has_rig)
 
     browser = AssetBrowser(
         icon_index=icon_index,
@@ -1761,27 +1990,28 @@ def build_browser_from_session(
         icon_dir=icon_dir,
         worker=worker,
         sess=sess,
-        tab=initial_tab if initial_tab in ab.TABS else ab.TAB_LOADOUT,
+        tab=start_tab,
+        skins_mode=start_skins,
     )
     browser.refresh_scene_state(context)
     return browser
 
 
-def open_browser(context: bpy.types.Context, initial_tab: str = ab.TAB_LOADOUT):
-    """Open the pure-black Visual Asset Showcase & CS2 Loadout Browser on `initial_tab`."""
-    tab = initial_tab if initial_tab in ab.TABS else ab.TAB_LOADOUT
+def open_browser(context: bpy.types.Context, initial_tab: str = ""):
+    """Open the pure-black Visual Asset Showcase & CS2 Loadout Browser."""
+    tab = initial_tab if initial_tab in ab.TABS else ""
     return bpy.ops.cs2rig.browse_assets("INVOKE_DEFAULT", initial_tab=tab)
 
 
 class CS2RIG_OT_browse_assets(bpy.types.Operator):
     bl_idname = "cs2rig.browse_assets"
     bl_label = "Browse CS2 Assets & Loadout"
-    bl_description = "Visual showcase for Loadouts, Agents, Weapons, Skins, Gloves, Stickers, and Charms"
+    bl_description = "Visual showcase for Agents, Weapons, Skins, Gloves, Stickers, Charms, and Loadouts"
 
     initial_tab: StringProperty(
         name="Initial Tab",
-        description="Tab to focus on open ('loadout', 'agents', 'weapons', 'gloves', 'stickers', or 'charms')",
-        default=ab.TAB_LOADOUT,
+        description="Tab to focus on open (empty = smart default: Agents or Weapons; or 'agents', 'weapons', 'gloves', 'stickers', 'charms', 'loadout')",
+        default="",
     )
 
     @classmethod
@@ -1857,6 +2087,7 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
             show_skins_toggle=(browser.tab == ab.TAB_WEAPONS),
             show_weapon_filter=(browser.tab == ab.TAB_WEAPONS and browser.skins_mode and bool(browser.active_weapon_key)),
             has_secondary=bool(browser.secondary_label()),
+            show_gen_btn=browser.show_gen_button(),
         )
         context.area.tag_redraw()
         return self._handle(context, event, browser, lay, target, x, y)
@@ -2030,7 +2261,14 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
                     browser.message = str(exc).splitlines()[0]
                 return {"RUNNING_MODAL"}
             if kind == "slot" and 0 <= index < len(browser.loadout_slots):
+                sl = browser.loadout_slots[index]
                 browser.selected_slot = index
+                if not sl.occupied:
+                    target_tab = ab.slot_target_tab(sl.slot_id)
+                    if target_tab:
+                        if target_tab == ab.TAB_WEAPONS:
+                            browser.skins_mode = importer.find_character_rig(context) is not None
+                        browser.switch_tab(target_tab, reset_query=True)
                 return {"RUNNING_MODAL"}
             if kind == "card" and 0 <= index < len(browser.visible):
                 now = time.monotonic()

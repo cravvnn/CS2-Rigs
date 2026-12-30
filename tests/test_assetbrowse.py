@@ -293,3 +293,22 @@ def test_scroll_and_slider_math():
     assert ab.slider_fraction(lay.wear_slider, lay.wear_slider.x - 10) == 0.0
     assert ab.slider_fraction(lay.wear_slider, lay.wear_slider.right + 10) == 1.0
     assert ab.slider_fraction(lay.wear_slider, lay.wear_slider.x + lay.wear_slider.w * 0.25) == pytest.approx(0.25)
+
+
+def test_tab_order_smart_default_and_slot_navigation():
+    assert ab.TABS[0] == ab.TAB_AGENTS
+    assert ab.TABS[-1] == ab.TAB_LOADOUT
+    assert ab.default_initial_tab(False) == (ab.TAB_AGENTS, False)
+    assert ab.default_initial_tab(True) == (ab.TAB_WEAPONS, True)
+    assert ab.slot_target_tab("agent") == ab.TAB_AGENTS
+    assert ab.slot_target_tab("gloves") == ab.TAB_GLOVES
+    assert ab.slot_target_tab("held") == ab.TAB_WEAPONS
+    assert ab.slot_target_tab("holster_primary") == ab.TAB_WEAPONS
+    assert ab.slot_target_tab("gear") == ""
+    assert ab.slot_placeholder_tag("holster_primary") == "BACK"
+
+    lay = ab.compute_layout(1440, 860, 1.0)
+    # Inspector stage stays balanced (never stretched taller than its own width).
+    assert lay.stage.h <= lay.stage.w
+    # Hidden gen_btn on Loadout active board does not capture clicks.
+    assert ab.hit_test(lay, lay.gen_btn.x + 10, lay.gen_btn.y + 4, tab=ab.TAB_LOADOUT, show_gen_btn=False) == ("inspector", -1)

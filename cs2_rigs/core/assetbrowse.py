@@ -24,13 +24,52 @@ TAB_STICKERS = "stickers"
 TAB_CHARMS = "charms"
 
 TABS: tuple[str, ...] = (
-    TAB_LOADOUT,
     TAB_AGENTS,
     TAB_WEAPONS,
     TAB_GLOVES,
     TAB_STICKERS,
     TAB_CHARMS,
+    TAB_LOADOUT,
 )
+
+
+def default_initial_tab(has_rig: bool) -> tuple[str, bool]:
+    """Return `(initial_tab, skins_mode)` when opening Assets without an explicit tab.
+
+    Opens Agents when no rig is in the scene, or Weapons (with Skins enabled) once
+    an agent or first-person rig is already loaded.
+    """
+    return (TAB_WEAPONS, True) if has_rig else (TAB_AGENTS, False)
+
+
+_SLOT_TARGET_TABS: dict[str, str] = {
+    "agent": TAB_AGENTS,
+    "gloves": TAB_GLOVES,
+    "held": TAB_WEAPONS,
+    "holster_primary": TAB_WEAPONS,
+    "holster_pistol": TAB_WEAPONS,
+    "holster_knife": TAB_WEAPONS,
+}
+
+_SLOT_PLACEHOLDER_TAGS: dict[str, str] = {
+    "agent": "AGENT",
+    "gloves": "GLOVES",
+    "held": "WEAPON",
+    "holster_primary": "BACK",
+    "holster_pistol": "HIP",
+    "holster_knife": "BELT",
+    "gear": "GEAR",
+}
+
+
+def slot_target_tab(slot_id: str) -> str:
+    """Return the browse tab to jump into when clicking an empty Loadout slot."""
+    return _SLOT_TARGET_TABS.get(str(slot_id or "").strip().lower(), "")
+
+
+def slot_placeholder_tag(slot_id: str) -> str:
+    """Short muted badge displayed inside an unoccupied Loadout slot thumbnail."""
+    return _SLOT_PLACEHOLDER_TAGS.get(str(slot_id or "").strip().lower(), "SLOT")
 
 TAB_LABELS: dict[str, str] = {
     TAB_LOADOUT: "Loadout",
@@ -1168,10 +1207,13 @@ def compute_layout(
     top_space_y = wear_slider.top + pad
     avail_top = max(0.0, inspector.top - pad - top_space_y)
     meta_h = min(avail_top * 0.34, round(86 * s))
-    stage_gap = round(8 * s) if avail_top > meta_h + round(40 * s) else 0.0
-    stage_h = max(0.0, avail_top - meta_h - stage_gap)
+    stage_gap = round(10 * s) if avail_top > meta_h + round(40 * s) else 0.0
+    max_stage_h = max(0.0, avail_top - meta_h - stage_gap)
+    # Keep the inspector stage in a clean balanced proportion (~4:3) instead of a stretched vertical void.
+    stage_h = min(max_stage_h, round(iw * 0.74))
     stage = Rect(ix, inspector.top - pad - stage_h, iw, stage_h)
-    meta = Rect(ix, top_space_y, iw, max(0.0, stage.y - stage_gap - top_space_y))
+    meta_y = max(top_space_y, stage.y - stage_gap - meta_h)
+    meta = Rect(ix, meta_y, iw, max(0.0, stage.y - stage_gap - meta_y))
 
     return AssetLayout(
         scale=s,
@@ -1366,6 +1408,7 @@ def hit_test(
     show_skins_toggle: bool = False,
     show_weapon_filter: bool = False,
     has_secondary: bool = False,
+    show_gen_btn: bool = True,
 ) -> tuple[str, int]:
     """Identify the interactive UI target under `(x, y)` in the Asset & Loadout Browser."""
     if not lay.panel.contains(x, y):
@@ -1439,7 +1482,7 @@ def hit_test(
             return ("wear_slider", -1)
         if lay.seed_slider.contains(x, y):
             return ("seed_slider", -1)
-    if lay.gen_btn.contains(x, y):
+    if show_gen_btn and lay.gen_btn.contains(x, y):
         return ("gen_btn", -1)
     if has_selection:
         if has_secondary:
