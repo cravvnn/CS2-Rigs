@@ -84,6 +84,11 @@ class Cache:
         return self.version_dir / "vfx"
 
     @property
+    def vfx_assets_blend(self) -> Path:
+        """Shared binary .blend library of packed VFX textures and 3D shell meshes."""
+        return self.vfx_dir / "vfx_assets_v1.blend"
+
+    @property
     def vfx_preview_dir(self) -> Path:
         """Cached 12-frame looping contact-sheet preview strips for the Live FX Browser."""
         return self.version_dir / "vfx_previews"

@@ -32,6 +32,9 @@ STAGE_BG: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
 _PREVIEW_IMG_PROP = "cs2rig_prop_browser_preview"
 _DOUBLE_CLICK_SEC = 0.38
 _THUMB_CACHE_MAX = 48
+_DAEMON_IDLE_TIMEOUT = 60.0
+_PREFETCH_QUEUE_MAX = 12
+_PREFETCH_NEIGHBORS = 4
 _BUILD_SCRIPT = Path(__file__).with_name("prop_preview_build.py")
 
 COLORS = dict(clip_browser.COLORS)
@@ -70,7 +73,7 @@ def _draw_textured_rect(r: pb.Rect, texture) -> None:
 
 
 class PropThumbWorker:
-    """Non-blocking background worker that renders uncached 3D prop thumbnails on demand."""
+    """Non-blocking background worker backed by one persistent warm headless Blender daemon."""
 
     def __init__(
         self,
@@ -80,6 +83,7 @@ class PropThumbWorker:
         maps_dir: Path | None,
         cache_dir: Path,
         thumb_dir: Path,
+        idle_timeout: float = _DAEMON_IDLE_TIMEOUT,
     ) -> None:
         self._blender = str(blender_bin)
         self._cli = Path(cli)
@@ -87,20 +91,24 @@ class PropThumbWorker:
         self._maps_dir = Path(maps_dir) if maps_dir is not None else None
         self._cache_dir = Path(cache_dir)
         self._thumb_dir = Path(thumb_dir)
+        self._idle_timeout = float(idle_timeout)
 
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._cancel = False
-        self._queue: OrderedDict[str, pb.WorldProp] = OrderedDict()
+        self._hi_queue: OrderedDict[str, pb.WorldProp] = OrderedDict()
+        self._lo_queue: OrderedDict[str, pb.WorldProp] = OrderedDict()
         self._in_flight: set[str] = set()
         self._failed: set[str] = set()
         self._tracker = proc_mod.Tracker()
         self._process: subprocess.Popen | None = None
+        self._cfg_file: Path | None = None
+        self._last_active = time.monotonic()
         self._thread = threading.Thread(target=self._run, name="CS2RigPropThumbs", daemon=True)
         self._thread.start()
 
-    def request(self, prop: pb.WorldProp) -> None:
-        """Queue `prop` for background 3D rendering, prioritizing the newest selection."""
+    def request(self, prop: pb.WorldProp, *, priority: bool = True) -> None:
+        """Queue `prop` for background 3D rendering (`priority=True` = LIFO immediate, `False` = prefetch)."""
         tname = pb.prop_thumb_name(prop.model_path)
         target = self._thumb_dir / tname
         if target.is_file() and target.stat().st_size > 0:
@@ -108,13 +116,26 @@ class PropThumbWorker:
         with self._lock:
             if self._cancel or tname in self._in_flight or tname in self._failed:
                 return
-            self._queue[tname] = prop
-            self._queue.move_to_end(tname)
+            if priority:
+                self._lo_queue.pop(tname, None)
+                self._hi_queue[tname] = prop
+                self._hi_queue.move_to_end(tname)
+            else:
+                if tname in self._hi_queue:
+                    return
+                self._lo_queue[tname] = prop
+                self._lo_queue.move_to_end(tname)
+                while len(self._lo_queue) > _PREFETCH_QUEUE_MAX:
+                    self._lo_queue.popitem(last=False)
         self._wake.set()
 
     def is_pending(self, thumb_name: str) -> bool:
         with self._lock:
-            return thumb_name in self._in_flight or thumb_name in self._queue
+            return (
+                thumb_name in self._in_flight
+                or thumb_name in self._hi_queue
+                or thumb_name in self._lo_queue
+            )
 
     def has_failed(self, thumb_name: str) -> bool:
         with self._lock:
@@ -123,60 +144,47 @@ class PropThumbWorker:
     def cancel(self) -> None:
         with self._lock:
             self._cancel = True
-            self._queue.clear()
+            self._hi_queue.clear()
+            self._lo_queue.clear()
         self._wake.set()
         self._tracker.cancel()
-        process = self._process
-        if process is not None:
-            proc_mod.kill_tree(process)
+        self._stop_daemon(graceful=False)
 
     def _pop_batch(self) -> list[tuple[str, pb.WorldProp]]:
         with self._lock:
-            if not self._queue:
-                return []
-            # Pop the most recently selected item first so user browsing stays snappy.
-            batch: list[tuple[str, pb.WorldProp]] = []
-            while self._queue and len(batch) < 4:
-                tname, prop = self._queue.popitem(last=True)
+            if self._hi_queue:
+                tname, prop = self._hi_queue.popitem(last=True)
                 self._in_flight.add(tname)
-                batch.append((tname, prop))
-            return batch
+                return [(tname, prop)]
+            if self._lo_queue:
+                batch: list[tuple[str, pb.WorldProp]] = []
+                while self._lo_queue and len(batch) < 4:
+                    tname, prop = self._lo_queue.popitem(last=True)
+                    self._in_flight.add(tname)
+                    batch.append((tname, prop))
+                return batch
+            return []
 
-    def _run(self) -> None:
-        with proc_mod.tracked(self._tracker):
-            while True:
-                self._wake.wait(timeout=0.5)
-                self._wake.clear()
-                with self._lock:
-                    if self._cancel:
-                        return
-                batch = self._pop_batch()
-                if not batch:
-                    continue
-                self._render_batch(batch)
+    def _ensure_daemon(self) -> subprocess.Popen | None:
+        proc = self._process
+        if proc is not None and proc.poll() is None:
+            return proc
+        self._stop_daemon(graceful=False)
+        if self._cancel:
+            return None
 
-    def _render_batch(self, batch: list[tuple[str, pb.WorldProp]]) -> None:
-        job_file: Path | None = None
         try:
             self._thumb_dir.mkdir(parents=True, exist_ok=True)
-            items = [
-                {
-                    "model_path": prop.model_path,
-                    "package": prop.package,
-                    "thumb_name": tname,
-                }
-                for tname, prop in batch
-            ]
             payload = {
                 "cli": str(self._cli),
                 "main_package": str(self._main_package),
                 "maps_dir": str(self._maps_dir) if self._maps_dir is not None else "",
                 "cache_dir": str(self._cache_dir),
                 "thumb_dir": str(self._thumb_dir),
-                "items": items,
+                "idle_timeout": self._idle_timeout,
             }
-            fd, tmp_path = tempfile.mkstemp(prefix="cs2rig_prop_thumb_", suffix=".json")
-            job_file = Path(tmp_path)
+            fd, tmp_path = tempfile.mkstemp(prefix="cs2rig_prop_daemon_", suffix=".json")
+            self._cfg_file = Path(tmp_path)
             with open(fd, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle)
 
@@ -187,37 +195,162 @@ class PropThumbWorker:
                 "--python",
                 str(_BUILD_SCRIPT),
                 "--",
-                str(job_file),
+                "--daemon",
+                str(self._cfg_file),
             ]
-            process = subprocess.Popen(
+            proc = subprocess.Popen(
                 cmd,
-                stdout=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
                 creationflags=proc_mod.creation_flags(),
             )
-            self._process = process
-            proc_mod.track(process)
-            try:
+            self._process = proc
+            proc_mod.track(proc)
+
+            if proc.stdout is None:
+                self._stop_daemon(graceful=False)
+                return None
+
+            ready = False
+            for raw_line in proc.stdout:
                 if self._cancel:
-                    proc_mod.kill_tree(process)
-                else:
-                    process.wait(timeout=90)
-            except subprocess.TimeoutExpired:
-                proc_mod.kill_tree(process)
-            finally:
-                proc_mod.discard(process)
-                self._process = None
+                    self._stop_daemon(graceful=False)
+                    return None
+                line = raw_line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict) and ev.get("event") == "ready":
+                    ready = True
+                    break
+
+            if not ready or proc.poll() is not None:
+                self._stop_daemon(graceful=False)
+                return None
+            self._last_active = time.monotonic()
+            return proc
         except Exception:
-            log_mod.logger.exception("background prop thumbnail worker failed")
+            log_mod.logger.exception("failed to start persistent prop thumbnail daemon")
+            self._stop_daemon(graceful=False)
+            return None
+
+    def _stop_daemon(self, *, graceful: bool = True) -> None:
+        proc = self._process
+        self._process = None
+        if proc is not None:
+            try:
+                if graceful and proc.poll() is None and proc.stdin is not None:
+                    try:
+                        proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                        proc.stdin.flush()
+                        proc.stdin.close()
+                        proc.wait(timeout=5.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        proc_mod.kill_tree(proc)
+                else:
+                    proc_mod.kill_tree(proc)
+            finally:
+                for stream in (proc.stdin, proc.stdout):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                proc_mod.discard(proc)
+        cfg = self._cfg_file
+        self._cfg_file = None
+        if cfg is not None:
+            cfg.unlink(missing_ok=True)
+
+    def _run(self) -> None:
+        with proc_mod.tracked(self._tracker):
+            try:
+                while True:
+                    self._wake.wait(timeout=0.5)
+                    self._wake.clear()
+                    with self._lock:
+                        if self._cancel:
+                            return
+                    batch = self._pop_batch()
+                    if not batch:
+                        if (
+                            self._process is not None
+                            and (time.monotonic() - self._last_active) >= self._idle_timeout
+                        ):
+                            self._stop_daemon(graceful=True)
+                        continue
+                    self._render_batch(batch)
+                    self._last_active = time.monotonic()
+            finally:
+                self._stop_daemon(graceful=False)
+
+    def _render_batch(self, batch: list[tuple[str, pb.WorldProp]]) -> None:
+        completed: set[str] = set()
+        try:
+            proc = self._ensure_daemon()
+            if proc is None or proc.stdin is None or proc.stdout is None:
+                return
+            msg = {
+                "cmd": "render",
+                "items": [
+                    {
+                        "model_path": prop.model_path,
+                        "package": prop.package,
+                        "thumb_name": tname,
+                    }
+                    for tname, prop in batch
+                ],
+            }
+            proc.stdin.write(json.dumps(msg, separators=(",", ":")) + "\n")
+            proc.stdin.flush()
+
+            expected = {tname for tname, _prop in batch}
+            for raw_line in proc.stdout:
+                if self._cancel:
+                    self._stop_daemon(graceful=False)
+                    break
+                line = raw_line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict) or ev.get("event") != "done":
+                    continue
+                tname = str(ev.get("thumb_name", ""))
+                if tname in expected:
+                    completed.add(tname)
+                    ok = bool(ev.get("ok"))
+                    with self._lock:
+                        self._in_flight.discard(tname)
+                        if not ok and not self._cancel:
+                            target = self._thumb_dir / tname
+                            if not (target.is_file() and target.stat().st_size > 0):
+                                self._failed.add(tname)
+                    if len(completed) >= len(expected):
+                        break
+
+            if len(completed) < len(expected):
+                self._stop_daemon(graceful=False)
+        except Exception:
+            log_mod.logger.exception("persistent prop thumbnail daemon batch failed")
+            self._stop_daemon(graceful=False)
         finally:
-            if job_file is not None:
-                job_file.unlink(missing_ok=True)
             with self._lock:
                 for tname, _prop in batch:
                     self._in_flight.discard(tname)
-                    target = self._thumb_dir / tname
-                    if not (target.is_file() and target.stat().st_size > 0):
-                        if not self._cancel:
+                    if tname not in completed and not self._cancel:
+                        target = self._thumb_dir / tname
+                        if not (target.is_file() and target.stat().st_size > 0):
                             self._failed.add(tname)
 
 
@@ -234,6 +367,7 @@ class PropBrowser:
     list_scroll: float = 0.0
     show_technical: bool = False
     snap_floor: bool = True
+    link_cache: bool = False
     hover: tuple[str, int] = ("outside", -1)
     dragging: tuple[str, float] | None = None
     focus: int = 0
@@ -273,7 +407,28 @@ class PropBrowser:
         if prop is not None:
             self.shown = prop
             if self.worker is not None:
-                self.worker.request(prop)
+                self.worker.request(prop, priority=True)
+                self._prefetch_neighbors()
+
+    def _prefetch_neighbors(self) -> None:
+        if self.worker is None or not self.visible or self.focus < 0:
+            return
+        queued = 0
+        for offset in (1, 2, 3, 4, -1):
+            if queued >= _PREFETCH_NEIGHBORS:
+                break
+            idx = self.focus + offset
+            if 0 <= idx < len(self.visible):
+                neighbor = self.visible[idx]
+                tname = pb.prop_thumb_name(neighbor.model_path)
+                if tname in self._thumb_textures:
+                    continue
+                if self.thumb_dir is not None:
+                    p = self.thumb_dir / tname
+                    if p.is_file() and p.stat().st_size > 0:
+                        continue
+                self.worker.request(neighbor, priority=False)
+                queued += 1
 
     def thumbnail_texture(self, prop: pb.WorldProp):
         """Return a cached GPU texture for `prop`, or queue background rendering if uncached."""
@@ -564,9 +719,10 @@ def _draw_preview(p: clip_browser.Painter, b: PropBrowser, lay: pb.Layout) -> No
         y -= 16 * s
         p.text(caption.x, y, p.fit(prop.model_path, lay.small, caption.w), lay.small, COLORS["faint"])
 
-    # Toggles row: Snap to Floor & Show Technical.
-    _draw_toggle(p, lay.snap_toggle, "Snap to Floor", b.snap_floor, b.hover[0] == "snap_floor", lay)
-    _draw_toggle(p, lay.tech_toggle, "Show Technical", b.show_technical, b.hover[0] == "show_technical", lay)
+    # Toggles row: Snap Floor, Link Cache & Technical.
+    _draw_toggle(p, lay.snap_toggle, "Snap Floor", b.snap_floor, b.hover[0] == "snap_floor", lay)
+    _draw_toggle(p, lay.link_toggle, "Link Cache", b.link_cache, b.hover[0] == "link_cache", lay)
+    _draw_toggle(p, lay.tech_toggle, "Technical", b.show_technical, b.hover[0] == "show_technical", lay)
 
     # Action buttons: Import at Cursor (stays open) & Import & Close.
     if prop is not None:
@@ -672,6 +828,7 @@ def _import_selected(context: bpy.types.Context, browser: PropBrowser, prop: pb.
             prop,
             at_cursor=True,
             snap_floor=browser.snap_floor,
+            link=browser.link_cache,
         )
         browser.message = f"Imported: {root.name}"
         return True
@@ -845,6 +1002,14 @@ class CS2RIG_OT_browse_world_props(bpy.types.Operator):
                 return {"RUNNING_MODAL"}
             if kind == "snap_floor":
                 browser.snap_floor = not browser.snap_floor
+                return {"RUNNING_MODAL"}
+            if kind == "link_cache":
+                browser.link_cache = not browser.link_cache
+                browser.message = (
+                    "Link to Cache enabled (0 KB in .blend)"
+                    if browser.link_cache
+                    else "Append + auto-instance enabled"
+                )
                 return {"RUNNING_MODAL"}
             if kind == "show_technical":
                 browser.show_technical = not browser.show_technical

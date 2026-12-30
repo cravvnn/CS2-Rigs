@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import bpy
@@ -16,7 +17,7 @@ from mathutils import Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cs2_rigs  # noqa: E402
-from cs2_rigs import session, world_fx  # noqa: E402
+from cs2_rigs import session, vfx_pool, world_fx  # noqa: E402
 from cs2_rigs.core import world_fx as wf_core  # noqa: E402
 
 
@@ -182,7 +183,7 @@ def _add_stage(
 
 
 def _assert_zero_world_fx_orphans() -> None:
-    props = (world_fx.WORLD_FX_OWNER_PROP, world_fx.WEATHER_OWNER_PROP)
+    props = (world_fx.WORLD_FX_OWNER_PROP, world_fx.WEATHER_OWNER_PROP, vfx_pool.VFX_POOL_PROP)
     for label, coll in (
         ("objects", bpy.data.objects),
         ("collections", bpy.data.collections),
@@ -324,6 +325,93 @@ def main() -> None:
     world_fx.remove_weather(ctx.scene)
     _assert_zero_world_fx_orphans()
     print("WEATHER FREEZE MODE & TEARDOWN OK")
+
+    # ------------------------------------------------------------------
+    # 2B. Zero-Rebuild Live Sliders: Weather (rain, snow, fog_volume) & Utility FX (smoke, molotov)
+    # ------------------------------------------------------------------
+    ctx = _reset_scene()
+    for wkey in ("rain", "snow", "fog_volume"):
+        wst0 = wf_core.default_weather_state(wkey)
+        wr0 = world_fx.apply_weather(ctx, wst0)
+        if wkey == "fog_volume":
+            fog0 = next(o for o in wr0.children if o.get(world_fx.WEATHER_PART_PROP) == "fog_volume")
+            fog_ptr = fog0.as_pointer()
+            wst1 = wf_core.WeatherState(
+                **{**wst0.__dict__, "intensity": 1.8, "bounds_radius": 22.0, "bounds_height": 14.0, "anisotropy": 0.7}
+            )
+            t0 = time.perf_counter()
+            wr1 = world_fx.apply_weather(ctx, wst1)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            assert wr1 is wr0
+            fog1 = next(o for o in wr1.children if o.get(world_fx.WEATHER_PART_PROP) == "fog_volume")
+            assert fog1.as_pointer() == fog_ptr, "Fog live slider rebuilt object!"
+            assert abs(fog1.scale.x - 22.0) < 1e-5 and abs(fog1.scale.z - 14.0) < 1e-5
+            assert dt_ms < 2.0, f"Fog live slider too slow: {dt_ms:.2f}ms"
+            print(f"WEATHER LIVE SLIDER OK ({wkey}): {dt_ms:.3f}ms (0 rebuild)")
+        else:
+            em0 = next(o for o in wr0.children if o.get(world_fx.WEATHER_PART_PROP, "").startswith("weather_"))
+            em_ptr = em0.as_pointer()
+            ng_ptr = em0.modifiers["CS2WeatherGN"].node_group.as_pointer()
+            wst1 = wf_core.WeatherState(
+                **{
+                    **wst0.__dict__,
+                    "intensity": 1.6,
+                    "wind_speed": 6.0,
+                    "wind_angle": 110.0,
+                    "particle_size": 1.5,
+                    "bounds_radius": 18.0,
+                    "freeze_mode": True,
+                    "phase": 0.65,
+                }
+            )
+            t0 = time.perf_counter()
+            wr1 = world_fx.apply_weather(ctx, wst1)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            assert wr1 is wr0
+            em1 = next(o for o in wr1.children if o.get(world_fx.WEATHER_PART_PROP, "").startswith("weather_"))
+            assert em1.as_pointer() == em_ptr, f"{wkey} live slider rebuilt emitter!"
+            assert em1.modifiers["CS2WeatherGN"].node_group.as_pointer() == ng_ptr, f"{wkey} rebuilt GN node_group!"
+            assert dt_ms < 2.0, f"{wkey} live slider too slow: {dt_ms:.2f}ms"
+            print(f"WEATHER LIVE SLIDER OK ({wkey}): {dt_ms:.3f}ms (0 rebuild)")
+    world_fx.remove_weather(ctx.scene)
+    _assert_zero_world_fx_orphans()
+
+    # Utility FX live slider fast path (smoke_grenade tint/scale/density + animated molotov intensity/scale + pooled tex sharing).
+    st_sm0 = wf_core.default_utility_state("smoke_grenade", team_tint="neutral")
+    r_sm = world_fx.spawn_utility_fx(ctx, sess, st_sm0, location=(0.0, 0.0, 0.0))
+    sm_kids_before = [c.as_pointer() for c in r_sm.children]
+    t0 = time.perf_counter()
+    st_sm1 = wf_core.UtilityFxState(**{**st_sm0.__dict__, "scale": 1.35, "density": 1.5, "team_tint": "ct"})
+    world_fx.update_utility_fx(ctx, sess, r_sm, st_sm1)
+    dt_sm_ms = (time.perf_counter() - t0) * 1000.0
+    assert [c.as_pointer() for c in r_sm.children] == sm_kids_before, "Smoke live update rebuilt children!"
+    assert abs(r_sm.scale.x - 1.35) < 1e-5
+    vol_obj = next(c for c in r_sm.children if c.get(world_fx.WORLD_FX_PART_PROP) == "smoke_volume")
+    tint_val = vol_obj.data.materials[0].node_tree.nodes[world_fx._TINT_NODE_NAME].outputs[0].default_value
+    ct_rgb = wf_core.smoke_tint_rgb("ct")
+    assert abs(tint_val[0] - ct_rgb[0]) < 1e-4 and abs(tint_val[2] - ct_rgb[2]) < 1e-4
+
+    st_mo0 = wf_core.default_utility_state("molotov", mode=wf_core.MODE_ANIMATED, start_frame=1)
+    r_mo1 = world_fx.spawn_utility_fx(ctx, sess, st_mo0, location=(5.0, 0.0, 0.0))
+    imgs_after_mo1 = sum(1 for i in bpy.data.images if i.get(vfx_pool.VFX_POOL_PROP))
+    r_mo2 = world_fx.spawn_utility_fx(ctx, sess, st_mo0, location=(-5.0, 0.0, 0.0))
+    imgs_after_mo2 = sum(1 for i in bpy.data.images if i.get(vfx_pool.VFX_POOL_PROP))
+    assert imgs_after_mo2 == imgs_after_mo1, f"Molotov pooled images doubled: {imgs_after_mo1} -> {imgs_after_mo2}"
+
+    mo_kids_before = [c.as_pointer() for c in r_mo1.children]
+    flame_obj = next(c for c in r_mo1.children if c.get(world_fx.WORLD_FX_PART_PROP) == "fire_flames")
+    assert flame_obj.animation_data is not None and flame_obj.animation_data.action is not None
+    t0 = time.perf_counter()
+    st_mo1 = wf_core.UtilityFxState(**{**st_mo0.__dict__, "intensity": 1.85, "scale": 1.25})
+    world_fx.update_utility_fx(ctx, sess, r_mo1, st_mo1)
+    dt_mo_ms = (time.perf_counter() - t0) * 1000.0
+    assert [c.as_pointer() for c in r_mo1.children] == mo_kids_before, "Animated Molotov live update rebuilt children!"
+    assert flame_obj.animation_data is not None and flame_obj.animation_data.action is not None
+    assert abs(r_mo1.scale.x - 1.25) < 1e-5
+    print(f"UTILITY LIVE SLIDER OK: smoke={dt_sm_ms:.3f}ms, molotov_anim={dt_mo_ms:.3f}ms, shared_imgs={imgs_after_mo1}")
+
+    world_fx.remove_all_world_fx(ctx.scene)
+    _assert_zero_world_fx_orphans()
 
     # ------------------------------------------------------------------
     # 3. Utility FX & Weather Proof Renders (Cycles OPTIX + Blender 5.3 EEVEE)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import bpy
@@ -16,7 +17,7 @@ from mathutils import Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cs2_rigs  # noqa: E402
-from cs2_rigs import attachments, combat_vfx, importer, session, studio, vfx_browser  # noqa: E402
+from cs2_rigs import attachments, combat_vfx, importer, session, studio, vfx_browser, vfx_pool  # noqa: E402
 from cs2_rigs.core import combat_vfx as vfx_core, targets  # noqa: E402
 
 
@@ -146,10 +147,15 @@ def _assert_zero_vfx_orphans() -> None:
         ("meshes", bpy.data.meshes),
         ("lights", bpy.data.lights),
         ("materials", bpy.data.materials),
+        ("node_groups", bpy.data.node_groups),
         ("images", bpy.data.images),
         ("actions", bpy.data.actions),
     ):
-        leftover = [item.name for item in coll if item.get(combat_vfx.VFX_OWNER_PROP)]
+        leftover = [
+            item.name
+            for item in coll
+            if item.get(combat_vfx.VFX_OWNER_PROP) or item.get(vfx_pool.VFX_POOL_PROP)
+        ]
         assert not leftover, f"Orphan VFX {label} left behind: {leftover}"
 
 
@@ -248,6 +254,71 @@ def main() -> None:
         importer.remove_weapon(reopened_ak)
         _assert_zero_vfx_orphans()
         print("TEARDOWN OK: remove_fx & importer.remove_weapon left 0 orphans")
+
+    # ------------------------------------------------------------------
+    # 1B. Shared Pool (vfx_assets_v1.blend) + 2-Weapon Deduplication + Zero-Rebuild Live Sliders
+    # ------------------------------------------------------------------
+    ctx = _reset_scene()
+    wm = ctx.window_manager
+    wm.cs2rig_weapon = "ak47"
+    assert bpy.ops.cs2rig.import_weapon() == {"FINISHED"}
+    ak_a = importer.weapon_root(importer.find_weapon_target(ctx))
+    assert bpy.ops.cs2rig.import_weapon() == {"FINISHED"}
+    ak_b = next(o for o in bpy.data.objects if importer.is_weapon_root(o) and o is not ak_a)
+
+    t0 = time.perf_counter()
+    st_a = vfx_core.default_state(ak_profile, fire_frame=1, preset="thumbnail")
+    combat_vfx.apply_fx(ctx, sess, ak_a, st_a)
+    t_first_ms = (time.perf_counter() - t0) * 1000.0
+    assert sess.cache.vfx_assets_blend.is_file(), "vfx_assets_v1.blend was not written!"
+    pool_imgs_after_1 = sum(1 for i in bpy.data.images if i.get(vfx_pool.VFX_POOL_PROP))
+    assert pool_imgs_after_1 > 0
+
+    # Second weapon must reuse pooled images & shell mesh (image count does NOT double!).
+    t1 = time.perf_counter()
+    combat_vfx.apply_fx(ctx, sess, ak_b, st_a)
+    t_second_ms = (time.perf_counter() - t1) * 1000.0
+    pool_imgs_after_2 = sum(1 for i in bpy.data.images if i.get(vfx_pool.VFX_POOL_PROP))
+    assert pool_imgs_after_2 == pool_imgs_after_1, f"Pooled images doubled: {pool_imgs_after_1} -> {pool_imgs_after_2}"
+    sh_a = _fx_parts(ak_a)["shell"][0].data
+    sh_b = _fx_parts(ak_b)["shell"][0].data
+    assert sh_a is sh_b, "Two AK-47s must share the exact same pooled shell mesh datablock!"
+
+    # Zero-rebuild live slider fast path: intensity & scale preserve exact object pointers and match full rebuild!
+    parts_before = _fx_parts(ak_a)
+    ptrs_before = {k: [o.as_pointer() for o in v] for k, v in parts_before.items()}
+    st_fast = vfx_core.VfxState(**{**st_a.__dict__, "intensity": 2.15, "scale": 1.45})
+    t_fast0 = time.perf_counter()
+    combat_vfx.apply_fx(ctx, sess, ak_a, st_fast)
+    t_fast_ms = (time.perf_counter() - t_fast0) * 1000.0
+    parts_after = _fx_parts(ak_a)
+    ptrs_after = {k: [o.as_pointer() for o in v] for k, v in parts_after.items()}
+    assert ptrs_after == ptrs_before, "Live intensity/scale update rebuilt objects instead of fast-pathing!"
+
+    # Compare fast-updated ak_a numerically against full rebuild on ak_b (force full rebuild by removing first).
+    combat_vfx.remove_fx(ak_b)
+    combat_vfx.apply_fx(ctx, sess, ak_b, st_fast)
+    light_a = _fx_parts(ak_a)["fire_light"][0]
+    light_b = _fx_parts(ak_b)["fire_light"][0]
+    assert abs(light_a.data.energy - light_b.data.energy) < 1e-4, (light_a.data.energy, light_b.data.energy)
+    assert abs(light_a.data.shadow_soft_size - light_b.data.shadow_soft_size) < 1e-5
+    assert (light_a.location - light_b.location).length < 1e-5
+    mz_a = _fx_parts(ak_a)["muzzle_flash"][0]
+    mz_b = _fx_parts(ak_b)["muzzle_flash"][0]
+    assert (mz_a.scale - mz_b.scale).length < 1e-5
+    em_a = mz_a.data.materials[0].node_tree.nodes[combat_vfx._INTENSITY_MULT_NODE_NAME].inputs[1].default_value
+    em_b = mz_b.data.materials[0].node_tree.nodes[combat_vfx._INTENSITY_MULT_NODE_NAME].inputs[1].default_value
+    assert abs(em_a - em_b) < 1e-5, (em_a, em_b)
+
+    # Removing ak_b must keep ak_a's pooled textures/shell intact; removing ak_a must sweep pool to 0 orphans!
+    importer.remove_weapon(ak_b)
+    assert _fx_parts(ak_a)["shell"][0].data.users >= 1
+    importer.remove_weapon(ak_a)
+    _assert_zero_vfx_orphans()
+    print(
+        f"POOL & LIVE SLIDER OK: 1st={t_first_ms:.1f}ms, 2nd(pooled)={t_second_ms:.1f}ms, "
+        f"fast_slider={t_fast_ms:.2f}ms, shared_imgs={pool_imgs_after_1}"
+    )
 
     # ------------------------------------------------------------------
     # 2. M4A1-S (Suppressed muzzle_flash2 vs Unsuppressed muzzle_flash) + USP-S

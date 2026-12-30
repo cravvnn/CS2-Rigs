@@ -301,6 +301,7 @@ def test_load_or_build_catalogue_caches_and_rebuilds(tmp_path):
     c = cache_mod.Cache(tmp_path, "1.42.0.2", "abc123")
     assert c.combat_vfx_file == c.version_dir / "combat_vfx.json"
     assert c.vfx_dir == c.version_dir / "vfx"
+    assert c.vfx_assets_blend == c.vfx_dir / "vfx_assets_v1.blend"
 
     first = vfx.load_or_build_catalogue(conv, Path("pak01_dir.vpk"), c.combat_vfx_file)
     assert conv.calls == 1

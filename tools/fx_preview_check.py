@@ -17,8 +17,11 @@ Verifies:
 
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import bpy
@@ -162,6 +165,88 @@ def main() -> None:
     assert not cs2_rigs.world_fx.list_utility_fx_roots(ctx.scene)
     assert not cs2_rigs.world_fx.has_weather(ctx.scene)
     fx_previews.cancel_all()
+
+    # 4. Persistent warm daemon smoke test: render 3 strips in ONE warm Blender session.
+    daemon_dir = out_dir / "daemon_strips"
+    daemon_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = out_dir / "daemon_cfg.json"
+    cfg_path.write_text(
+        json.dumps({"preview_dir": str(daemon_dir), "overwrite": True, "idle_timeout": 30}),
+        encoding="utf-8",
+    )
+    daemon_cmd = [
+        bpy.app.binary_path,
+        "--background",
+        "--factory-startup",
+        "--python",
+        str(fx_previews.BUILD_SCRIPT),
+        "--",
+        "--daemon",
+        str(cfg_path),
+    ]
+    t_daemon0 = time.perf_counter()
+    proc = subprocess.Popen(
+        daemon_cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        ready = False
+        for line in proc.stdout:
+            ev = fx_previews._parse_daemon_event(line)
+            if ev is not None and ev.get("event") == "ready":
+                ready = True
+                break
+        assert ready, "Warm daemon never emitted ready event!"
+        t_ready = time.perf_counter() - t_daemon0
+
+        daemon_items = [
+            {"kind": "preset", "key": "authentic"},
+            {"kind": "utility", "key": "molotov"},
+            {"kind": "weather", "key": "rain"},
+        ]
+        t_render0 = time.perf_counter()
+        proc.stdin.write(json.dumps({"cmd": "render", "items": daemon_items}) + "\n")
+        proc.stdin.flush()
+
+        done_events: list[dict] = []
+        for line in proc.stdout:
+            ev = fx_previews._parse_daemon_event(line)
+            if ev is not None and ev.get("event") == "done":
+                done_events.append(ev)
+                if len(done_events) >= len(daemon_items):
+                    break
+        t_render = time.perf_counter() - t_render0
+        assert len(done_events) == len(daemon_items), done_events
+        assert all(ev.get("ok") is True for ev in done_events), done_events
+
+        for it in daemon_items:
+            p = daemon_dir / vb.strip_filename(it["kind"], it["key"])
+            assert p.is_file() and p.stat().st_size > 1024, f"Daemon strip missing: {p}"
+            arr = _load_png_topdown(p)
+            assert arr.shape == (vb.STRIP_H, vb.STRIP_W, 4), arr.shape
+
+        proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+        proc.stdin.flush()
+        proc.stdin.close()
+        rc = proc.wait(timeout=15)
+        assert rc == 0, f"Warm daemon exited with code {rc}"
+        print(
+            f"WARM DAEMON OK: ready={t_ready:.2f}s, 3 strips={t_render:.2f}s "
+            f"({t_render / len(daemon_items):.2f}s/strip), exit=0",
+            flush=True,
+        )
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        cfg_path.unlink(missing_ok=True)
+
     cs2_rigs.unregister()
     print("FX_PREVIEW_CHECK OK", flush=True)
 

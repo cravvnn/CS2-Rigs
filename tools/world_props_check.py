@@ -411,6 +411,211 @@ def main() -> None:
     leaked_preview = [i for i in bpy.data.images if i.get(prop_browser._PREVIEW_IMG_PROP)]
     assert len(leaked_preview) == 0, f"Leaked preview images: {leaked_preview}"
     print("PROP BROWSER CHECK: PASSED (0 leaked preview images)", flush=True)
+
+    # 6. Track A: Binary .blend Asset Cache, C-speed Append, 10x Auto-Instancing, Shift+D, Link-to-Cache & Warm Daemon
+    crate_prop = chosen[0][1]
+    crate_blend = world_props.prop_asset_blend_path(sess.cache.version_dir, crate_prop.model_path)
+    if crate_blend.exists():
+        crate_blend.unlink()
+
+    # 6a. Cold .glb import -> auto-bakes binary .blend asset cache
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.cursor.location = Vector((0.0, 0.0, 0.0))
+    t_cold = time.perf_counter()
+    cold_root = world_props.import_world_prop(bpy.context, sess, crate_prop, at_cursor=True, snap_floor=True, link=False)
+    cold_ms = (time.perf_counter() - t_cold) * 1000.0
+    assert crate_blend.is_file() and crate_blend.stat().st_size > 0, f"Expected baked .blend cache at {crate_blend}"
+    cold_low_z = _lowest_world_z(bpy.context, cold_root)
+    assert abs(cold_low_z) < 0.002, f"Cold import floor snap failed: {cold_low_z}"
+    print(f"TRACK-A COLD IMPORT + BAKE: {cold_ms:.1f} ms -> {crate_blend.name} ({crate_blend.stat().st_size:,} bytes)", flush=True)
+
+    # 6b. Reset scene -> C-speed binary .blend append (< 40 ms) with exact floor-snap & packed textures
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.cursor.location = Vector((1.5, -2.0, 0.0))
+    t_append = time.perf_counter()
+    appended_root = world_props.import_world_prop(bpy.context, sess, crate_prop, at_cursor=True, snap_floor=True, link=False)
+    append_ms = (time.perf_counter() - t_append) * 1000.0
+    append_low_z = _lowest_world_z(bpy.context, appended_root)
+    assert abs(append_low_z) < 0.002, f"Append floor snap failed: {append_low_z}"
+    for img in bpy.data.images:
+        if img.type != "RENDER_RESULT":
+            assert img.packed_file is not None, f"Unpacked image in appended prop: {img.name}"
+    print(f"TRACK-A BLEND APPEND: {append_ms:.1f} ms (lowest_z={append_low_z:.5f}m, all images packed)", flush=True)
+    assert append_ms < 40.0, f"Binary .blend append too slow: {append_ms:.1f} ms"
+
+    # 6c. 10x repeated crates -> automatic in-scene instancing (mesh count does NOT multiply by 10!)
+    base_mesh_count = len(bpy.data.meshes)
+    base_mat_count = len(bpy.data.materials)
+    crate_roots = [appended_root]
+    t_inst = time.perf_counter()
+    for i in range(1, 10):
+        scene.cursor.location = Vector((1.5 + i * 1.2, -2.0, 0.0))
+        r = world_props.import_world_prop(bpy.context, sess, crate_prop, at_cursor=True, snap_floor=True, link=False)
+        crate_roots.append(r)
+    inst_ms = (time.perf_counter() - t_inst) * 1000.0
+    assert len(bpy.data.meshes) == base_mesh_count, (
+        f"Instancing failed: expected {base_mesh_count} meshes, got {len(bpy.data.meshes)}"
+    )
+    assert len(bpy.data.materials) == base_mat_count
+    print(f"TRACK-A 9x AUTO-INSTANCING: {inst_ms:.2f} ms total ({inst_ms / 9.0:.3f} ms/prop), meshes={len(bpy.data.meshes)}", flush=True)
+
+    # Remove 1 crate -> other 9 + shared mesh/materials stay intact
+    assert world_props.remove_world_prop(crate_roots[0])
+    assert len(world_props.world_prop_roots()) == 9
+    assert len(bpy.data.meshes) == base_mesh_count
+    assert len(bpy.data.materials) == base_mat_count
+
+    # 6d. Shift+D duplicate of an instanced prop -> remove original -> duplicate survives -> remove all -> 0 orphans
+    for obj in bpy.context.selected_objects:
+        obj.select_set(False)
+    crate_roots[1].select_set(True)
+    for child in crate_roots[1].children_recursive:
+        child.select_set(True)
+    bpy.context.view_layer.objects.active = crate_roots[1]
+    bpy.ops.object.duplicate()
+    assert len(world_props.world_prop_roots()) == 10
+    assert world_props.remove_world_prop(crate_roots[1])
+    assert len(world_props.world_prop_roots()) == 9
+    for r in list(world_props.world_prop_roots()):
+        assert world_props.remove_world_prop(r)
+    assert len(bpy.data.objects) == 0
+    assert len(bpy.data.meshes) == 0
+    assert len(bpy.data.materials) == 0
+    assert len([i for i in bpy.data.images if i.type != "RENDER_RESULT"]) == 0
+    assert len(bpy.data.node_groups) == 0
+    assert len(bpy.data.libraries) == 0
+    print("TRACK-A INSTANCING + SHIFT+D ORPHAN CHECK: EXACT 0 ORPHANS!", flush=True)
+
+    # 6e. Link-to-Cache mode (link=True) -> 0 local meshes, Shift+D safe, EXACT 0 orphans including libraries/collections
+    scene.cursor.location = Vector((0.0, 0.0, 0.0))
+    t_link = time.perf_counter()
+    linked_root = world_props.import_world_prop(bpy.context, sess, crate_prop, at_cursor=True, snap_floor=True, link=True)
+    link_ms = (time.perf_counter() - t_link) * 1000.0
+    assert linked_root.get(world_props.WORLD_PROP_LINKED_PROP) is True
+    assert linked_root.instance_type == "COLLECTION" and linked_root.instance_collection is not None
+    local_meshes = [m for m in bpy.data.meshes if m.library is None]
+    assert len(local_meshes) == 0, f"Link mode created local meshes: {local_meshes}"
+    assert len(bpy.data.libraries) == 1
+
+    # Shift+D duplicate linked instance
+    for obj in bpy.context.selected_objects:
+        obj.select_set(False)
+    linked_root.select_set(True)
+    bpy.context.view_layer.objects.active = linked_root
+    bpy.ops.object.duplicate()
+    assert len(world_props.world_prop_roots()) == 2
+    assert world_props.remove_world_prop(linked_root)
+    assert len(world_props.world_prop_roots()) == 1
+    assert len(bpy.data.libraries) == 1
+    for r in list(world_props.world_prop_roots()):
+        assert world_props.remove_world_prop(r)
+    assert len(bpy.data.objects) == 0
+    assert len(bpy.data.meshes) == 0
+    assert len(bpy.data.materials) == 0
+    assert len(bpy.data.collections) == 0, f"Leaked collections after link removal: {[c.name for c in bpy.data.collections]}"
+    assert len(bpy.data.libraries) == 0, f"Leaked libraries after link removal: {[l.filepath for l in bpy.data.libraries]}"
+    print(f"TRACK-A LINK-TO-CACHE ({link_ms:.1f} ms): 0 local meshes, Shift+D safe, EXACT 0 ORPHANS!", flush=True)
+
+    # 6f. Persistent Warm Daemon smoke test (3 props over one stdin/stdout JSONL session)
+    daemon_props = [chosen[0][1], chosen[1][1], chosen[2][1]]
+    with tempfile.TemporaryDirectory(prefix="cs2rig_daemon_test_") as dtmp:
+        dtmp_path = Path(dtmp)
+        d_thumb_dir = dtmp_path / "thumbs"
+        d_cache_dir = dtmp_path / "cache"
+        # Reuse existing GLB exports by symlinking/copying or let daemon batch-export from VPK cleanly into d_cache_dir
+        cfg_path = dtmp_path / "daemon_cfg.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "cli": str(sess.converter.cli),
+                    "main_package": str(sess.install.main_package),
+                    "maps_dir": str(sess.install.maps_dir) if sess.install.maps_dir else "",
+                    "cache_dir": str(d_cache_dir),
+                    "thumb_dir": str(d_thumb_dir),
+                    "idle_timeout": 60,
+                }
+            ),
+            encoding="utf-8",
+        )
+        dproc = subprocess.Popen(
+            [
+                bpy.app.binary_path,
+                "--background",
+                "--factory-startup",
+                "--python",
+                str(build_script),
+                "--",
+                "--daemon",
+                str(cfg_path),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        try:
+            assert dproc.stdout is not None and dproc.stdin is not None
+            t_start = time.perf_counter()
+            got_ready = False
+            for raw_line in dproc.stdout:
+                line = raw_line.strip()
+                if line.startswith("{"):
+                    ev = json.loads(line)
+                    if ev.get("event") == "ready":
+                        got_ready = True
+                        break
+            ready_ms = (time.perf_counter() - t_start) * 1000.0
+            assert got_ready, "Warm daemon never emitted ready event"
+
+            per_item_ms: list[float] = []
+            for prop in daemon_props:
+                tname = pb.prop_thumb_name(prop.model_path)
+                t_req = time.perf_counter()
+                dproc.stdin.write(
+                    json.dumps(
+                        {
+                            "cmd": "render",
+                            "items": [{"model_path": prop.model_path, "package": prop.package, "thumb_name": tname}],
+                        }
+                    )
+                    + "\n"
+                )
+                dproc.stdin.flush()
+                done_ok = False
+                for raw_line in dproc.stdout:
+                    line = raw_line.strip()
+                    if line.startswith("{"):
+                        ev = json.loads(line)
+                        if ev.get("event") == "done" and ev.get("thumb_name") == tname:
+                            done_ok = bool(ev.get("ok"))
+                            break
+                dt_ms = (time.perf_counter() - t_req) * 1000.0
+                per_item_ms.append(dt_ms)
+                assert done_ok, f"Warm daemon failed to render {prop.model_path}"
+                png = d_thumb_dir / tname
+                blend = world_props.prop_asset_blend_path(d_cache_dir, prop.model_path)
+                assert png.is_file() and png.stat().st_size > 0, f"Daemon missing PNG: {png}"
+                assert blend.is_file() and blend.stat().st_size > 0, f"Daemon missing pre-baked .blend: {blend}"
+
+            dproc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+            dproc.stdin.flush()
+            dproc.stdin.close()
+            rc = dproc.wait(timeout=15)
+            assert rc == 0, f"Warm daemon exited with non-zero code: {rc}"
+            print(
+                f"TRACK-A WARM DAEMON: ready={ready_ms:.0f}ms, renders={[round(x) for x in per_item_ms]}ms (all 3 PNGs + .blend caches verified, rc=0)",
+                flush=True,
+            )
+        finally:
+            if dproc.poll() is None:
+                dproc.kill()
+                dproc.wait()
+
     print("WORLD PROPS E2E CHECK: ALL PASSED!", flush=True)
 
 

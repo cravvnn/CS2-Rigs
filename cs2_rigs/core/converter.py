@@ -343,6 +343,114 @@ class Converter:
             options += ["--gltf_export_materials", "--gltf_textures_adapt"]
         return self._convert(package, path, out_dir, ".glb", options)
 
+    def export_models_batch(
+        self,
+        package: Path,
+        paths: list[str] | tuple[str, ...],
+        out_dir_fn,
+        *,
+        materials: bool = True,
+        threads: int | None = None,
+    ) -> dict[str, Path]:
+        """Export multiple compiled models to `.glb` in batched multi-threaded CLI runs.
+
+        Already-cached `.glb` files are returned immediately without starting the
+        converter. Missing models are chunked safely under Windows command-line
+        limits and exported in one multi-threaded invocation per chunk, falling
+        back per-item only if a chunk fails so one bad model never breaks the batch.
+        """
+        unique = list(dict.fromkeys(paths))
+        results: dict[str, Path] = {}
+        missing: list[tuple[str, Path, Path]] = []
+        for path in unique:
+            out_dir = Path(out_dir_fn(path))
+            target = exported_path(out_dir, path, ".glb")
+            if target.is_file():
+                results[path] = target
+                continue
+            if sys.platform == "win32" and len(str(target)) > WINDOWS_MAX_PATH:
+                raise ConverterError(_too_long(target))
+            missing.append((path, out_dir, target))
+
+        if not missing:
+            return results
+        if len(missing) == 1:
+            path, out_dir, _target = missing[0]
+            results[path] = self.export(package, path, out_dir, clips=(), materials=materials)
+            return results
+
+        n_threads = threads if threads is not None else min(8, os.cpu_count() or 4)
+        chunks: list[list[tuple[str, Path, Path]]] = []
+        current: list[tuple[str, Path, Path]] = []
+        current_len = 0
+        for item in missing:
+            item_len = len(item[0]) + (1 if current else 0)
+            if current and current_len + item_len > 4000:
+                chunks.append(current)
+                current = [item]
+                current_len = len(item[0])
+            else:
+                current.append(item)
+                current_len += item_len
+        if current:
+            chunks.append(current)
+
+        for chunk in chunks:
+            parent = chunk[0][1].parent
+            staging = parent / proc.staging_name(STAGING_PREFIX)
+            chunk_failed = False
+            try:
+                parent.mkdir(parents=True, exist_ok=True)
+                _remove_abandoned(parent)
+                shutil.rmtree(staging, ignore_errors=True)
+                staging.mkdir()
+                args = [
+                    "-i",
+                    str(package),
+                    "-o",
+                    str(staging),
+                    "-d",
+                    "-f",
+                    ",".join(item[0] for item in chunk),
+                    "--threads",
+                    str(n_threads),
+                    "--gltf_export_format",
+                    "glb",
+                ]
+                if materials:
+                    args += ["--gltf_export_materials", "--gltf_textures_adapt"]
+                self._run(args, timeout=EXPORT_TIMEOUT)
+                for path, out_dir, target in chunk:
+                    staged = exported_path(staging, path, ".glb")
+                    if not staged.is_file():
+                        try:
+                            results[path] = self.export(package, path, out_dir, clips=(), materials=materials)
+                        except ConverterError:
+                            pass
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        proc.replace_file(staged, target)
+                    except OSError:
+                        if not target.is_file():
+                            raise
+                    results[path] = target
+            except (ConverterError, OSError):
+                chunk_failed = True
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
+
+            if chunk_failed:
+                for path, out_dir, _target in chunk:
+                    if path in results:
+                        continue
+                    try:
+                        results[path] = self.export(package, path, out_dir, clips=(), materials=materials)
+                    except ConverterError:
+                        pass
+
+        return results
+
     def export_animations(self, package: Path, model_path: str, out_dir: Path) -> Path:
         """Export one model with all its animation clips as .glb (skeleton and clips, no textures)."""
         compiled = model_path if model_path.endswith("_c") else model_path + "_c"

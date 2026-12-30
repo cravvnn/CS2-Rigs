@@ -157,6 +157,8 @@ class Session:
     _custom_hdris_cache: tuple[str, int, list] | None = None
     _vfx_profiles: dict[str, combat_vfx_mod.WeaponVfxProfile] | None = None
     _world_props: list[propbrowse_mod.WorldProp] | None = None
+    _vfx_tex_paths: dict[tuple[str, int], Path] = field(default_factory=dict)
+    _vfx_shell_paths: dict[str, Path] = field(default_factory=dict)
 
     def entries(self) -> list:
         """The package's file listing, read once and shared by the lists that need it."""
@@ -626,10 +628,15 @@ class Session:
     def vfx_texture(self, vtex_path: str, frame: int = 0) -> Path:
         """Export a CS2 combat VFX `.vtex_c` once (single PNG or `.mks` sequence) and return the PNG path."""
         norm = vtex_path.replace("\\", "/").removesuffix("_c") + "_c"
+        cache_key = (norm, int(frame))
+        cached = self._vfx_tex_paths.get(cache_key)
+        if cached is not None and cached.is_file():
+            return cached
         digest = hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
         out_dir = self.cache.vfx_dir / "textures" / digest
         existing = combat_vfx_mod.pick_exported_texture(out_dir, norm, frame=frame)
         if existing is not None:
+            self._vfx_tex_paths[cache_key] = existing
             return existing
         staging = out_dir.parent / proc_mod.staging_name(converter_mod.STAGING_PREFIX)
         try:
@@ -655,15 +662,249 @@ class Session:
         resolved = combat_vfx_mod.pick_exported_texture(out_dir, norm, frame=frame)
         if resolved is None:
             raise SetupError(f"VFX texture '{norm}' was not found after export.")
+        self._vfx_tex_paths[cache_key] = resolved
         return resolved
+
+    def ensure_vfx_textures_batch(self, vtex_paths: list[str] | tuple[str, ...]) -> dict[str, Path]:
+        """Export multiple CS2 VFX `.vtex_c` textures in one multi-threaded CLI batch (including `.mks` sequences)."""
+        unique = list(dict.fromkeys(str(p) for p in vtex_paths if p))
+        if not unique:
+            return {}
+        results: dict[str, Path] = {}
+        missing: list[tuple[str, str, Path]] = []
+        seen_norms: set[str] = set()
+        norm_by_orig: dict[str, str] = {}
+
+        for orig in unique:
+            norm = orig.replace("\\", "/").removesuffix("_c") + "_c"
+            norm_by_orig[orig] = norm
+            cached = self._vfx_tex_paths.get((norm, 0))
+            if cached is not None and cached.is_file():
+                results[orig] = cached
+                continue
+            digest = hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
+            out_dir = self.cache.vfx_dir / "textures" / digest
+            existing = combat_vfx_mod.pick_exported_texture(out_dir, norm, frame=0)
+            if existing is not None:
+                self._vfx_tex_paths[(norm, 0)] = existing
+                results[orig] = existing
+                continue
+            if norm not in seen_norms:
+                seen_norms.add(norm)
+                missing.append((orig, norm, out_dir))
+
+        if missing:
+            n_threads = min(8, os.cpu_count() or 4)
+            chunks: list[list[tuple[str, str, Path]]] = []
+            current: list[tuple[str, str, Path]] = []
+            current_len = 0
+            for item in missing:
+                item_len = len(item[1]) + (1 if current else 0)
+                if current and current_len + item_len > 4000:
+                    chunks.append(current)
+                    current = [item]
+                    current_len = len(item[1])
+                else:
+                    current.append(item)
+                    current_len += item_len
+            if current:
+                chunks.append(current)
+
+            tex_root = self.cache.vfx_dir / "textures"
+            tex_root.mkdir(parents=True, exist_ok=True)
+            for chunk in chunks:
+                staging = tex_root / proc_mod.staging_name(converter_mod.STAGING_PREFIX)
+                try:
+                    shutil.rmtree(staging, ignore_errors=True)
+                    staging.mkdir()
+                    self.converter._run(
+                        [
+                            "-i",
+                            str(self.install.main_package),
+                            "-o",
+                            str(staging),
+                            "-d",
+                            "-f",
+                            ",".join(item[1] for item in chunk),
+                            "--threads",
+                            str(n_threads),
+                        ],
+                        timeout=converter_mod.EXPORT_TIMEOUT,
+                    )
+                    for orig, norm, out_dir in chunk:
+                        base_rel = Path(norm.removesuffix("_c"))
+                        staged_parent = staging / base_rel.parent
+                        if not staged_parent.is_dir():
+                            continue
+                        stem_low = base_rel.stem.lower()
+                        prefix_seq = f"{stem_low}_seq"
+                        prefix_f = f"{stem_low}_f"
+                        matched = [
+                            p
+                            for p in staged_parent.iterdir()
+                            if p.is_file()
+                            and p.suffix.lower() == ".png"
+                            and (
+                                p.stem.lower() == stem_low
+                                or p.stem.lower().startswith(prefix_seq)
+                                or p.stem.lower().startswith(prefix_f)
+                            )
+                        ]
+                        if not matched:
+                            continue
+                        target_parent = out_dir / base_rel.parent
+                        target_parent.mkdir(parents=True, exist_ok=True)
+                        for src_file in matched:
+                            dst_file = target_parent / src_file.name
+                            tmp_file = proc_mod.temp_name(dst_file)
+                            try:
+                                shutil.copy2(src_file, tmp_file)
+                                proc_mod.replace_file(tmp_file, dst_file)
+                            except OSError:
+                                tmp_file.unlink(missing_ok=True)
+                        resolved = combat_vfx_mod.pick_exported_texture(out_dir, norm, frame=0)
+                        if resolved is not None:
+                            self._vfx_tex_paths[(norm, 0)] = resolved
+                except Exception:
+                    pass
+                finally:
+                    shutil.rmtree(staging, ignore_errors=True)
+
+        # Populate results for all requested paths, falling back cleanly per-path if any missed the batch.
+        for orig in unique:
+            if orig in results:
+                continue
+            norm = norm_by_orig[orig]
+            cached = self._vfx_tex_paths.get((norm, 0))
+            if cached is not None and cached.is_file():
+                results[orig] = cached
+                continue
+            try:
+                results[orig] = self.vfx_texture(orig, frame=0)
+            except Exception:
+                continue
+        return results
 
     def vfx_shell_glb(self, model_path: str) -> Path:
         """Export a CS2 3D shell casing `.vmdl_c` once into the VFX shell cache and return its `.glb` path."""
         norm = model_path.replace("\\", "/")
         compiled = norm if norm.endswith("_c") else norm + "_c"
+        cached = self._vfx_shell_paths.get(compiled)
+        if cached is not None and cached.is_file():
+            return cached
         stem = Path(compiled.removesuffix("_c")).stem
         out_dir = self.cache.vfx_dir / "shells" / stem
-        return self.converter.export(self.install.main_package, compiled, out_dir, clips=(), materials=True)
+        result = self.converter.export(self.install.main_package, compiled, out_dir, clips=(), materials=True)
+        self._vfx_shell_paths[compiled] = result
+        return result
+
+    def ensure_vfx_shells_batch(self, model_paths: list[str] | tuple[str, ...]) -> dict[str, Path]:
+        """Export multiple CS2 3D shell casing `.vmdl_c` models in one multi-threaded GLB CLI run."""
+        unique = list(dict.fromkeys(str(p) for p in model_paths if p))
+        if not unique:
+            return {}
+        results: dict[str, Path] = {}
+        missing: list[tuple[str, str, Path, Path]] = []
+        seen_compiled: set[str] = set()
+        compiled_by_orig: dict[str, str] = {}
+
+        for orig in unique:
+            norm = orig.replace("\\", "/")
+            compiled = norm if norm.endswith("_c") else norm + "_c"
+            compiled_by_orig[orig] = compiled
+            cached = self._vfx_shell_paths.get(compiled)
+            if cached is not None and cached.is_file():
+                results[orig] = cached
+                continue
+            stem = Path(compiled.removesuffix("_c")).stem
+            out_dir = self.cache.vfx_dir / "shells" / stem
+            target = exported_path(out_dir, compiled, ".glb")
+            if target.is_file():
+                self._vfx_shell_paths[compiled] = target
+                results[orig] = target
+                continue
+            if compiled not in seen_compiled:
+                seen_compiled.add(compiled)
+                missing.append((orig, compiled, out_dir, target))
+
+        if len(missing) == 1:
+            orig, compiled, _out_dir, _target = missing[0]
+            try:
+                results[orig] = self.vfx_shell_glb(orig)
+            except Exception:
+                pass
+        elif len(missing) > 1:
+            n_threads = min(8, os.cpu_count() or 4)
+            chunks: list[list[tuple[str, str, Path, Path]]] = []
+            current: list[tuple[str, str, Path, Path]] = []
+            current_len = 0
+            for item in missing:
+                item_len = len(item[1]) + (1 if current else 0)
+                if current and current_len + item_len > 4000:
+                    chunks.append(current)
+                    current = [item]
+                    current_len = len(item[1])
+                else:
+                    current.append(item)
+                    current_len += item_len
+            if current:
+                chunks.append(current)
+
+            shells_root = self.cache.vfx_dir / "shells"
+            shells_root.mkdir(parents=True, exist_ok=True)
+            for chunk in chunks:
+                staging = shells_root / proc_mod.staging_name(converter_mod.STAGING_PREFIX)
+                try:
+                    shutil.rmtree(staging, ignore_errors=True)
+                    staging.mkdir()
+                    self.converter._run(
+                        [
+                            "-i",
+                            str(self.install.main_package),
+                            "-o",
+                            str(staging),
+                            "-d",
+                            "-f",
+                            ",".join(item[1] for item in chunk),
+                            "--threads",
+                            str(n_threads),
+                            "--gltf_export_format",
+                            "glb",
+                            "--gltf_export_materials",
+                            "--gltf_textures_adapt",
+                        ],
+                        timeout=converter_mod.EXPORT_TIMEOUT,
+                    )
+                    for orig, compiled, _out_dir, target in chunk:
+                        staged = exported_path(staging, compiled, ".glb")
+                        if not staged.is_file():
+                            continue
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_file = proc_mod.temp_name(target)
+                        try:
+                            shutil.copy2(staged, tmp_file)
+                            proc_mod.replace_file(tmp_file, target)
+                            self._vfx_shell_paths[compiled] = target
+                        except OSError:
+                            tmp_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                finally:
+                    shutil.rmtree(staging, ignore_errors=True)
+
+        for orig in unique:
+            if orig in results:
+                continue
+            compiled = compiled_by_orig[orig]
+            cached = self._vfx_shell_paths.get(compiled)
+            if cached is not None and cached.is_file():
+                results[orig] = cached
+                continue
+            try:
+                results[orig] = self.vfx_shell_glb(orig)
+            except Exception:
+                continue
+        return results
 
 
 def _stored_version(path: Path) -> int | None:

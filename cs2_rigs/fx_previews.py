@@ -1,7 +1,9 @@
 """Non-blocking on-demand and batch background 12-frame FX preview strip manager.
 
-Runs `fx_preview_build.py` in headless Blender subprocesses tracked by `core.proc.Tracker`
-so the user's Blender UI stays responsive and all workers terminate cleanly on close/load/unregister.
+Drives a persistent warm headless Blender daemon (`fx_preview_build.py --daemon`)
+tracked by `core.proc.Tracker` so the user's Blender UI stays responsive, EEVEE
+shaders and `vfx_pool` stay warm across strips, and all workers terminate cleanly
+on idle, cancel, close, load, or unregister.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from pathlib import Path
 
 import bpy
@@ -21,9 +24,9 @@ from .core import combat_vfx as vfx_core
 from .core import log as log_mod
 from .core import proc as proc_mod
 from .core import vfxbrowse as vb
-from .core import world_fx as wf_core
 
 BUILD_SCRIPT = Path(__file__).with_name("fx_preview_build.py")
+DAEMON_IDLE_TIMEOUT = 60.0
 
 
 def strip_path(preview_dir: Path, kind: str, key: str) -> Path:
@@ -57,72 +60,181 @@ def cached_count(preview_dir: Path, items: list[tuple[str, str]] | None = None) 
     return (made, len(targets))
 
 
-def _run_build_subprocess(
-    blender_bin: str,
-    preview_dir: Path,
-    items: list[tuple[str, str]],
-    *,
-    is_cancelled,
-    set_process,
-    timeout: int = 180,
-) -> bool:
-    """Spawn one headless Blender process to render `items` into `preview_dir`."""
-    job_file: Path | None = None
+def _parse_daemon_event(line: str) -> dict | None:
+    s = line.strip()
+    if not s.startswith("{"):
+        return None
     try:
-        preview_dir.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "preview_dir": str(preview_dir),
-            "items": [{"kind": k, "key": v} for k, v in items],
-            "overwrite": False,
-        }
-        fd, tmp_path = tempfile.mkstemp(prefix="cs2rig_fx_strip_", suffix=".json")
-        job_file = Path(tmp_path)
-        with open(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle)
+        data = json.loads(s)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) and "event" in data else None
 
-        cmd = [
-            str(blender_bin),
-            "--background",
-            "--factory-startup",
-            "--python",
-            str(BUILD_SCRIPT),
-            "--",
-            str(job_file),
-        ]
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=proc_mod.creation_flags(),
-        )
-        set_process(process)
-        proc_mod.track(process)
+
+class _WarmFxDaemon:
+    """Manages one persistent `fx_preview_build.py --daemon` headless Blender process."""
+
+    def __init__(
+        self,
+        blender_bin: str,
+        preview_dir: Path,
+        *,
+        idle_timeout: float = DAEMON_IDLE_TIMEOUT,
+        set_process: Callable[[subprocess.Popen | None], None] | None = None,
+    ) -> None:
+        self._blender = str(blender_bin)
+        self._preview_dir = Path(preview_dir)
+        self._idle_timeout = float(idle_timeout)
+        self._set_process = set_process
+        self._process: subprocess.Popen | None = None
+        self._cfg_file: Path | None = None
+        self._closed = False
+
+    @property
+    def alive(self) -> bool:
+        return self._process is not None and self._process.poll() is None
+
+    def start(self, *, is_cancelled: Callable[[], bool]) -> bool:
+        if self.alive:
+            return True
+        self.close()
+        self._closed = False
         try:
-            if is_cancelled():
-                proc_mod.kill_tree(process)
-                return False
-            process.wait(timeout=timeout)
-            return process.returncode == 0
-        except subprocess.TimeoutExpired:
-            proc_mod.kill_tree(process)
+            self._preview_dir.mkdir(parents=True, exist_ok=True)
+            cfg = {
+                "preview_dir": str(self._preview_dir),
+                "overwrite": False,
+                "idle_timeout": self._idle_timeout,
+            }
+            fd, tmp_path = tempfile.mkstemp(prefix="cs2rig_fx_daemon_", suffix=".json")
+            self._cfg_file = Path(tmp_path)
+            with open(fd, "w", encoding="utf-8") as handle:
+                json.dump(cfg, handle)
+
+            cmd = [
+                self._blender,
+                "--background",
+                "--factory-startup",
+                "--python",
+                str(BUILD_SCRIPT),
+                "--",
+                "--daemon",
+                str(self._cfg_file),
+            ]
+            process = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=proc_mod.creation_flags(),
+            )
+            self._process = process
+            if self._set_process is not None:
+                self._set_process(process)
+            proc_mod.track(process)
+
+            # Wait for {"event": "ready"} from daemon stdout.
+            assert process.stdout is not None
+            for raw in process.stdout:
+                if is_cancelled():
+                    self.close()
+                    return False
+                ev = _parse_daemon_event(raw)
+                if ev is not None and ev.get("event") == "ready":
+                    return True
+            self.close()
             return False
-        finally:
-            proc_mod.discard(process)
-            set_process(None)
-    except Exception:
-        log_mod.logger.exception("background FX preview strip subprocess failed")
-        return False
-    finally:
-        if job_file is not None:
-            job_file.unlink(missing_ok=True)
+        except Exception:
+            log_mod.logger.exception("warm FX preview daemon failed to start")
+            self.close()
+            return False
+
+    def render_items(
+        self,
+        items: list[tuple[str, str]],
+        *,
+        is_cancelled: Callable[[], bool],
+        on_done: Callable[[str, str, bool], None] | None = None,
+    ) -> bool:
+        if not items:
+            return True
+        if not self.alive and not self.start(is_cancelled=is_cancelled):
+            return False
+        proc = self._process
+        if proc is None or proc.stdin is None or proc.stdout is None:
+            return False
+
+        payload = {
+            "cmd": "render",
+            "items": [{"kind": k, "key": v} for k, v in items],
+        }
+        try:
+            proc.stdin.write(json.dumps(payload) + "\n")
+            proc.stdin.flush()
+        except OSError:
+            self.close()
+            return False
+
+        remaining = len(items)
+        try:
+            for raw in proc.stdout:
+                if is_cancelled():
+                    self.close()
+                    return False
+                ev = _parse_daemon_event(raw)
+                if ev is None:
+                    continue
+                if ev.get("event") == "done":
+                    kind = str(ev.get("kind", ""))
+                    key = str(ev.get("key", ""))
+                    ok = bool(ev.get("ok", False))
+                    if on_done is not None:
+                        on_done(kind, key, ok)
+                    remaining -= 1
+                    if remaining <= 0:
+                        return True
+        except OSError:
+            pass
+        self.close()
+        return remaining <= 0
+
+    def close(self) -> None:
+        self._closed = True
+        proc = self._process
+        self._process = None
+        if self._set_process is not None:
+            self._set_process(None)
+        if proc is not None:
+            try:
+                if proc.poll() is None and proc.stdin is not None:
+                    try:
+                        proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                        proc.stdin.flush()
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc_mod.kill_tree(proc)
+            finally:
+                proc_mod.discard(proc)
+        if self._cfg_file is not None:
+            self._cfg_file.unlink(missing_ok=True)
+            self._cfg_file = None
 
 
 class FxPreviewWorker:
-    """Single background worker that renders uncached FX strips on demand (most recent first)."""
+    """Single background worker driving one persistent warm FX daemon on demand (auto-shutdown on 60s idle)."""
 
-    def __init__(self, blender_bin: str, preview_dir: Path) -> None:
+    def __init__(self, blender_bin: str, preview_dir: Path, *, idle_timeout: float = DAEMON_IDLE_TIMEOUT) -> None:
         self._blender = str(blender_bin)
         self._preview_dir = Path(preview_dir)
+        self._idle_timeout = float(idle_timeout)
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._cancel = False
@@ -131,6 +243,12 @@ class FxPreviewWorker:
         self._failed: set[tuple[str, str]] = set()
         self._tracker = proc_mod.Tracker()
         self._process: subprocess.Popen | None = None
+        self._daemon = _WarmFxDaemon(
+            self._blender,
+            self._preview_dir,
+            idle_timeout=self._idle_timeout,
+            set_process=self._set_process,
+        )
         self._thread = threading.Thread(target=self._run, name="CS2RigFxPreviews", daemon=True)
         self._thread.start()
 
@@ -169,6 +287,7 @@ class FxPreviewWorker:
             self._queue.clear()
         self._wake.set()
         self._tracker.cancel()
+        self._daemon.close()
         process = self._process
         if process is not None:
             proc_mod.kill_tree(process)
@@ -182,39 +301,49 @@ class FxPreviewWorker:
             return token
 
     def _run(self) -> None:
+        last_activity = time.monotonic()
         with proc_mod.tracked(self._tracker):
-            while True:
-                self._wake.wait(timeout=0.5)
-                self._wake.clear()
-                with self._lock:
-                    if self._cancel:
-                        return
-                token = self._pop_next()
-                if token is None:
-                    continue
-                if has_strip(self._preview_dir, token[0], token[1]):
+            try:
+                while True:
+                    self._wake.wait(timeout=0.5)
+                    self._wake.clear()
+                    with self._lock:
+                        if self._cancel:
+                            return
+                    token = self._pop_next()
+                    if token is None:
+                        if self._daemon.alive and (time.monotonic() - last_activity) >= self._idle_timeout:
+                            self._daemon.close()
+                        continue
+                    if has_strip(self._preview_dir, token[0], token[1]):
+                        with self._lock:
+                            self._in_flight.discard(token)
+                        continue
+
+                    ok_flag = [False]
+
+                    def _on_done(_k: str, _v: str, ok: bool) -> None:
+                        ok_flag[0] = ok
+
+                    self._daemon.render_items(
+                        [token],
+                        is_cancelled=lambda: self._cancel,
+                        on_done=_on_done,
+                    )
+                    last_activity = time.monotonic()
                     with self._lock:
                         self._in_flight.discard(token)
-                    continue
-                _run_build_subprocess(
-                    self._blender,
-                    self._preview_dir,
-                    [token],
-                    is_cancelled=lambda: self._cancel,
-                    set_process=self._set_process,
-                    timeout=120,
-                )
-                with self._lock:
-                    self._in_flight.discard(token)
-                    if not has_strip(self._preview_dir, token[0], token[1]) and not self._cancel:
-                        self._failed.add(token)
+                        if not ok_flag[0] and not has_strip(self._preview_dir, token[0], token[1]) and not self._cancel:
+                            self._failed.add(token)
+            finally:
+                self._daemon.close()
 
     def _set_process(self, process: subprocess.Popen | None) -> None:
         self._process = process
 
 
 class FxBatchJob:
-    """Batch background builder for all uncached FX preview strips with live progress & cancel."""
+    """Batch background builder running ONE persistent warm daemon over all uncached FX strips."""
 
     def __init__(
         self,
@@ -232,6 +361,12 @@ class FxBatchJob:
         self._cancel = False
         self._tracker = proc_mod.Tracker()
         self._process: subprocess.Popen | None = None
+        self._daemon = _WarmFxDaemon(
+            self._blender,
+            self._preview_dir,
+            idle_timeout=DAEMON_IDLE_TIMEOUT,
+            set_process=self._set_process,
+        )
         self._thread = threading.Thread(target=self._run, name="CS2RigFxBatch", daemon=True)
         self._thread.start()
 
@@ -250,6 +385,7 @@ class FxBatchJob:
     def cancel(self) -> None:
         self._cancel = True
         self._tracker.cancel()
+        self._daemon.close()
         process = self._process
         if process is not None:
             proc_mod.kill_tree(process)
@@ -261,22 +397,21 @@ class FxBatchJob:
         try:
             with proc_mod.tracked(self._tracker):
                 todo = [(k, v) for k, v in self._items if not has_strip(self._preview_dir, k, v)]
-                chunk_size = 2
-                for idx in range(0, len(todo), chunk_size):
-                    if self._cancel:
-                        break
-                    chunk = todo[idx : idx + chunk_size]
-                    _run_build_subprocess(
-                        self._blender,
-                        self._preview_dir,
-                        chunk,
-                        is_cancelled=lambda: self._cancel,
-                        set_process=self._set_process,
-                        timeout=180,
-                    )
-                    self.done = sum(1 for k, v in self._items if has_strip(self._preview_dir, k, v))
+                if not todo or self._cancel:
+                    return
+
+                def _on_done(_k: str, _v: str, _ok: bool) -> None:
+                    self.done = min(self.total, self.done + 1)
+
+                self._daemon.render_items(
+                    todo,
+                    is_cancelled=lambda: self._cancel,
+                    on_done=_on_done,
+                )
         except Exception as exc:
             self.error = str(exc)
+        finally:
+            self._daemon.close()
 
 
 _lock = threading.Lock()

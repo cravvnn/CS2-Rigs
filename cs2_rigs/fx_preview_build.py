@@ -26,8 +26,10 @@ import importlib
 import json
 import math
 import os
+import queue
 import sys
 import tempfile
+import threading
 from dataclasses import replace
 from pathlib import Path
 
@@ -46,6 +48,7 @@ importer = importlib.import_module(f"{_package}.importer")
 png_mod = importlib.import_module(f"{_package}.core.png")
 session_mod = importlib.import_module(f"{_package}.session")
 vfxbrowse = importlib.import_module(f"{_package}.core.vfxbrowse")
+vfx_pool = importlib.import_module(f"{_package}.vfx_pool")
 world_fx = importlib.import_module(f"{_package}.world_fx")
 world_fx_core = importlib.import_module(f"{_package}.core.world_fx")
 
@@ -143,7 +146,10 @@ def _configure_eevee(scene: bpy.types.Scene) -> None:
     scene.render.resolution_x = FRAME_W
     scene.render.resolution_y = FRAME_H
     scene.render.resolution_percentage = 100
-    scene.render.image_settings.file_format = "PNG"
+    try:
+        scene.render.image_settings.file_format = "TARGA_RAW"
+    except TypeError:
+        scene.render.image_settings.file_format = "PNG"
     scene.render.image_settings.color_mode = "RGBA"
     try:
         scene.view_settings.view_transform = "AgX"
@@ -273,16 +279,18 @@ def _render_frames(
 ) -> list[np.ndarray]:
     """Render each frame in `frame_numbers` and return top-down (H, W, 4) float32 numpy arrays."""
     frames: list[np.ndarray] = []
+    use_tga = scene.render.image_settings.file_format == "TARGA_RAW"
+    ext = ".tga" if use_tga else ".png"
     with tempfile.TemporaryDirectory(prefix="cs2rig_fx_strip_") as tmp_dir:
-        tmp_png = Path(tmp_dir) / "frame.png"
-        scene.render.filepath = str(tmp_png)
+        tmp_frame = Path(tmp_dir) / f"frame{ext}"
+        scene.render.filepath = str(tmp_frame)
         for idx, frame_no in enumerate(frame_numbers):
             scene.frame_set(int(frame_no))
             if per_frame_hook is not None:
                 per_frame_hook(idx, int(frame_no))
             bpy.context.view_layer.update()
             bpy.ops.render.render(write_still=True)
-            img = bpy.data.images.load(str(tmp_png), check_existing=False)
+            img = bpy.data.images.load(str(tmp_frame), check_existing=False)
             try:
                 w, h = img.size[0], img.size[1]
                 buf = np.empty(w * h * 4, dtype=np.float32)
@@ -573,10 +581,361 @@ def run(job: dict) -> int:
     return rendered
 
 
+def _sweep_unused_non_pool_datablocks() -> None:
+    """Purge 0-user temporary stage datablocks while keeping `vfx_pool` assets warm in memory."""
+    for coll in (
+        bpy.data.meshes,
+        bpy.data.lights,
+        bpy.data.cameras,
+        bpy.data.materials,
+        bpy.data.node_groups,
+        bpy.data.actions,
+        bpy.data.images,
+    ):
+        for item in list(coll):
+            try:
+                if item.users == 0 and not item.get(vfx_pool.VFX_POOL_PROP):
+                    coll.remove(item)
+            except ReferenceError:
+                pass
+
+
+class _WarmStripRenderer:
+    """Persistent warm Blender/EEVEE renderer that reuses Session, vfx_pool, and hero weapon across strips."""
+
+    def __init__(self, sess: session_mod.Session | None) -> None:
+        self.sess = sess
+        self.scene = _reset_scene()
+        _configure_world_black(self.scene)
+        _configure_eevee(self.scene)
+        self._weapon_key: str = ""
+        self._weapon_root: bpy.types.Object | None = None
+        self._stage_objs: list[bpy.types.Object] = []
+
+        if self.sess is not None:
+            try:
+                self.sess.ensure_vfx_textures_batch(vfx_pool.CORE_VFX_TEXTURES)
+            except Exception:
+                pass
+
+    def _clear_stage(self) -> None:
+        for obj in self._stage_objs:
+            try:
+                if obj.name in bpy.data.objects:
+                    bpy.data.objects.remove(obj, do_unlink=True)
+            except ReferenceError:
+                pass
+        self._stage_objs.clear()
+
+    def _clear_weapon(self) -> None:
+        if self._weapon_root is not None:
+            try:
+                if self._weapon_root.name in bpy.data.objects:
+                    combat_vfx.remove_fx(self._weapon_root)
+                    importer.remove_weapon(self._weapon_root)
+            except Exception:
+                pass
+        self._weapon_root = None
+        self._weapon_key = ""
+
+    def _clear_world_fx(self) -> None:
+        world_fx.remove_all_world_fx(self.scene)
+
+    def _render_weapon_warm(self, kind: str, key: str) -> list[np.ndarray]:
+        if self.sess is None:
+            self.sess = session_mod.get()
+        self._clear_world_fx()
+        self._clear_stage()
+
+        weapon_key = key if kind == "weapon" else _PRESET_HERO_WEAPON.get(key, "ak47")
+        weapon = self.sess.weapon_by_key(weapon_key) or self.sess.weapon_by_key("ak47")
+        if weapon is None:
+            weapons = self.sess.weapons_list()
+            if not weapons:
+                raise RuntimeError("No CS2 weapons available in catalog for FX preview strip.")
+            weapon = weapons[0]
+
+        if self._weapon_root is not None and self._weapon_key == weapon.key and self._weapon_root.name in bpy.data.objects:
+            combat_vfx.remove_fx(self._weapon_root)
+            root = self._weapon_root
+        else:
+            self._clear_weapon()
+            root = importer.import_weapon(bpy.context, self.sess, weapon)
+            self._weapon_root = root
+            self._weapon_key = weapon.key
+
+        objs = [root, *root.children_recursive]
+        lo, hi = _mesh_world_bounds(bpy.context, objs)
+        center = (lo + hi) * 0.5
+        extent = hi - lo
+        floor_z = float(lo.z) - 0.14
+
+        floor_mat = _make_matte_material("FxStrip_FloorMat", (0.014, 0.015, 0.018), roughness=0.80)
+        self._stage_objs.append(_add_plane(self.scene, "FxStrip_Floor", 12.0, floor_z, floor_mat))
+
+        profile = self.sess.vfx_profile(weapon.key)
+        try:
+            base_state = combat_vfx_core.default_state(profile, fire_frame=2)
+        except Exception:
+            base_state = combat_vfx_core.VfxState(weapon_key=weapon.key, fire_frame=2)
+
+        if kind == "preset":
+            state = combat_vfx_core.apply_preset_to_state(base_state, profile, key)
+            burst_count = 3 if key == "burst" else 1
+            state = replace(
+                state,
+                mode=combat_vfx_core.MODE_BURST,
+                fire_frame=2,
+                burst_count=burst_count,
+                floor_z=floor_z,
+            )
+        else:
+            state = replace(
+                base_state,
+                preset="authentic",
+                mode=combat_vfx_core.MODE_BURST,
+                fire_frame=2,
+                burst_count=1,
+                floor_z=floor_z,
+            )
+
+        combat_vfx.apply_fx(bpy.context, self.sess, root, state)
+
+        if extent.x >= extent.y:
+            forward = Vector((1.0, 0.0, 0.0))
+        else:
+            forward = Vector((0.0, 1.0, 0.0))
+        fx_parts = [
+            o
+            for o in root.children_recursive
+            if o.get(combat_vfx.VFX_PART_PROP) in ("muzzle_flash", "muzzle_light", "tracer")
+        ]
+        if fx_parts:
+            delta = fx_parts[0].matrix_world.translation - center
+            delta.z = 0.0
+            if delta.length > 0.05:
+                forward = delta.normalized()
+
+        world_up = Vector((0.0, 0.0, 1.0))
+        cam_side = forward.cross(world_up).normalized()
+        gun_len = max(0.35, float(max(extent.x, extent.y)))
+        gun_h = max(0.16, float(extent.z))
+
+        target = center + forward * (gun_len * 0.36) + Vector((0.0, 0.0, gun_h * 0.06))
+        cam_dist = max(0.95, gun_len * 1.48)
+        cam_pos = target + cam_side * cam_dist + Vector((0.0, 0.0, gun_h * 0.24))
+
+        cam_data = bpy.data.cameras.new("FxStrip_Cam")
+        cam_data.lens = 52.0
+        cam_data.clip_start = 0.02
+        cam_data.clip_end = 100.0
+        cam = bpy.data.objects.new("FxStrip_Cam", cam_data)
+        self.scene.collection.objects.link(cam)
+        cam.location = cam_pos
+        cam.rotation_euler = (target - cam_pos).to_track_quat("-Z", "Y").to_euler()
+        self.scene.camera = cam
+        self._stage_objs.append(cam)
+
+        self._stage_objs.append(
+            _add_light(
+                self.scene,
+                "FxStrip_Rim",
+                "AREA",
+                center - cam_side * (cam_dist * 0.9) + Vector((0.0, 0.0, gun_len * 1.1)),
+                center,
+                energy=95.0,
+                color=(0.78, 0.88, 1.0),
+                size=gun_len * 1.4,
+            )
+        )
+        self._stage_objs.append(
+            _add_light(
+                self.scene,
+                "FxStrip_Key",
+                "AREA",
+                center + cam_side * (cam_dist * 0.85) - forward * (gun_len * 0.4) + Vector((0.0, 0.0, gun_len * 0.7)),
+                center,
+                energy=42.0,
+                color=(0.98, 0.96, 0.94),
+                size=gun_len * 1.2,
+            )
+        )
+
+        frames = _render_frames(self.scene, list(range(1, STRIP_FRAMES + 1)))
+        combat_vfx.remove_fx(root)
+        self._clear_stage()
+        _sweep_unused_non_pool_datablocks()
+        return frames
+
+    def _setup_arena_warm(self, *, is_weather: bool) -> tuple[bpy.types.Object, bpy.types.Object]:
+        before = set(self.scene.collection.objects)
+        cam, spot = _setup_wide_arena(self.scene, is_weather=is_weather)
+        for obj in self.scene.collection.objects:
+            if obj not in before:
+                self._stage_objs.append(obj)
+        return cam, spot
+
+    def _render_utility_warm(self, key: str) -> list[np.ndarray]:
+        self._clear_weapon()
+        self._clear_world_fx()
+        self._clear_stage()
+        cam, _spot = self._setup_arena_warm(is_weather=False)
+
+        if key == "smoke_sprite":
+            state = world_fx_core.default_utility_state(
+                "smoke_grenade",
+                start_frame=1,
+                mode=world_fx_core.MODE_ANIMATED,
+                smoke_style=world_fx_core.SMOKE_STYLE_SPRITE,
+            )
+        else:
+            fx_type = key if key in world_fx_core.UTILITY_SPECS else "smoke_grenade"
+            state = world_fx_core.default_utility_state(
+                fx_type,
+                start_frame=1,
+                mode=world_fx_core.MODE_ANIMATED,
+            )
+
+        if key in ("molotov", "incendiary"):
+            cam.location = Vector((0.0, -7.2, 2.5))
+            cam.rotation_euler = (Vector((0.0, 0.0, 1.0)) - cam.location).to_track_quat("-Z", "Y").to_euler()
+        elif key == "flashbang":
+            cam.location = Vector((0.0, -6.2, 2.1))
+            cam.rotation_euler = (Vector((0.0, 0.0, 1.2)) - cam.location).to_track_quat("-Z", "Y").to_euler()
+
+        world_fx.spawn_utility_fx(bpy.context, self.sess, state, location=(0.0, 0.0, 0.0))
+        frame_numbers = _UTILITY_FRAMES.get(key, tuple(range(1, STRIP_FRAMES + 1)))
+        frames = _render_frames(self.scene, frame_numbers)
+        self._clear_world_fx()
+        self._clear_stage()
+        _sweep_unused_non_pool_datablocks()
+        return frames
+
+    def _render_weather_warm(self, key: str) -> list[np.ndarray]:
+        self._clear_weapon()
+        self._clear_world_fx()
+        self._clear_stage()
+        _cam, spot = self._setup_arena_warm(is_weather=True)
+
+        wtype = key if key in world_fx_core.WEATHER_SPECS else "rain"
+        base = world_fx_core.default_weather_state(wtype, floor_z=0.0, freeze_mode=False)
+        state = replace(
+            base,
+            bounds_radius=8.5,
+            bounds_height=7.5,
+            density=min(3.5, base.density * 1.45),
+            intensity=min(4.0, base.intensity * 1.25),
+        )
+        world_fx.apply_weather(bpy.context, state, location=(0.0, 0.0, 0.0))
+
+        def _hook(idx: int, _frame_no: int) -> None:
+            if wtype == "fog_volume":
+                ang = (idx / float(STRIP_FRAMES)) * math.tau
+                spot.location = Vector((-2.6 + math.sin(ang) * 1.8, 4.2 + math.cos(ang) * 0.9, 7.6))
+                spot.rotation_euler = (Vector((0.0, 0.0, 1.1)) - spot.location).to_track_quat("-Z", "Y").to_euler()
+
+        frames = _render_frames(self.scene, _WEATHER_FRAMES, per_frame_hook=_hook)
+        self._clear_world_fx()
+        self._clear_stage()
+        _sweep_unused_non_pool_datablocks()
+        return frames
+
+    def render_item(self, preview_dir: Path, kind: str, key: str, *, overwrite: bool = False) -> Path:
+        target_png = Path(preview_dir) / vfxbrowse.strip_filename(kind, key)
+        if not overwrite and target_png.is_file() and target_png.stat().st_size > 0:
+            return target_png
+        if kind in ("preset", "weapon"):
+            frames = self._render_weapon_warm(kind, key)
+        elif kind == "utility":
+            frames = self._render_utility_warm(key)
+        elif kind == "weather":
+            frames = self._render_weather_warm(key)
+        else:
+            raise ValueError(f"Unsupported FX strip kind: {kind!r}")
+        write_strip_png(target_png, frames)
+        return target_png
+
+
+def run_daemon(config: dict) -> int:
+    """Persistent warm JSONL daemon: renders strips on demand without restarting Blender."""
+    preview_dir = Path(config["preview_dir"])
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    overwrite = bool(config.get("overwrite", False))
+    idle_timeout = float(config.get("idle_timeout", 60.0))
+
+    sess: session_mod.Session | None = None
+    try:
+        sess = session_mod.get()
+    except Exception:
+        sess = None
+
+    renderer = _WarmStripRenderer(sess)
+
+    # Read stdin lines on a tiny background thread so idle_timeout works cleanly on Windows.
+    line_q: queue.Queue[str | None] = queue.Queue()
+
+    def _stdin_reader() -> None:
+        try:
+            for raw in sys.stdin:
+                line_q.put(raw)
+        except Exception:
+            pass
+        finally:
+            line_q.put(None)
+
+    threading.Thread(target=_stdin_reader, daemon=True).start()
+    print(json.dumps({"event": "ready"}), flush=True)
+
+    rendered = 0
+    while True:
+        try:
+            raw = line_q.get(timeout=idle_timeout if idle_timeout > 0 else None)
+        except queue.Empty:
+            break
+        if raw is None:
+            break
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        cmd = str(msg.get("cmd", "")).strip().lower()
+        if cmd == "quit":
+            break
+        if cmd == "render":
+            items = list(msg.get("items", []))
+            for item in items:
+                kind = str(item.get("kind", "")).strip().lower()
+                key = str(item.get("key", "")).strip().lower()
+                if not kind or not key:
+                    continue
+                ok = False
+                try:
+                    renderer.render_item(preview_dir, kind, key, overwrite=overwrite)
+                    ok = True
+                    rendered += 1
+                except Exception as exc:
+                    print(json.dumps({"event": "error", "kind": kind, "key": key, "error": str(exc)}), flush=True)
+                print(json.dumps({"event": "done", "kind": kind, "key": key, "ok": ok}), flush=True)
+
+    renderer._clear_weapon()
+    renderer._clear_world_fx()
+    renderer._clear_stage()
+    return rendered
+
+
 if __name__ == "__main__":
     argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     if not argv:
-        raise SystemExit("Usage: fx_preview_build.py -- <job.json>")
-    job_data = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
-    count = run(job_data)
-    print(f"FX_STRIPS DONE {count}", flush=True)
+        raise SystemExit("Usage: fx_preview_build.py -- <job.json> | --daemon <config.json>")
+    if argv[0] == "--daemon":
+        if len(argv) < 2:
+            raise SystemExit("Usage: fx_preview_build.py -- --daemon <config.json>")
+        cfg = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
+        run_daemon(cfg)
+    else:
+        job_data = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
+        count = run(job_data)
+        print(f"FX_STRIPS DONE {count}", flush=True)

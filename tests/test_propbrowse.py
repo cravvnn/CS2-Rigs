@@ -8,6 +8,7 @@ import struct
 import time
 from pathlib import Path
 
+from core import converter as conv_mod
 from core import propbrowse as pb
 from core import vpk
 
@@ -47,15 +48,18 @@ def _write_test_vpk(path: Path, rel_paths: list[str]) -> None:
 
 
 def test_core_propbrowse_has_zero_bpy_imports():
-    src = Path(pb.__file__).read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert not alias.name.startswith("bpy"), f"Forbidden bpy import: {alias.name}"
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            assert not mod.startswith("bpy"), f"Forbidden bpy import: {mod}"
+    for mod_obj in (pb, conv_mod):
+        src = Path(mod_obj.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    for forbidden in ("bpy", "mathutils", "numpy"):
+                        assert not alias.name.startswith(forbidden), f"Forbidden {forbidden} import: {alias.name}"
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                for forbidden in ("bpy", "mathutils", "numpy"):
+                    assert not mod.startswith(forbidden), f"Forbidden {forbidden} import: {mod}"
 
 
 def test_clean_prop_label():
@@ -123,6 +127,12 @@ def test_prop_thumb_name_and_digest_deterministic():
     assert a == b
     assert a.endswith(".png")
     assert len(a) == 20  # 16 hex chars + ".png"
+
+    ba = pb.prop_blend_name("models/props_crates/Wooden_Crate_01.vmdl_c")
+    bb = pb.prop_blend_name("models\\props_crates\\wooden_crate_01.vmdl")
+    assert ba == bb
+    assert ba == f"{pb.prop_cache_digest('models/props_crates/wooden_crate_01.vmdl_c')}_v{pb.PROP_LIB_VERSION}.blend"
+    assert pb.PROP_LIB_VERSION >= 1
 
 
 def test_scan_world_props_filters_exclusions_and_deduplicates(tmp_path: Path):
@@ -271,9 +281,16 @@ def test_layout_and_hit_testing():
     assert pb.hit_test(lay, lay.close.x + 5, lay.close.y + 5) == ("close", -1)
     # Search field
     assert pb.hit_test(lay, lay.search.x + 10, lay.search.y + 10) == ("search", -1)
-    # Toggles
+    # Toggles (including Link Cache) & zero overlap at scales 1.0 and 1.25
     assert pb.hit_test(lay, lay.snap_toggle.x + 5, lay.snap_toggle.y + 5) == ("snap_floor", -1)
+    assert pb.hit_test(lay, lay.link_toggle.x + 5, lay.link_toggle.y + 5) == ("link_cache", -1)
     assert pb.hit_test(lay, lay.tech_toggle.x + 5, lay.tech_toggle.y + 5) == ("show_technical", -1)
+    for sc in (1.0, 1.25):
+        ls = pb.compute_layout(1400, 820, scale=sc)
+        assert ls.snap_toggle.w > 60 and ls.link_toggle.w > 60 and ls.tech_toggle.w > 60
+        assert ls.snap_toggle.right < ls.link_toggle.x
+        assert ls.link_toggle.right < ls.tech_toggle.x
+        assert ls.tech_toggle.right <= ls.preview.right
     # Buttons
     assert pb.hit_test(lay, lay.import_cursor_btn.x + 5, lay.import_cursor_btn.y + 5) == ("import_cursor", -1)
     assert pb.hit_test(lay, lay.import_close_btn.x + 5, lay.import_close_btn.y + 5) == ("import_close", -1)
@@ -294,3 +311,75 @@ def test_layout_and_hit_testing():
     assert scrolled > 0.0
     restored = pb.scroll_for_thumb(lay.list, lay.row, 500, lay.scale, lay.list.top - 40.0)
     assert 0.0 < restored <= pb.max_scroll(500, lay.row, lay.list)
+
+
+def test_converter_export_models_batch(tmp_path: Path):
+    pkg = tmp_path / "pak01_dir.vpk"
+    pkg.write_bytes(b"")
+    cli = tmp_path / "Source2Viewer-CLI.exe"
+    cli.write_bytes(b"")
+    conv = conv_mod.Converter(cli)
+
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], timeout: float) -> str:
+        calls.append(list(args))
+        out_idx = args.index("-o") + 1
+        f_idx = args.index("-f") + 1
+        out_dir = Path(args[out_idx])
+        requested = [p for p in args[f_idx].split(",") if p]
+        for rel in requested:
+            if "broken" in rel:
+                raise conv_mod.ConverterError("simulated bad model")
+            target = conv_mod.exported_path(out_dir, rel, ".glb")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"glTF-dummy-" + rel.encode("utf-8"))
+        return ""
+
+    conv._run = fake_run  # type: ignore[method-assign]
+
+    cache_root = tmp_path / "cache" / "world_props"
+
+    def out_dir_fn(mp: str) -> Path:
+        return cache_root / pb.prop_cache_digest(mp)
+
+    # 1. Pre-cached model returns immediately with 0 CLI calls.
+    p_cached = "models/props_crates/crate_cached.vmdl_c"
+    cached_file = conv_mod.exported_path(out_dir_fn(p_cached), p_cached, ".glb")
+    cached_file.parent.mkdir(parents=True, exist_ok=True)
+    cached_file.write_bytes(b"already-cached")
+
+    res0 = conv.export_models_batch(pkg, [p_cached], out_dir_fn)
+    assert res0 == {p_cached: cached_file}
+    assert len(calls) == 0
+
+    # 2. Single missing model delegates to export() (1 CLI call).
+    p1 = "models/props_crates/crate_one.vmdl_c"
+    res1 = conv.export_models_batch(pkg, [p_cached, p1], out_dir_fn)
+    assert p1 in res1 and res1[p1].is_file()
+    assert len(calls) == 1
+    assert "--gltf_export_format" in calls[0]
+    assert "--gltf_export_materials" in calls[0]
+
+    # 3. Multiple missing models run ONE multi-threaded batched CLI invocation.
+    calls.clear()
+    p2 = "models/props_crates/crate_two.vmdl_c"
+    p3 = "models/props_crates/crate_three.vmdl_c"
+    p4 = "models/props_crates/crate_four.vmdl_c"
+    res_batch = conv.export_models_batch(pkg, [p2, p3, p4], out_dir_fn, materials=True, threads=4)
+    assert len(calls) == 1
+    assert "--threads" in calls[0] and "4" in calls[0]
+    assert "--gltf_export_materials" in calls[0] and "--gltf_textures_adapt" in calls[0]
+    assert set(res_batch.keys()) == {p2, p3, p4}
+    for p in (p2, p3, p4):
+        assert res_batch[p].is_file()
+
+    # 4. Bad model in a batch triggers per-item fallback so healthy models still succeed.
+    calls.clear()
+    p_ok = "models/props_crates/crate_healthy.vmdl_c"
+    p_bad = "models/props_crates/crate_broken.vmdl_c"
+    res_fb = conv.export_models_batch(pkg, [p_ok, p_bad], out_dir_fn)
+    assert p_ok in res_fb and res_fb[p_ok].is_file()
+    assert p_bad not in res_fb
+    assert len(calls) >= 2  # 1 failed batch + per-item fallbacks
+

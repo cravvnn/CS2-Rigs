@@ -15,7 +15,7 @@ from pathlib import Path
 import bpy
 from mathutils import Euler, Matrix, Quaternion, Vector
 
-from . import attachments, importer
+from . import attachments, importer, vfx_pool
 from .core import attachments as attachments_core
 from .core import combat_vfx as vfx_core
 from .core import targets
@@ -30,7 +30,9 @@ MODE_BURST = vfx_core.MODE_BURST
 
 _MAX_BURST_SHELLS = 20
 _EMISSION_NODE_NAME = "VFX_EMISSION"
+_EMISSION_BASE_NODE_NAME = "VFX_EMISSION_BASE"
 _OPACITY_NODE_NAME = "VFX_OPACITY"
+_INTENSITY_MULT_NODE_NAME = "VFX_INTENSITY_MULT"
 
 _NON_FIREARM_PREFIXES = (
     "knife",
@@ -250,7 +252,7 @@ def _link_fx_object(obj: bpy.types.Object, col: bpy.types.Collection, owner: str
     obj[targets.ROLE_PROP] = VFX_ROLE
     obj[VFX_OWNER_PROP] = owner
     obj[VFX_PART_PROP] = part
-    if obj.data is not None:
+    if obj.data is not None and not obj.data.get(vfx_pool.VFX_POOL_PROP):
         obj.data[VFX_OWNER_PROP] = owner
 
 
@@ -327,20 +329,9 @@ def _load_vfx_image(
     key = (vtex_path, frame)
     if key in image_cache:
         return image_cache[key]
-    try:
-        png_path = sess.vfx_texture(vtex_path, frame=frame)
-    except Exception:
-        return None
-    img = bpy.data.images.load(str(png_path), check_existing=False)
-    img[VFX_OWNER_PROP] = owner
-    img.colorspace_settings.name = "sRGB"
-    img.alpha_mode = "STRAIGHT"
-    if img.packed_file is None:
-        try:
-            img.pack()
-        except RuntimeError:
-            pass
-    image_cache[key] = img
+    img = vfx_pool.get_vfx_image(sess, vtex_path, frame=frame)
+    if img is not None:
+        image_cache[key] = img
     return img
 
 
@@ -416,8 +407,9 @@ def _make_additive_material(
     owner: str,
     image: bpy.types.Image | None,
     color_rgb: tuple[float, float, float],
-    strength: float,
+    base_strength: float,
     *,
+    intensity: float = 1.0,
     taper_v: bool = False,
     taper_u: bool = False,
     v_repeat: float = 1.0,
@@ -429,6 +421,8 @@ def _make_additive_material(
     mat = bpy.data.materials.new(_unique_name(name, bpy.data.materials))
     mat[VFX_OWNER_PROP] = owner
     mat[targets.ROLE_PROP] = VFX_ROLE
+    mat["cs2rig_base_strength"] = max(0.0, float(base_strength))
+    mat["cs2rig_intensity_driven"] = True
     if bpy.app.version < (5, 0, 0):
         mat.use_nodes = True
     mat.surface_render_method = "BLENDED"
@@ -527,11 +521,23 @@ def _make_additive_material(
         tree.links.new(f_ramp.outputs["Result"], f_scale.inputs["Scale"])
         emissive_rgb = f_scale.outputs["Vector"]
 
+    em_base = tree.nodes.new("ShaderNodeValue")
+    em_base.name = _EMISSION_BASE_NODE_NAME
+    em_base.outputs[0].default_value = max(0.0, float(base_strength))
+    em_base.location = (60, -40)
+
+    em_mult = tree.nodes.new("ShaderNodeMath")
+    em_mult.name = _INTENSITY_MULT_NODE_NAME
+    em_mult.operation = "MULTIPLY"
+    em_mult.inputs[1].default_value = max(0.0, float(intensity))
+    em_mult.location = (200, -40)
+    tree.links.new(em_base.outputs[0], em_mult.inputs[0])
+
     emission = tree.nodes.new("ShaderNodeEmission")
     emission.name = _EMISSION_NODE_NAME
-    emission.inputs["Strength"].default_value = max(0.0, float(strength))
     emission.location = (340, 140)
     tree.links.new(emissive_rgb, emission.inputs["Color"])
+    tree.links.new(em_mult.outputs["Value"], emission.inputs["Strength"])
 
     transp = tree.nodes.new("ShaderNodeBsdfTransparent")
     transp.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
@@ -562,8 +568,10 @@ def _make_smoke_material(
     owner: str,
     image: bpy.types.Image | None,
     color_rgb: tuple[float, float, float],
-    opacity: float,
+    base_opacity: float,
     *,
+    intensity_mult: float = 1.0,
+    smoke_intensity_mode: str = "fixed",
     taper_v: bool = False,
     taper_u: bool = False,
     v_repeat: float = 1.0,
@@ -573,6 +581,8 @@ def _make_smoke_material(
     mat = bpy.data.materials.new(_unique_name(name, bpy.data.materials))
     mat[VFX_OWNER_PROP] = owner
     mat[targets.ROLE_PROP] = VFX_ROLE
+    mat["cs2rig_base_opacity"] = max(0.0, min(1.0, float(base_opacity)))
+    mat["cs2rig_smoke_intensity_mode"] = smoke_intensity_mode
     if bpy.app.version < (5, 0, 0):
         mat.use_nodes = True
     mat.surface_render_method = "BLENDED"
@@ -615,15 +625,23 @@ def _make_smoke_material(
 
     op_val = tree.nodes.new("ShaderNodeValue")
     op_val.name = _OPACITY_NODE_NAME
-    op_val.outputs[0].default_value = max(0.0, min(1.0, float(opacity)))
-    op_val.location = (-260, 40)
+    op_val.outputs[0].default_value = max(0.0, min(1.0, float(base_opacity)))
+    op_val.location = (-420, 40)
+
+    op_mult = tree.nodes.new("ShaderNodeMath")
+    op_mult.name = _INTENSITY_MULT_NODE_NAME
+    op_mult.operation = "MULTIPLY"
+    op_mult.use_clamp = True
+    op_mult.inputs[1].default_value = max(0.0, float(intensity_mult))
+    op_mult.location = (-240, 40)
+    tree.links.new(op_val.outputs[0], op_mult.inputs[0])
 
     alpha_mul = tree.nodes.new("ShaderNodeMath")
     alpha_mul.operation = "MULTIPLY"
     alpha_mul.use_clamp = True
     alpha_mul.location = (-60, 40)
     tree.links.new(tex.outputs["Alpha"], alpha_mul.inputs[0])
-    tree.links.new(op_val.outputs[0], alpha_mul.inputs[1])
+    tree.links.new(op_mult.outputs["Value"], alpha_mul.inputs[1])
     fac_sock = alpha_mul.outputs["Value"]
 
     taper_sock = _build_uv_taper(tree, coord.outputs["UV"], taper_v=taper_v, taper_u=taper_u, x_base=-760, y_base=-220)
@@ -740,10 +758,10 @@ def _build_muzzle_flash_object(
     roll = rng.uniform(0.0, math.tau)
     is_taser = eff.tracer_style == "taser_arc"
 
-    scale = state.scale
-    length = eff.flash_length * scale
-    radius = eff.flash_radius * scale
-    base_strength = eff.flash_strength * state.intensity * env_factor
+    scale = 1.0
+    length = eff.flash_length
+    radius = eff.flash_radius
+    base_strength = eff.flash_strength * env_factor
 
     verts: list[tuple[float, float, float]] = []
     faces: list[tuple[int, int, int, int]] = []
@@ -763,6 +781,7 @@ def _build_muzzle_flash_object(
             img_flare,
             (0.45, 0.85, 1.0),
             base_strength * 1.45,
+            intensity=state.intensity,
             desaturate=True,
             facing_fade=True,
         )
@@ -772,6 +791,7 @@ def _build_muzzle_flash_object(
             img_glow,
             (0.24, 0.68, 1.0),
             base_strength * 0.28,
+            intensity=state.intensity,
             alpha_power=2.8,
             desaturate=True,
         )
@@ -781,6 +801,7 @@ def _build_muzzle_flash_object(
             img_spark,
             (0.35, 0.82, 1.0),
             base_strength * 1.5,
+            intensity=state.intensity,
             desaturate=True,
         )
         materials = [mat_flare, mat_glow, mat_spark]
@@ -831,6 +852,7 @@ def _build_muzzle_flash_object(
             img_flame,
             eff.flash_color,
             base_strength * 1.15,
+            intensity=state.intensity,
         )
         mat_core = _make_additive_material(
             f"{root.name} Muzzle Core",
@@ -838,6 +860,7 @@ def _build_muzzle_flash_object(
             img_core,
             hot_core_color,
             base_strength * 1.45,
+            intensity=state.intensity,
         )
         mat_star = _make_additive_material(
             f"{root.name} Muzzle Star",
@@ -845,6 +868,7 @@ def _build_muzzle_flash_object(
             img_star,
             eff.flash_color,
             base_strength * 1.20,
+            intensity=state.intensity,
             facing_fade=True,
         )
         mat_flare = _make_additive_material(
@@ -853,6 +877,7 @@ def _build_muzzle_flash_object(
             img_flare,
             hot_core_color,
             base_strength * 0.90,
+            intensity=state.intensity,
             facing_fade=True,
         )
         mat_glow = _make_additive_material(
@@ -861,6 +886,7 @@ def _build_muzzle_flash_object(
             img_glow,
             eff.flash_color,
             base_strength * 0.14,
+            intensity=state.intensity,
             alpha_power=3.0,
         )
         materials = [mat_flame, mat_core, mat_star, mat_flare, mat_glow]
@@ -933,6 +959,8 @@ def _build_muzzle_flash_object(
     obj.visible_shadow = False
     _link_fx_object(obj, col, owner, "muzzle_flash")
     _parent_fx_to_socket(obj, root, bone_name, attach_mat)
+    obj.scale = (state.scale, state.scale, state.scale)
+    obj["cs2rig_base_scale"] = 1.0
     return obj, materials
 
 
@@ -951,6 +979,8 @@ def _build_fire_light_object(
     """Create a synced POINT fire light 7 cm forward along -Y from the muzzle socket."""
     light_data = bpy.data.lights.new(_unique_name(f"{root.name} Fire Light{label_suffix}", bpy.data.lights), type="POINT")
     light_data[VFX_OWNER_PROP] = owner
+    light_data["cs2rig_base_energy"] = max(0.0, float(eff.light_power * env_factor))
+    light_data["cs2rig_base_radius"] = max(0.01, float(eff.light_radius))
     light_data.color = eff.light_color
     light_data.energy = max(0.0, eff.light_power * state.intensity * env_factor)
     light_data.shadow_soft_size = max(0.01, eff.light_radius * state.scale)
@@ -958,8 +988,8 @@ def _build_fire_light_object(
 
     obj = bpy.data.objects.new(_unique_name(f"{root.name} Fire Light{label_suffix}", bpy.data.objects), light_data)
     _link_fx_object(obj, col, owner, "fire_light")
-    forward_mat = attach_mat @ Matrix.Translation((0.0, -0.07 * state.scale, 0.0))
-    _parent_fx_to_socket(obj, root, bone_name, forward_mat)
+    _parent_fx_to_socket(obj, root, bone_name, attach_mat)
+    obj.location = Vector((0.0, -0.07 * state.scale, 0.0))
     return obj
 
 
@@ -1073,9 +1103,9 @@ def _build_tracer_object(
     mat_indices: list[int] = []
     materials: list[bpy.types.Material] = []
 
-    scale = state.scale
-    half_w = eff.tracer_width * 0.5 * scale
-    strength = max(0.0, 18.0 * state.intensity * opacity)
+    scale = 1.0
+    half_w = eff.tracer_width * 0.5
+    base_strength = max(0.0, 18.0 * opacity)
 
     if eff.tracer_style == "taser_arc":
         rng = random.Random(state.seed * 7919 + seed_offset * 131 + 29)
@@ -1087,7 +1117,8 @@ def _build_tracer_object(
             owner,
             img_arc,
             (0.32, 0.78, 1.0),
-            strength * 1.65,
+            base_strength * 1.65,
+            intensity=state.intensity,
             taper_v=True,
             taper_u=True,
             v_repeat=2.8,
@@ -1098,7 +1129,8 @@ def _build_tracer_object(
             owner,
             img_spark,
             (0.45, 0.88, 1.0),
-            strength * 1.45,
+            base_strength * 1.45,
+            intensity=state.intensity,
             desaturate=True,
         )
         materials = [mat_arc, mat_spark]
@@ -1123,7 +1155,8 @@ def _build_tracer_object(
             owner,
             img_tracer,
             eff.tracer_color,
-            strength * 1.35,
+            base_strength * 1.35,
+            intensity=state.intensity,
         )
         materials.append(mat_tracer)
 
@@ -1147,6 +1180,8 @@ def _build_tracer_object(
                 img_vapor,
                 eff.smoke_color,
                 min(0.85, max(0.28, eff.smoke_opacity * 1.45 * opacity)),
+                intensity_mult=1.0,
+                smoke_intensity_mode="fixed",
                 taper_v=True,
                 taper_u=True,
                 v_repeat=3.0,
@@ -1173,6 +1208,8 @@ def _build_tracer_object(
     obj.visible_shadow = False
     _link_fx_object(obj, col, owner, "tracer")
     _parent_fx_to_socket(obj, root, bone_name, attach_mat)
+    obj.scale = (state.scale, state.scale, state.scale)
+    obj["cs2rig_base_scale"] = 1.0
     return obj, materials
 
 
@@ -1200,9 +1237,10 @@ def _build_smoke_object(
     materials: list[bpy.types.Material] = []
 
     is_taser = eff.tracer_style == "taser_arc"
-    base_size = eff.smoke_scale * state.scale
+    base_size = eff.smoke_scale
     taser_mult = 0.42 if is_taser else 1.0
-    base_opacity = max(0.0, min(0.9, eff.smoke_opacity * max(0.35, min(1.6, state.intensity)) * opacity_scale * taser_mult))
+    intensity_clamped = max(0.35, min(1.6, state.intensity))
+    base_opacity_at_1 = max(0.0, min(0.9, eff.smoke_opacity * opacity_scale * taser_mult))
 
     num_puffs = 2 if is_taser else 4
     for idx in range(num_puffs):
@@ -1212,7 +1250,9 @@ def _build_smoke_object(
             owner,
             img,
             eff.smoke_color,
-            base_opacity * (1.0 - idx * 0.14),
+            base_opacity_at_1 * (1.0 - idx * 0.14),
+            intensity_mult=intensity_clamped,
+            smoke_intensity_mode="clamped_barrel",
             self_lit=0.03,
         )
         materials.append(mat)
@@ -1221,9 +1261,9 @@ def _build_smoke_object(
         half_s = base_size * (0.45 + 0.40 * frac)
         center = Vector(
             (
-                rng.uniform(-0.025, 0.025) * state.scale,
-                -(0.05 + 0.24 * frac) * state.scale,
-                (0.015 + 0.08 * frac) * state.scale,
+                rng.uniform(-0.025, 0.025),
+                -(0.05 + 0.24 * frac),
+                (0.015 + 0.08 * frac),
             )
         )
         # True 3D multi-orientation puff (side-facing Y-Z + front-facing X-Z + tilted cross) so puffs stay plush from EVERY angle.
@@ -1244,6 +1284,8 @@ def _build_smoke_object(
     obj.visible_shadow = False
     _link_fx_object(obj, col, owner, "smoke")
     _parent_fx_to_socket(obj, root, bone_name, attach_mat)
+    obj.scale = (state.scale, state.scale, state.scale)
+    obj["cs2rig_base_scale"] = 1.0
     return obj, materials
 
 
@@ -1258,108 +1300,10 @@ def _import_shell_mesh(
     shell_model: str,
     owner: str,
 ) -> bpy.types.Mesh | None:
-    """Import a real CS2 3D shell casing `.vmdl_c`, returning one clean owned Mesh datablock."""
+    """Return a pooled 3D CS2 shell casing Mesh datablock (0 mode switches on warm hits)."""
     if not shell_model:
         return None
-    glb = sess.vfx_shell_glb(shell_model)
-    actions_before = set(bpy.data.actions)
-    armatures_before = set(bpy.data.armatures)
-    meshes_before = set(bpy.data.meshes)
-    materials_before = set(bpy.data.materials)
-    images_before = set(bpy.data.images)
-
-    prev_active = context.view_layer.objects.active
-    prev_selected = list(context.selected_objects)
-    prev_mode = context.mode
-    if prev_mode != "OBJECT" and prev_active is not None:
-        bpy.ops.object.mode_set(mode="OBJECT")
-
-    try:
-        imported = importer._import_glb(context, glb)
-    finally:
-        for obj in context.selected_objects:
-            obj.select_set(False)
-        for obj in prev_selected:
-            try:
-                obj.select_set(True)
-            except ReferenceError:
-                pass
-        if prev_active is not None:
-            try:
-                context.view_layer.objects.active = prev_active
-                if prev_mode != "OBJECT":
-                    target_mode = prev_mode
-                    if target_mode.startswith("EDIT_"):
-                        target_mode = "EDIT"
-                    elif target_mode == "PAINT_WEIGHT":
-                        target_mode = "WEIGHT_PAINT"
-                    elif target_mode == "PAINT_VERTEX":
-                        target_mode = "VERTEX_PAINT"
-                    elif target_mode == "PAINT_TEXTURE":
-                        target_mode = "TEXTURE_PAINT"
-                    try:
-                        bpy.ops.object.mode_set(mode=target_mode)
-                    except RuntimeError:
-                        pass
-            except ReferenceError:
-                pass
-
-    mesh_objs = [obj for obj in imported if obj.type == "MESH" and obj.data is not None]
-    if not mesh_objs:
-        for obj in imported:
-            bpy.data.objects.remove(obj, do_unlink=True)
-        for a in [a for a in bpy.data.actions if a not in actions_before]:
-            bpy.data.actions.remove(a)
-        for arm in [arm for arm in bpy.data.armatures if arm not in armatures_before and arm.users == 0]:
-            bpy.data.armatures.remove(arm)
-        return None
-
-    chosen_obj = mesh_objs[0]
-    shell_mesh = chosen_obj.data
-    shell_mesh.use_fake_user = False
-
-    # Bake any object-level transform from the glTF hierarchy into the mesh data so instances are clean.
-    world_xf = chosen_obj.matrix_world.copy()
-    if world_xf != Matrix.Identity(4):
-        shell_mesh.transform(world_xf)
-        shell_mesh.update()
-
-    # Tag mesh, materials, and images with owner before removing temporary objects.
-    shell_mesh[VFX_OWNER_PROP] = owner
-    for mat in shell_mesh.materials:
-        if mat is not None:
-            mat[VFX_OWNER_PROP] = owner
-            if mat.node_tree is not None:
-                for node in mat.node_tree.nodes:
-                    if node.type == "TEX_IMAGE" and node.image is not None:
-                        node.image[VFX_OWNER_PROP] = owner
-                        if node.image.packed_file is None:
-                            try:
-                                node.image.pack()
-                            except RuntimeError:
-                                pass
-
-    # Keep shell_mesh alive while deleting all temporary imported objects.
-    temp_holder = bpy.data.objects.new("_cs2rig_shell_tmp", shell_mesh)
-    try:
-        for obj in imported:
-            bpy.data.objects.remove(obj, do_unlink=True)
-        for a in [a for a in bpy.data.actions if a not in actions_before]:
-            bpy.data.actions.remove(a)
-        for arm in [arm for arm in bpy.data.armatures if arm not in armatures_before and arm.users == 0]:
-            bpy.data.armatures.remove(arm)
-        for m in [m for m in bpy.data.meshes if m not in meshes_before and m is not shell_mesh and m.users == 0]:
-            bpy.data.meshes.remove(m)
-        for mat in [mat for mat in bpy.data.materials if mat not in materials_before and mat.users == 0]:
-            bpy.data.materials.remove(mat)
-        for img in [img for img in bpy.data.images if img not in images_before and img.users == 0]:
-            bpy.data.images.remove(img)
-    finally:
-        # Remove temporary holder once caller links real shell objects; keep fake user briefly.
-        shell_mesh.use_fake_user = True
-        bpy.data.objects.remove(temp_holder, do_unlink=True)
-
-    return shell_mesh
+    return vfx_pool.get_shell_mesh(context, sess, shell_model)
 
 
 def _spawn_freeze_shells(
@@ -1531,8 +1475,8 @@ def _keyframe_burst_muzzle(
 
     base_strengths = []
     for mat in materials:
-        em = mat.node_tree.nodes.get(_EMISSION_NODE_NAME) if mat.node_tree else None
-        base_strengths.append((mat, em, float(em.inputs["Strength"].default_value) if em else 0.0))
+        em_base = mat.node_tree.nodes.get(_EMISSION_BASE_NODE_NAME) if mat.node_tree else None
+        base_strengths.append((mat, em_base, float(em_base.outputs[0].default_value) if em_base else 0.0))
 
     prev_vis = None
     for frame in range(first_f - 1, last_f + 1):
@@ -1544,10 +1488,10 @@ def _keyframe_burst_muzzle(
             obj.keyframe_insert("hide_viewport", frame=frame)
             obj.keyframe_insert("hide_render", frame=frame)
             prev_vis = vis
-        for mat, em, base_s in base_strengths:
-            if em is not None:
-                em.inputs["Strength"].default_value = base_s * env
-                em.inputs["Strength"].keyframe_insert("default_value", frame=frame)
+        for mat, em_base, base_s in base_strengths:
+            if em_base is not None:
+                em_base.outputs[0].default_value = base_s * env
+                em_base.outputs[0].keyframe_insert("default_value", frame=frame)
 
     _set_constant_interpolation(obj, {"hide_viewport", "hide_render"})
     _tag_action(obj, owner)
@@ -1684,6 +1628,7 @@ def remove_fx(target: bpy.types.Object | None) -> bool:
     direct_lights: set[bpy.types.Light] = set()
     direct_materials: set[bpy.types.Material] = set()
     direct_images: set[bpy.types.Image] = set()
+    direct_node_groups: set[bpy.types.NodeTree] = set()
     direct_actions: set[bpy.types.Action] = set()
 
     for obj in objects:
@@ -1704,6 +1649,8 @@ def remove_fx(target: bpy.types.Object | None) -> bool:
                     for node in mat.node_tree.nodes:
                         if node.type == "TEX_IMAGE" and node.image is not None:
                             direct_images.add(node.image)
+                        elif node.type == "GROUP" and node.node_tree is not None:
+                            direct_node_groups.add(node.node_tree)
         elif isinstance(data, bpy.types.Light):
             direct_lights.add(data)
             if data.animation_data is not None and data.animation_data.action is not None:
@@ -1722,7 +1669,7 @@ def remove_fx(target: bpy.types.Object | None) -> bool:
             except ReferenceError:
                 pass
 
-    # Remove 0-user meshes, lights, materials, images, and actions (both owner-tagged and directly referenced).
+    # Remove 0-user meshes, lights, materials, node_groups, images, and actions (both owner-tagged and directly referenced).
     for mesh in list(direct_meshes | {m for m in bpy.data.meshes if m.get(VFX_OWNER_PROP) == owner}):
         try:
             if mesh.users == 0:
@@ -1741,6 +1688,12 @@ def remove_fx(target: bpy.types.Object | None) -> bool:
                 bpy.data.materials.remove(mat)
         except ReferenceError:
             pass
+    for ng in list(direct_node_groups | {g for g in bpy.data.node_groups if g.get(VFX_OWNER_PROP) == owner}):
+        try:
+            if ng.users == 0:
+                bpy.data.node_groups.remove(ng)
+        except ReferenceError:
+            pass
     for img in list(direct_images | {i for i in bpy.data.images if i.get(VFX_OWNER_PROP) == owner}):
         try:
             if img.users == 0:
@@ -1754,9 +1707,122 @@ def remove_fx(target: bpy.types.Object | None) -> bool:
         except ReferenceError:
             pass
 
+    vfx_pool.purge_unused_pool_datablocks()
+
     if VFX_STATE_PROP in root.keys():
         del root[VFX_STATE_PROP]
     return had_anything
+
+
+def _can_fast_update(
+    old_state: vfx_core.VfxState | None,
+    new_state: vfx_core.VfxState,
+    profile: vfx_core.WeaponVfxProfile,
+    owned: list[bpy.types.Object],
+) -> bool:
+    """True when live `intensity`/`scale` updates can mutate existing FX datablocks with zero rebuild."""
+    if old_state is None or not owned:
+        return False
+    if (
+        old_state.weapon_key != new_state.weapon_key
+        or old_state.mode != new_state.mode
+        or old_state.suppressed != new_state.suppressed
+        or old_state.muzzle_on != new_state.muzzle_on
+        or old_state.light_on != new_state.light_on
+        or old_state.shells_on != new_state.shells_on
+        or old_state.tracer_on != new_state.tracer_on
+        or old_state.smoke_on != new_state.smoke_on
+        or old_state.fire_frame != new_state.fire_frame
+        or old_state.burst_count != new_state.burst_count
+        or old_state.seed != new_state.seed
+        or abs(old_state.floor_z - new_state.floor_z) > 1e-6
+    ):
+        return False
+    if new_state.mode == MODE_FREEZE and abs(old_state.shot_phase - new_state.shot_phase) > 1e-6:
+        return False
+    if (
+        new_state.mode == MODE_BURST
+        and new_state.light_on
+        and abs(old_state.intensity - new_state.intensity) > 1e-6
+        and old_state.intensity <= 1e-6
+    ):
+        return False
+
+    parts_present = {str(obj.get(VFX_PART_PROP, "")) for obj in owned}
+    if new_state.muzzle_on and "muzzle_flash" not in parts_present:
+        return False
+    if new_state.light_on and "fire_light" not in parts_present:
+        return False
+    if new_state.shells_on and profile.shell_model and "shell" not in parts_present:
+        return False
+    if new_state.tracer_on and "tracer" not in parts_present:
+        return False
+    if new_state.smoke_on and "smoke" not in parts_present:
+        return False
+    return True
+
+
+def _fast_update_fx(
+    old_state: vfx_core.VfxState,
+    new_state: vfx_core.VfxState,
+    owned: list[bpy.types.Object],
+) -> None:
+    """In-place live update of Combat VFX intensity & scale with zero object/mesh teardown."""
+    new_int = max(0.0, float(new_state.intensity))
+    new_scale = float(new_state.scale)
+    clamped_smoke_int = max(0.35, min(1.6, new_int))
+    int_ratio = (new_int / old_state.intensity) if old_state.intensity > 1e-6 else 1.0
+    int_changed = abs(old_state.intensity - new_int) > 1e-6
+    scale_changed = abs(old_state.scale - new_scale) > 1e-6
+
+    seen_mats: set[bpy.types.Material] = set()
+    for obj in owned:
+        part = str(obj.get(VFX_PART_PROP, ""))
+        if part in ("muzzle_flash", "smoke", "tracer", "shell"):
+            if scale_changed:
+                obj.scale = (new_scale, new_scale, new_scale)
+            if int_changed and isinstance(obj.data, bpy.types.Mesh):
+                for mat in obj.data.materials:
+                    if mat is None or mat in seen_mats or mat.node_tree is None:
+                        continue
+                    seen_mats.add(mat)
+                    mult = mat.node_tree.nodes.get(_INTENSITY_MULT_NODE_NAME)
+                    if mult is None:
+                        continue
+                    smoke_mode = mat.get("cs2rig_smoke_intensity_mode")
+                    if smoke_mode == "clamped_barrel":
+                        mult.inputs[1].default_value = clamped_smoke_int
+                    elif smoke_mode == "fixed":
+                        continue
+                    elif mat.get("cs2rig_intensity_driven", True):
+                        mult.inputs[1].default_value = new_int
+        elif part == "fire_light" and isinstance(obj.data, bpy.types.Light):
+            light = obj.data
+            if scale_changed:
+                obj.location = Vector((0.0, -0.07 * new_scale, 0.0))
+                base_r = light.get("cs2rig_base_radius")
+                if base_r is not None:
+                    light.shadow_soft_size = max(0.01, float(base_r) * new_scale)
+            if int_changed:
+                if new_state.mode == MODE_FREEZE:
+                    base_e = light.get("cs2rig_base_energy")
+                    if base_e is not None:
+                        light.energy = max(0.0, float(base_e) * new_int)
+                else:
+                    anim = light.animation_data
+                    action = anim.action if anim is not None else None
+                    if action is not None:
+                        for fc in _iter_action_fcurves(action):
+                            if fc.data_path == "energy":
+                                for kp in fc.keyframe_points:
+                                    kp.co.y *= int_ratio
+                                    kp.handle_left.y *= int_ratio
+                                    kp.handle_right.y *= int_ratio
+                                fc.update()
+                    else:
+                        base_e = light.get("cs2rig_base_energy")
+                        if base_e is not None:
+                            light.energy = max(0.0, float(base_e) * new_int)
 
 
 def apply_fx(
@@ -1765,7 +1831,7 @@ def apply_fx(
     target: bpy.types.Object,
     state: vfx_core.VfxState,
 ) -> vfx_core.VfxState:
-    """Build or rebuild Combat VFX on `target` according to `state`. Returns the persisted state."""
+    """Build or update Combat VFX on `target` according to `state`. Returns the persisted state."""
     root = importer.weapon_root(target)
     if root is None:
         raise RuntimeError("Select a held or standalone weapon first.")
@@ -1779,6 +1845,15 @@ def apply_fx(
     profile = sess.vfx_profile(wkey)
     eff = vfx_core.effective_profile(profile, state.suppressed)
     owner = _owner(root)
+    persisted = vfx_core.VfxState.from_json(state.to_json(), fallback_weapon=wkey)
+
+    # Zero-rebuild live slider fast path for intensity & scale!
+    old_state = fx_state(root)
+    owned = _owned_objects(owner)
+    if _can_fast_update(old_state, persisted, profile, owned):
+        _fast_update_fx(old_state, persisted, owned)
+        root[VFX_STATE_PROP] = persisted.to_json()
+        return persisted
 
     # Cleanly remove any previous FX for this weapon before rebuilding.
     remove_fx(root)
@@ -1837,7 +1912,7 @@ def apply_fx(
                 if state.tracer_on:
                     t_tail, t_head, t_op = vfx_core.freeze_tracer_span(
                         state.shot_phase,
-                        eff.tracer_length * state.scale,
+                        eff.tracer_length,
                         taser=(eff.tracer_style == "taser_arc"),
                     )
                     _build_tracer_object(
@@ -1942,8 +2017,8 @@ def apply_fx(
 
             if state.tracer_on:
                 for ev in barrel_events:
-                    t_tail = 0.05 * state.scale
-                    t_head = t_tail + eff.tracer_length * state.scale
+                    t_tail = 0.05
+                    t_head = t_tail + eff.tracer_length
                     tracer_obj, _tmats = _build_tracer_object(
                         sess,
                         col,
@@ -1964,7 +2039,7 @@ def apply_fx(
 
         _spawn_burst_shells(context, sess, col, root, profile, eff, state, events, fps, owner)
 
-    persisted = vfx_core.VfxState.from_json(state.to_json(), fallback_weapon=wkey)
+    vfx_pool.sync_vfx_asset_library(sess)
     root[VFX_STATE_PROP] = persisted.to_json()
     return persisted
 

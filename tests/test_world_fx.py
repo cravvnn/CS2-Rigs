@@ -258,3 +258,21 @@ def test_weather_math_helpers():
 
     st_snow = wf.default_weather_state("snow")
     assert wf.weather_wetness_for_state(st_snow) is None
+
+
+def test_core_cache_vfx_assets_blend_pure_python(tmp_path):
+    from core import cache as cache_mod
+
+    src = Path(cache_mod.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith(("bpy", "mathutils", "numpy")), alias.name
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert not mod.startswith(("bpy", "mathutils", "numpy")), mod
+
+    c = cache_mod.Cache(tmp_path, "1.42.0.2", "tag1")
+    assert c.vfx_assets_blend == c.vfx_dir / "vfx_assets_v1.blend"
+

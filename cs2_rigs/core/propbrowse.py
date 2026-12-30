@@ -16,6 +16,7 @@ from pathlib import Path
 from . import proc, vpk
 
 CATALOGUE_VERSION = 1
+PROP_LIB_VERSION = 1
 
 ALL_NODE = "all"
 THEMES_NODE = "themes"
@@ -260,6 +261,11 @@ def prop_cache_digest(model_path: str) -> str:
 def prop_thumb_name(model_path: str) -> str:
     """Deterministic `<sha1[:16]>.png` cache filename for a prop's 3D thumbnail."""
     return f"{prop_cache_digest(model_path)}.png"
+
+
+def prop_blend_name(model_path: str) -> str:
+    """Deterministic `<sha1[:16]>_v<N>.blend` cache filename for a prop's binary asset library."""
+    return f"{prop_cache_digest(model_path)}_v{PROP_LIB_VERSION}.blend"
 
 
 def clean_prop_label(model_path: str) -> str:
@@ -725,8 +731,9 @@ class Layout:
     preview: Rect
     stage: Rect  # dedicated pure-black, gridless 3D thumbnail preview stage
     caption: Rect  # prop title, category, package, and path block
-    snap_toggle: Rect  # "Snap to Floor" toggle
-    tech_toggle: Rect  # "Show Technical" toggle
+    snap_toggle: Rect  # "Snap Floor" toggle
+    link_toggle: Rect  # "Link Cache" toggle
+    tech_toggle: Rect  # "Technical" toggle
     import_cursor_btn: Rect  # "Import at Cursor" button (keeps browser open)
     import_close_btn: Rect  # "Import & Close" button
     footer: Rect
@@ -796,9 +803,16 @@ def compute_layout(
 
     toggle_h = round(22 * s)
     toggle_y = btn_y + btn_h + round(8 * s)
-    toggle_w = max(0.0, (inner_w - btn_gap) * 0.5)
+    toggle_gap = round(6 * s)
+    toggle_w = max(0.0, (inner_w - 2 * toggle_gap) / 3.0)
     snap_toggle = Rect(inner_x, toggle_y, toggle_w, toggle_h)
-    tech_toggle = Rect(snap_toggle.right + btn_gap, toggle_y, max(0.0, inner_w - btn_gap - toggle_w), toggle_h)
+    link_toggle = Rect(snap_toggle.right + toggle_gap, toggle_y, toggle_w, toggle_h)
+    tech_toggle = Rect(
+        link_toggle.right + toggle_gap,
+        toggle_y,
+        max(0.0, inner_w - 2 * toggle_gap - 2 * toggle_w),
+        toggle_h,
+    )
 
     controls_top = toggle_y + toggle_h + round(8 * s)
     avail_h = max(0.0, preview.top - pad - controls_top)
@@ -821,6 +835,7 @@ def compute_layout(
         stage=stage,
         caption=caption,
         snap_toggle=snap_toggle,
+        link_toggle=link_toggle,
         tech_toggle=tech_toggle,
         import_cursor_btn=import_cursor_btn,
         import_close_btn=import_close_btn,
@@ -922,6 +937,8 @@ def hit_test(
         return ("list", index) if index >= 0 else ("panel", -1)
     if lay.snap_toggle.contains(x, y):
         return ("snap_floor", -1)
+    if lay.link_toggle.contains(x, y):
+        return ("link_cache", -1)
     if lay.tech_toggle.contains(x, y):
         return ("show_technical", -1)
     if has_selection and lay.import_cursor_btn.contains(x, y):
