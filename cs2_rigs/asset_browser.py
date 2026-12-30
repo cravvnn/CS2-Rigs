@@ -40,6 +40,7 @@ from . import (
     studio_browser,
 )
 from .core import assetbrowse as ab
+from .core import attachments as attachments_core
 from .core import catalog as catalog_mod
 from .core import gloves as gloves_core
 from .core import loadouts as loadouts_core
@@ -388,6 +389,7 @@ def swap_held_weapon(
         raise RuntimeError("Import a third-person agent first to swap held and holstered weapons.")
     active_sess = sess if sess is not None else session.get()
 
+    # Match strictly among this agent's own holstered weapons before deduplicating Shift+D IDs.
     roots = attachments.holstered_roots(agent)
     target_root = None
     if instance_id:
@@ -402,6 +404,9 @@ def swap_held_weapon(
         )
     if target_root is None:
         raise RuntimeError(f"No holstered weapon found in the '{slot}' slot.")
+
+    # Deduplicate Shift+D instance IDs on the agent and its holstered children so the original agent is untouched.
+    attachments.ensure_agent_holster_ownership(agent)
 
     promote_key = str(target_root.get(attachments.HOLSTER_KEY_PROP, "") or "")
     promote_weapon = active_sess.weapon_by_key(promote_key)
@@ -688,6 +693,7 @@ class AssetBrowser:
         self.grid_scroll = 0.0
         self.focus = 0
         self.selected_slot = -1
+        self.seed = max(0, min(int(self.seed), self.seed_max()))
         source = self._source_items_for_tab()
         self.categories = ab.build_categories(tab, source)
         if tab == ab.TAB_LOADOUT:
@@ -730,6 +736,9 @@ class AssetBrowser:
             self.focus = max(0, min(self.focus, len(self.visible) - 1))
             if self.shown is None or (self.shown not in self.visible and not (self.tab == ab.TAB_LOADOUT and self.loadout_mode == "active")):
                 self.shown = self.visible[self.focus]
+
+    def seed_max(self) -> int:
+        return attachments_core.CHARM_PATTERN_MAX if self.tab == ab.TAB_CHARMS else loadouts_core.SEED_MAX
 
     def show_sliders(self) -> bool:
         if self.shown is None:
@@ -1328,12 +1337,14 @@ def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
             hot=b.hover[0] == "wear_slider" or (b.dragging is not None and b.dragging[0] == "wear"),
         )
         seed_label = "Pattern" if b.tab == ab.TAB_CHARMS else "Seed"
+        smax = max(1, b.seed_max())
+        seed_val = max(0, min(int(b.seed), smax))
         _draw_slider(
             p,
             lay.seed_slider,
             seed_label,
-            str(int(b.seed)),
-            b.seed / 1000.0,
+            str(seed_val),
+            seed_val / float(smax),
             lay,
             hot=b.hover[0] == "seed_slider" or (b.dragging is not None and b.dragging[0] == "seed"),
         )
@@ -1396,6 +1407,27 @@ def _draw_footer(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) 
 # --------------------------------------------------------------------------- #
 
 
+def _sync_n_panel(context: bpy.types.Context) -> None:
+    """Sync the N-panel controls to scene changes performed inside the asset browser."""
+    try:
+        from . import _sync_to_scene
+
+        _sync_to_scene(context)
+    except Exception:
+        log_mod.logger.debug("asset browser N-panel sync skipped", exc_info=True)
+    try:
+        wm = getattr(context, "window_manager", None)
+        for win in getattr(wm, "windows", ()):
+            screen = getattr(win, "screen", None)
+            if screen is None:
+                continue
+            for area in screen.areas:
+                if area.type == "VIEW_3D":
+                    area.tag_redraw()
+    except Exception:
+        pass
+
+
 def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
     """Execute the primary inspector action for the currently selected item or loadout slot."""
     try:
@@ -1407,10 +1439,12 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
                 if sl.can_hold and sl.holster_slot:
                     b.message = swap_held_weapon(context, sl.holster_slot, instance_id=sl.instance_id, sess=sess)
                     b.refresh_scene_state(context)
+                    _sync_n_panel(context)
                     return True
                 if sl.slot_id == "gear":
                     b.message = _equip_gear_slot(context, sess)
                     b.refresh_scene_state(context)
+                    _sync_n_panel(context)
                     return True
             code = copy_loadout_share_code(context, sess=sess)
             b.message = f"Copied CS2L1 share code ({len(code)} chars) to clipboard"
@@ -1430,6 +1464,7 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
             applied = loadouts.apply_preset(context, sess, preset)
             b.message = f"Loaded preset '{pname}': {applied.summary}"
             b.refresh_scene_state(context)
+            _sync_n_panel(context)
             return True
 
         if b.tab == ab.TAB_AGENTS:
@@ -1438,6 +1473,7 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
             importer.import_agent(context, sess, agent)
             b.message = f"Imported agent: {item.title}"
             b.refresh_scene_state(context)
+            _sync_n_panel(context)
             return True
 
         if b.tab == ab.TAB_WEAPONS:
@@ -1458,9 +1494,11 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
                         target = importer.attach_weapon(context, sess, rig, weapon)
                     else:
                         target = importer.import_weapon(context, sess, weapon)
-                paint.apply_skin(context, sess, target, kit, float(b.wear), int(b.seed))
-                b.message = f"Applied {item.title} (wear {b.wear:.2f}, seed {int(b.seed)})"
+                seed_val = max(0, min(int(b.seed), loadouts_core.SEED_MAX))
+                paint.apply_skin(context, sess, target, kit, float(b.wear), seed_val)
+                b.message = f"Applied {item.title} (wear {b.wear:.2f}, seed {seed_val})"
                 b.refresh_scene_state(context)
+                _sync_n_panel(context)
                 return True
             rig = importer.find_character_rig(context)
             if rig is not None:
@@ -1470,6 +1508,7 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
                 importer.import_weapon(context, sess, weapon)
                 b.message = f"Imported standalone {item.title}"
             b.refresh_scene_state(context)
+            _sync_n_panel(context)
             return True
 
         if b.tab == ab.TAB_GLOVES:
@@ -1481,9 +1520,11 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
             if kit is None:
                 b.message = f"Glove finish '{item.title}' is not available."
                 return False
-            gloves.apply_gloves(context, sess, rig, kit, float(b.wear), int(b.seed))
+            seed_val = max(0, min(int(b.seed), loadouts_core.SEED_MAX))
+            gloves.apply_gloves(context, sess, rig, kit, float(b.wear), seed_val)
             b.message = f"Equipped {item.subtitle} | {item.title}"
             b.refresh_scene_state(context)
+            _sync_n_panel(context)
             return True
 
         if b.tab == ab.TAB_STICKERS:
@@ -1510,6 +1551,8 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
             )
             stickers.apply_stickers_batch(sess, target, updated, replace_all=True)
             b.message = f"Applied {item.title} to sticker slot {next_slot + 1}"
+            b.refresh_scene_state(context)
+            _sync_n_panel(context)
             return True
 
         if b.tab == ab.TAB_CHARMS:
@@ -1521,8 +1564,11 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
             if charm is None:
                 b.message = f"Charm '{item.title}' is not available."
                 return False
-            attachments.attach_charm(sess, context, target, charm, pattern=int(b.seed))
-            b.message = f"Attached charm: {item.title}"
+            pattern_val = attachments_core.clamp_pattern(int(b.seed))
+            attachments.attach_charm(sess, context, target, charm, pattern=pattern_val)
+            b.message = f"Attached charm: {item.title} (pattern {pattern_val})"
+            b.refresh_scene_state(context)
+            _sync_n_panel(context)
             return True
 
         return False
@@ -1541,6 +1587,7 @@ def _run_secondary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
             applied = paste_loadout_share_code(context, sess=sess)
             b.message = f"Applied from clipboard: {applied.summary}"
             b.refresh_scene_state(context)
+            _sync_n_panel(context)
             return True
 
         item = b.shown
@@ -1566,6 +1613,7 @@ def _run_secondary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
                 paint.remove_skin(target)
                 b.message = "Restored stock weapon finish"
                 b.refresh_scene_state(context)
+                _sync_n_panel(context)
                 return True
             agent = importer.find_agent_armature(context)
             if agent is None:
@@ -1579,6 +1627,7 @@ def _run_secondary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
             attachments.holster_weapon_root(sess, context, agent, weapon, hslot, replace=False)
             b.message = f"Holstered {item.title} ({hslot})"
             b.refresh_scene_state(context)
+            _sync_n_panel(context)
             return True
 
         if b.tab == ab.TAB_GLOVES:
@@ -1589,6 +1638,7 @@ def _run_secondary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
             gloves.remove_gloves(rig)
             b.message = "Restored default agent gloves"
             b.refresh_scene_state(context)
+            _sync_n_panel(context)
             return True
 
         if b.tab == ab.TAB_STICKERS:
@@ -1598,6 +1648,8 @@ def _run_secondary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
                 return False
             stickers.clear_stickers(target)
             b.message = "Cleared all stickers from weapon"
+            b.refresh_scene_state(context)
+            _sync_n_panel(context)
             return True
 
         if b.tab == ab.TAB_CHARMS:
@@ -1607,6 +1659,8 @@ def _run_secondary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
                 return False
             attachments.remove_charm(target)
             b.message = "Removed weapon charm"
+            b.refresh_scene_state(context)
+            _sync_n_panel(context)
             return True
 
         return False
@@ -1738,10 +1792,11 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
         close_browser()
         clip_browser.close_browser()
         studio_browser.close_browser()
-        from . import prop_browser, vfx_browser
+        from . import map_radar, prop_browser, vfx_browser
 
         vfx_browser.close_browser()
         prop_browser.close_browser()
+        map_radar._finish_active()
 
         try:
             sess = session.get()
@@ -1820,7 +1875,7 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
             browser.wear = round(ab.slider_fraction(lay.wear_slider, x), 3)
             return {"RUNNING_MODAL"}
         if name == "seed":
-            browser.seed = int(round(ab.slider_fraction(lay.seed_slider, x) * 1000))
+            browser.seed = int(round(ab.slider_fraction(lay.seed_slider, x) * browser.seed_max()))
             return {"RUNNING_MODAL"}
         if name == "rail":
             total_h = len(browser.categories) * lay.row
@@ -1927,6 +1982,7 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
                     applied = paste_loadout_share_code(context, sess=browser.sess)
                     browser.message = f"Applied loadout: {applied.summary}"
                     browser.refresh_scene_state(context)
+                    _sync_n_panel(context)
                 except Exception as exc:
                     browser.message = str(exc).splitlines()[0]
                 return {"RUNNING_MODAL"}
@@ -1969,6 +2025,7 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
                     elif sl.slot_id == "gear":
                         browser.message = _equip_gear_slot(context, sess)
                     browser.refresh_scene_state(context)
+                    _sync_n_panel(context)
                 except Exception as exc:
                     browser.message = str(exc).splitlines()[0]
                 return {"RUNNING_MODAL"}
@@ -1991,7 +2048,7 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
                 browser.dragging = ("wear", 0.0)
                 return {"RUNNING_MODAL"}
             if kind == "seed_slider":
-                browser.seed = int(round(ab.slider_fraction(lay.seed_slider, x) * 1000))
+                browser.seed = int(round(ab.slider_fraction(lay.seed_slider, x) * browser.seed_max()))
                 browser.dragging = ("seed", 0.0)
                 return {"RUNNING_MODAL"}
             if kind == "gen_btn":
@@ -1999,6 +2056,7 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
                     applied = paste_loadout_share_code(context, sess=browser.sess)
                     browser.message = f"Applied code: {applied.summary}"
                     browser.refresh_scene_state(context)
+                    _sync_n_panel(context)
                 except Exception as exc:
                     browser.message = str(exc).splitlines()[0]
                 return {"RUNNING_MODAL"}
@@ -2046,6 +2104,7 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
                 applied = paste_loadout_share_code(context, sess=browser.sess)
                 browser.message = f"Applied code: {applied.summary}"
                 browser.refresh_scene_state(context)
+                _sync_n_panel(context)
             except Exception as exc:
                 browser.message = str(exc).splitlines()[0]
             return {"RUNNING_MODAL"}
@@ -2065,18 +2124,26 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
         return {"RUNNING_MODAL"}
 
 
-atexit.register(close_browser)
+_atexit_registered = False
 
 
 def register() -> None:
+    global _atexit_registered
     bpy.utils.register_class(CS2RIG_OT_browse_assets)
     if _on_load_pre not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_on_load_pre)
+    if not _atexit_registered:
+        atexit.register(close_browser)
+        _atexit_registered = True
 
 
 def unregister() -> None:
+    global _atexit_registered
     close_browser()
     econ_icons.cancel_all()
+    if _atexit_registered:
+        atexit.unregister(close_browser)
+        _atexit_registered = False
     if _on_load_pre in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_on_load_pre)
     bpy.utils.unregister_class(CS2RIG_OT_browse_assets)

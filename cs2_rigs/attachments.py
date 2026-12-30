@@ -579,21 +579,35 @@ def name_tag_state(target: bpy.types.Object | None) -> attachments_mod.AttachedN
     return attachments_mod.deserialize_name_tag(str(root.get(attachments_mod.NAME_TAG_PROP, "")))
 
 
+def ensure_agent_holster_ownership(agent: bpy.types.Object) -> str:
+    """Deduplicate a Shift+D agent's instance id and stamp ownership on its own holstered children."""
+    old = importer.peek_instance_id(agent)
+    new = importer.instance_id(agent)
+    for obj in agent.children_recursive:
+        if obj.get(ROLE_PROP) == HOLSTERED_ROLE and obj.get(GROUP_ROOT_PROP):
+            if obj.get(OWNER_PROP) != new:
+                obj[OWNER_PROP] = new
+            # Deduplicate the holstered weapon root's instance id and re-stamp its own attachments.
+            _owner(obj)
+    if old and new != old:
+        _sync_holstered_prop(agent)
+    return new
+
+
 def holstered_roots(agent: bpy.types.Object | None) -> list[bpy.types.Object]:
     """Live holstered weapon root objects attached to `agent`, ordered by slot then name."""
     if agent is None or agent.type != "ARMATURE":
         return []
     owner = agent.get(importer.INSTANCE_PROP, "")
-    found = [
-        obj
-        for obj in bpy.data.objects
-        if obj.get(ROLE_PROP) == HOLSTERED_ROLE
-        and obj.get(GROUP_ROOT_PROP)
-        and (
-            (owner and obj.get(OWNER_PROP) == owner)
-            or targets.agent_above(obj) is agent
-        )
-    ]
+    found: list[bpy.types.Object] = []
+    for obj in bpy.data.objects:
+        if obj.get(ROLE_PROP) != HOLSTERED_ROLE or not obj.get(GROUP_ROOT_PROP):
+            continue
+        parent_agent = targets.agent_above(obj)
+        if parent_agent is agent:
+            found.append(obj)
+        elif parent_agent is None and owner and obj.get(OWNER_PROP) == owner:
+            found.append(obj)
     slot_rank = {slot: index for index, slot in enumerate(attachments_mod.HOLSTER_SLOTS)}
     found.sort(key=lambda obj: (slot_rank.get(str(obj.get(HOLSTER_SLOT_PROP, "primary")), 99), obj.name))
     return found
@@ -1734,6 +1748,7 @@ def holster_weapon_root(
         raise RuntimeError(f"Unknown holster slot '{slot}'.")
     if agent.type != "ARMATURE":
         raise RuntimeError("Select a third-person agent first.")
+    ensure_agent_holster_ownership(agent)
     if replace:
         remove_holstered(agent, slot)
     parent_bone, mount_matrix = _holster_mount_matrix(session, agent, weapon, slot)
@@ -1788,6 +1803,7 @@ def holster_existing_weapon(
         raise RuntimeError(f"Unknown holster slot '{slot}'.")
     if agent is None or agent.type != "ARMATURE" or importer.is_viewmodel_arms(agent):
         raise RuntimeError("Select a third-person agent first.")
+    ensure_agent_holster_ownership(agent)
     root = importer.weapon_root(target)
     if root is None:
         raise RuntimeError("Select or hold a weapon first.")
@@ -1894,6 +1910,7 @@ def remove_holstered_instance(agent: bpy.types.Object | None, root_or_id) -> boo
 def remove_holstered(agent: bpy.types.Object, slot: str = "") -> int:
     if agent is None or agent.type != "ARMATURE":
         return 0
+    ensure_agent_holster_ownership(agent)
     removed = 0
     for root in list(holstered_roots(agent)):
         if slot and str(root.get(HOLSTER_SLOT_PROP, "")) != slot:

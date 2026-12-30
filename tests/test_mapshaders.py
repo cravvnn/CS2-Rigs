@@ -446,3 +446,92 @@ def test_inferno_glass_remap_keeps_clear_transmission():
     assert spec.kind == "glass"
     assert spec.glass_transmission >= 0.80
 
+
+def test_extract_map_shaders_reads_workshop_extra_packages_and_blend_textures(tmp_path):
+    import struct
+
+    from core import vpk
+
+    def _write_vpk(path: Path, entries: dict[str, bytes]) -> Path:
+        grouped: dict[str, dict[str, list[tuple[str, bytes]]]] = {}
+        for rel, payload in entries.items():
+            norm = rel.replace("\\", "/").strip("/")
+            folder, sep, filename = norm.rpartition("/")
+            folder_key = folder if sep else " "
+            stem, dot, ext = filename.rpartition(".")
+            ext_key = ext if (dot and stem) else " "
+            stem_key = stem if (dot and stem) else filename
+            grouped.setdefault(ext_key, {}).setdefault(folder_key, []).append((stem_key, payload))
+        tree = bytearray()
+        data = bytearray()
+        for ext, folders in grouped.items():
+            tree.extend(ext.encode("utf-8") + b"\x00")
+            for folder, files in folders.items():
+                tree.extend(folder.encode("utf-8") + b"\x00")
+                for stem, payload in files:
+                    tree.extend(stem.encode("utf-8") + b"\x00")
+                    offset = len(data)
+                    data.extend(payload)
+                    tree.extend(
+                        struct.pack(
+                            "<IHHIIH", 0, 0, vpk.VPK_INLINE_ARCHIVE, offset, len(payload), vpk.VPK_ENTRY_TERMINATOR
+                        )
+                    )
+                tree.append(0)
+            tree.append(0)
+        tree.append(0)
+        header = struct.pack("<IIIIIII", vpk.VPK_MAGIC, 2, len(tree), len(data), 0, 0, 0)
+        path.write_bytes(header + bytes(tree) + bytes(data))
+        return path
+
+    outer_ws = _write_vpk(
+        tmp_path / "3221491619_dir.vpk",
+        {
+            "materials/custom_folder/alpine_snow_blend.vmat_c": b"vmat",
+            "materials/custom_folder/alpine_layer2_color.vtex_c": b"vtex",
+        },
+    )
+    nested_map = _write_vpk(tmp_path / "cs_alpine.vpk", {"maps/cs_alpine/world.vwrld_c": b"w"})
+    main_pkg = _write_vpk(tmp_path / "pak01_dir.vpk", {"materials/concrete/plain.vmat_c": b"v"})
+
+    blend_dump = r'''
+--- Data for block "DATA" ---
+<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+	m_materialName = "materials/custom_folder/alpine_snow_blend.vmat"
+	m_shaderName = "csgo_environment_blend.vfx"
+	m_textureParams =
+	[
+		{
+			m_name = "g_tColor2"
+			m_pValue = resource:"materials/custom_folder/alpine_layer2_color.vtex"
+		},
+	]
+}
+'''
+
+    class StubConverter:
+        def dump_block(self, package, path, block):
+            if Path(package) == outer_ws and path.endswith("alpine_snow_blend.vmat_c"):
+                return blend_dump
+            return ""
+
+        def export_texture(self, package, path, out_dir, suffix=".png"):
+            out = Path(out_dir) / (Path(path).stem + suffix)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"png")
+            return out
+
+    blend_dir = tmp_path / "blend_textures"
+    found = mapshaders.extract_map_shaders(
+        StubConverter(),
+        main_pkg,
+        nested_map,
+        blend_dir=blend_dir,
+        extra_packages=(outer_ws,),
+    )
+    assert "alpine_snow_blend" in found
+    spec = found["alpine_snow_blend"]
+    assert spec["kind"] == "blend"
+    assert spec.get("blend_color2_file") and Path(spec["blend_color2_file"]).is_file()
+

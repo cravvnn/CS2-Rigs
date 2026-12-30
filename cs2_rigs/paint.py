@@ -17,7 +17,7 @@ from pathlib import Path
 import bpy
 import numpy as np
 
-from . import importer, stickers
+from . import importer, stickers, weather_coat
 from .core import composite
 from .core import finish as finish_mod
 from .core import png
@@ -533,8 +533,13 @@ def _apply_pearlescence(
     tree = material.node_tree
     if shader is None or tree is None:
         return False
+    was_wrapped = weather_coat.unwrap_material(material)
     _drop_pearlescence(material)
     if not spec.enabled:
+        if was_wrapped:
+            weather_coat.ensure_outermost(material, force=True)
+        else:
+            weather_coat.ensure_outermost(material)
         return False
     material[PEARL_SCALE_PROP] = float(spec.scale)
     material[PEARL_STRENGTH_PROP] = float(spec.effective_strength)
@@ -598,6 +603,7 @@ def _apply_pearlescence(
     shader.inputs["Coat Roughness"].default_value = 0.08
     if "Thin Film IOR" in shader.inputs:
         shader.inputs["Thin Film IOR"].default_value = 1.45
+    weather_coat.ensure_outermost(material, force=was_wrapped)
     return True
 
 
@@ -826,6 +832,13 @@ class FinishJob:
         body = (importer.find_instance(self.body_instance) if self.body_instance else None) or bpy.data.objects.get(self.body_name)
         if body is None or body.type != "MESH":
             raise RuntimeError("The weapon was removed before its finish was ready.")
+        had_weather = any(
+            weather_coat._has_surface_weather_node(sl.material)
+            for obj in importer.weapon_objects(target)
+            if obj.type == "MESH"
+            for sl in obj.material_slots
+            if sl.material is not None
+        )
         remove_skin(target)
         if self.slot_index >= len(body.material_slots) or body.material_slots[self.slot_index].material is None:
             raise RuntimeError(f"{body.name} has no material a finish can go on.")
@@ -836,6 +849,7 @@ class FinishJob:
         # A reference rather than a name: it keeps the stock material in the file when it is saved.
         painted[BASE_MATERIAL_PROP] = base
         slot.material = painted
+        was_wrapped = weather_coat.unwrap_material(painted)
         set_images(painted, self._files)
         # Pearlescence is a render-time layer on top of the composed colour and
         # surface maps, so it goes on after the images are in place.
@@ -847,6 +861,7 @@ class FinishJob:
         mask = _load(mask_path, colour=False) if mask_path is not None else None
         uv_map = body.data.uv_layers[0].name if body.data.uv_layers else "UVMap"
         _apply_pearlescence(painted, spec, mask, uv_map)
+        weather_coat.ensure_outermost(painted, force=(was_wrapped or had_weather))
 
         legacy, current = _bodies(target)
         _show_only(body, legacy if body is current else current)

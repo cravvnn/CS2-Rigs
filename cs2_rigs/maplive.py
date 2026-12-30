@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
+import tempfile
 from dataclasses import asdict
 from pathlib import Path
 
@@ -69,6 +71,8 @@ from .map_build import (
     PROBE_INDEX_PROP,
     PROBE_LABEL_PROP,
     PROBE_WORLDS_PROP,
+    SKY_CYCLES_ATTR,
+    SKY_EXPOSURE_EV_PROP,
     SKY_WORLD_PROP,
     WORLD_KIND_PROP,
 )
@@ -421,33 +425,36 @@ def ensure_fog(context_or_scene, name: str, collection=None) -> FogParams | None
         current = session_mod.get()
     except Exception:
         current = None
-    if current is not None:
-        package = Path(current.install.maps_dir) / f"{name}.vpk"
-        cache_path = Path(current.cache.map_dir(name)) / FOG_CACHE_NAME
-        if fog is not None:
-            if package.is_file() and not cache_path.is_file():
-                try:
-                    core_maplive.write_fog_cache(cache_path, fog, package, current.cache.game_version)
-                except Exception as exc:
-                    log_mod.logger.warning("could not write fog cache for %s: %s", name, exc)
-            return fog
-    elif fog is not None:
-        return fog
     if current is None:
-        return None
-    package = Path(current.install.maps_dir) / f"{name}.vpk"
+        return fog
+
+    from . import maps as maps_mod
+
+    game_map = maps_mod.find_game_map(current, name)
+    package = Path(game_map.package) if game_map is not None else (Path(current.install.maps_dir) / f"{name}.vpk")
+    cache_path = Path(current.cache.map_dir(name)) / FOG_CACHE_NAME
+    if fog is not None:
+        if package.is_file() and not cache_path.is_file():
+            try:
+                core_maplive.write_fog_cache(cache_path, fog, package, current.cache.game_version)
+            except Exception as exc:
+                log_mod.logger.warning("could not write fog cache for %s: %s", name, exc)
+        return fog
     if not package.is_file():
         return None
     try:
-        fog = core_maplive.extract_fog(current.converter, package, name)
+        if game_map is not None and game_map.source == "workshop":
+            with tempfile.TemporaryDirectory(prefix="cs2rig_fog_") as tmp_dir:
+                resolved_pkg = maps_mod._resolve_map_package(game_map, Path(tmp_dir))
+                fog = core_maplive.extract_fog(current.converter, resolved_pkg, name)
+        else:
+            fog = core_maplive.extract_fog(current.converter, package, name)
     except Exception:
         fog = None
     if fog is None:
         return None
     try:
-        core_maplive.write_fog_cache(
-            Path(current.cache.map_dir(name)) / FOG_CACHE_NAME, fog, package, current.cache.game_version
-        )
+        core_maplive.write_fog_cache(cache_path, fog, package, current.cache.game_version)
     except Exception as exc:
         log_mod.logger.warning("could not write fog cache for %s: %s", name, exc)
     return fog
@@ -1739,6 +1746,15 @@ def _lightmap_gain(scene, active: bool) -> float:
     return LIGHTMAP_EEVEE_GAIN if engine.startswith("BLENDER_EEVEE") else 1.0
 
 
+def _is_cycles_engine(scene) -> bool:
+    if scene is None:
+        return False
+    try:
+        return str(scene.render.engine) == "CYCLES"
+    except Exception:
+        return False
+
+
 def set_lightmap(scene, value: float, sky_fill: float = 0.0, gain: float = 1.0) -> None:
     """Drive `CS2_Live_Lightmap` and the sky cut through the local view layer attributes."""
     if scene is None:
@@ -1746,10 +1762,12 @@ def set_lightmap(scene, value: float, sky_fill: float = 0.0, gain: float = 1.0) 
     strength = max(0.0, float(value))
     fill = _clamp(float(sky_fill), 0.0, 1.0)
     gain_value = max(0.001, float(gain))
+    cycles_flag = 1.0 if _is_cycles_engine(scene) else 0.0
     for view_layer in scene.view_layers:
         view_layer[LIGHTMAP_ATTR] = strength
         view_layer[LIGHTMAP_SKY_FILL_ATTR] = fill
         view_layer[LIGHTMAP_GAIN_ATTR] = gain_value
+        view_layer[SKY_CYCLES_ATTR] = cycles_flag
     try:
         scene[LIGHTMAP_ATTR] = strength
     except Exception:
@@ -2253,6 +2271,7 @@ def initialize(scene, name: str, collection=None) -> None:
         or _live_collection(scene, name, LIVE_PROPS_SUFFIX) is not None
     ):
         reset(scene, name, collection)
+    cycles_flag = 1.0 if _is_cycles_engine(scene) else 0.0
     for view_layer in scene.view_layers:
         if WETNESS_ATTR not in view_layer.keys():
             view_layer[WETNESS_ATTR] = 0.0
@@ -2262,6 +2281,7 @@ def initialize(scene, name: str, collection=None) -> None:
             view_layer[LIGHTMAP_SKY_FILL_ATTR] = 0.0
         if LIGHTMAP_GAIN_ATTR not in view_layer.keys():
             view_layer[LIGHTMAP_GAIN_ATTR] = 1.0
+        view_layer[SKY_CYCLES_ATTR] = cycles_flag
     if LIGHTMAP_ATTR not in scene.keys():
         scene[LIGHTMAP_ATTR] = 0.0
     animated = _animated_collection(collection)
@@ -2345,11 +2365,13 @@ def _env_stamp(package: Path, game: str) -> dict:
         stat = Path(package).stat()
     except OSError:
         return {"game": str(game)}
-    return {"version": 1, "game": str(game), "size": int(stat.st_size), "mtime": int(stat.st_mtime)}
+    return {"version": 2, "game": str(game), "size": int(stat.st_size), "mtime": int(stat.st_mtime)}
 
 
 def _env_extras(session, game_map, env_dir: Path) -> dict:
     """Extract (or reuse) the map's sky, lamps, probes and fog for Env-Only mode."""
+    from . import maps as maps_mod
+
     package = Path(game_map.package)
     stamp = _env_stamp(package, session.cache.game_version)
     extras_path = env_dir / "extras.json"
@@ -2372,16 +2394,24 @@ def _env_extras(session, game_map, env_dir: Path) -> dict:
     probe_dir = env_dir / "probes"
     sky_dir.mkdir(parents=True, exist_ok=True)
     probe_dir.mkdir(parents=True, exist_ok=True)
-    extras = maplights.extract(
-        session.converter,
-        package,
-        Path(session.install.main_package),
-        game_map.name,
-        sky_dir,
-        probe_dir,
-        props=False,
-        shaders=False,
-    )
+    work_dir = env_dir / "_tmp_pkg"
+    shutil.rmtree(work_dir, ignore_errors=True)
+    try:
+        resolved_pkg = maps_mod._resolve_map_package(game_map, work_dir)
+        extra_pkgs = (package,) if resolved_pkg != package and package.is_file() else ()
+        extras = maplights.extract(
+            session.converter,
+            resolved_pkg,
+            Path(session.install.main_package),
+            game_map.name,
+            sky_dir,
+            probe_dir,
+            props=False,
+            shaders=False,
+            extra_packages=extra_pkgs,
+        )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
     data = extras.as_dict()
     try:
         extras_path.write_text(
@@ -2425,14 +2455,26 @@ def add_map_environment(context, session, game_map):
     try:
         from . import map_build as build_mod
 
+        lights = data.get("lights") or []
+        sun_energy = max(
+            (float(light.get("energy") or 0.0) for light in lights if light.get("kind") == "sun"),
+            default=0.0,
+        )
+        exposure_info = data.get("exposure") if isinstance(data.get("exposure"), dict) else None
+
         world = None
         sky = data.get("sky")
         if isinstance(sky, dict) and sky.get("file"):
-            world = build_mod._add_sky_world(sky, name)
+            world = build_mod._add_sky_world(
+                sky,
+                name,
+                sun_energy=sun_energy,
+                exposure_info=exposure_info,
+            )
         if world is not None:
             top[SKY_WORLD_PROP] = world.name
+            top[SKY_EXPOSURE_EV_PROP] = float(world.get(SKY_EXPOSURE_EV_PROP, 0.0))
 
-        lights = data.get("lights") or []
         count = 0
         if lights:
             lights_coll = bpy.data.collections.new(f"{name}_lights")
@@ -2456,6 +2498,7 @@ def add_map_environment(context, session, game_map):
     if world is not None and scene.world is not world:
         # The scene already had a custom world; Env-Only always brings the map's real sky.
         scene.world = world
+        maps_mod._apply_sky_exposure(scene, world, top)
         maps_mod.show_map_lights(top, True)
     initialize(scene, name, top)
     return top

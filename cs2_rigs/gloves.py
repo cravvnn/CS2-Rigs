@@ -19,10 +19,11 @@ import bpy
 import numpy as np
 from mathutils import Vector
 
-from . import importer, paint
+from . import importer, paint, weather_coat
 from .core import catalog as catalog_mod
 from .core import composite
 from .core import gloves as gloves_mod
+from .core import log as log_mod
 from .core import png, proc
 from .core import skins as skins_mod
 from .core import targets
@@ -95,9 +96,55 @@ def _remove_glove_tuck(armature: bpy.types.Object) -> None:
             obj.shape_key_remove(keys.key_blocks["Basis"])
 
 
-def remove_gloves(armature: bpy.types.Object) -> None:
-    """Give the agent its default gloves back."""
+def _restore_donor_default_gloves(armature: bpy.types.Object) -> bpy.types.Object | None:
+    """Clone a matching agent's default gloves mesh when Shift+D skipped a hidden default mesh."""
+    agent_key = str(armature.get(importer.AGENT_KEY_PROP, "") or "")
+    if not agent_key:
+        return None
+    is_fp = importer.is_viewmodel_arms(armature)
+    inst = str(armature.get(importer.INSTANCE_PROP, "") or "")
+    candidates: list[tuple[int, bpy.types.Object, bpy.types.Object]] = []
+    for other in bpy.data.objects:
+        if other is armature or other.type != "ARMATURE" or other.library is not None:
+            continue
+        if str(other.get(importer.AGENT_KEY_PROP, "") or "") != agent_key:
+            continue
+        if importer.is_viewmodel_arms(other) != is_fp:
+            continue
+        src = _default_gloves(other)
+        if src is None or src.data is None:
+            continue
+        score = 1 if (inst and str(other.get(importer.INSTANCE_PROP, "") or "") == inst) else 0
+        candidates.append((score, other, src))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda row: row[0], reverse=True)
+    _score, _donor, src = candidates[0]
+    cloned = src.copy()
+    cloned.data = src.data.copy()
+    prefix = armature.name.removesuffix(".fp_skeleton").removesuffix(".skeleton")
+    marker = FP_DEFAULT_GLOVES if is_fp else DEFAULT_GLOVES
+    cloned.name = f"{prefix}.{marker}"
+    col = (armature.users_collection or [bpy.context.scene.collection])[0]
+    col.objects.link(cloned)
+    cloned.parent = armature
+    cloned.matrix_parent_inverse = src.matrix_parent_inverse.copy()
+    cloned.matrix_basis = src.matrix_basis.copy()
+    for mod in cloned.modifiers:
+        if mod.type == "ARMATURE":
+            mod.object = armature
+    cloned[importer.ROLE_PROP] = importer.DEFAULT_GLOVES_ROLE
+    return cloned
+
+
+def _strip_custom_gloves(
+    armature: bpy.types.Object,
+    *,
+    keep_materials: set[bpy.types.Material] | None = None,
+) -> None:
+    """Remove custom glove meshes and tuck shape keys without touching default gloves visibility."""
     _remove_glove_tuck(armature)
+    keep = keep_materials or set()
     for obj in _glove_meshes(armature):
         materials = [slot.material for slot in obj.material_slots if slot.material is not None]
         mesh = obj.data
@@ -105,13 +152,32 @@ def remove_gloves(armature: bpy.types.Object) -> None:
         if mesh.users == 0:
             bpy.data.meshes.remove(mesh)
         for material in materials:
+            if material in keep:
+                continue
             if material.users == 0:
-                images = {node.image for node in material.node_tree.nodes if node.type == "TEX_IMAGE" and node.image is not None}
+                images = {
+                    node.image
+                    for node in (material.node_tree.nodes if material.node_tree is not None else ())
+                    if node.type == "TEX_IMAGE" and node.image is not None
+                }
                 bpy.data.materials.remove(material)
                 for image in images:
                     if image.users == 0:
                         bpy.data.images.remove(image)
+
+
+def remove_gloves(armature: bpy.types.Object) -> None:
+    """Give the agent its default gloves back."""
     default = _default_gloves(armature)
+    custom = _glove_meshes(armature)
+    if default is None and custom:
+        default = _restore_donor_default_gloves(armature)
+        if default is None:
+            raise RuntimeError(
+                "Cannot restore default gloves on this duplicated agent because Blender did not copy "
+                "its hidden default gloves mesh. Apply another glove finish or re-import the agent."
+            )
+    _strip_custom_gloves(armature)
     if default is not None:
         _show(default, True)
 
@@ -183,14 +249,24 @@ def _arm_frame(armature: bpy.types.Object, side: str):
     return elbow, axis, length, u, v
 
 
-def _bare_arm_material(default_gloves: bpy.types.Object | None) -> bpy.types.Material | None:
-    """The agent's own bare-arm skin material, carried by its default gloves mesh."""
-    if default_gloves is None:
-        return None
-    for slot in default_gloves.material_slots:
-        material = slot.material
-        if material is not None and "bare_arm" in paint._game_material(material).lower():
-            return material
+def _bare_arm_material(
+    default_gloves: bpy.types.Object | None,
+    armature: bpy.types.Object | None = None,
+) -> bpy.types.Material | None:
+    """The agent's own bare-arm skin material, from default gloves or existing glove/body meshes."""
+    candidates: list[bpy.types.Object] = []
+    if default_gloves is not None:
+        candidates.append(default_gloves)
+    if armature is not None:
+        candidates.extend(_glove_meshes(armature))
+        for obj in armature.children_recursive:
+            if obj.type == "MESH" and obj not in candidates and not _belongs_to_weapon(obj, armature):
+                candidates.append(obj)
+    for obj in candidates:
+        for slot in obj.material_slots:
+            material = slot.material
+            if material is not None and "bare_arm" in paint._game_material(material).lower():
+                return material
     return None
 
 
@@ -717,7 +793,7 @@ class GloveJob:
     def __init__(self, session: Session, armature: bpy.types.Object, kit: skins_mod.PaintKit, wear: float = 0.0, seed: int = 0):
         if not gloves_mod.is_glove_kit(kit):
             raise SetupError(f"{kit.label} is not a glove finish.")
-        if _default_gloves(armature) is None:
+        if _default_gloves(armature) is None and not _glove_meshes(armature):
             raise RuntimeError("This agent has no gloves mesh to replace.")
         self.session, self.kit, self.seed = session, kit, seed
         self.wear = min(max(wear, kit.wear_min), kit.wear_max)
@@ -935,10 +1011,11 @@ def _set_sheen(material: bpy.types.Material, path, spec: gloves_mod.Sheen, uv_ma
 def _put_on(context: bpy.types.Context, session: Session, armature: bpy.types.Object, kit: skins_mod.PaintKit, glb: Path, wear: float, seed: int) -> None:
     """Swap the agent's or first-person rig's gloves for the glove model wearing the composed finish."""
     default = _default_gloves(armature)
-    if default is None:
+    if default is None and not _glove_meshes(armature):
         raise RuntimeError("This rig has no gloves mesh to replace.")
-    agent_skin = _bare_arm_material(default)
-    remove_gloves(armature)
+    agent_skin = _bare_arm_material(default, armature)
+    keep = {agent_skin} if agent_skin is not None else None
+    _strip_custom_gloves(armature, keep_materials=keep)
     mesh = _bring_in(context, glb, armature)
     mesh[GLOVE_PROP] = kit.name
     try:
@@ -980,11 +1057,17 @@ def _put_on(context: bpy.types.Context, session: Session, armature: bpy.types.Ob
                         slot.material = agent_skin
             fits = _fit_glove_cuffs(armature, mesh)
             if fits:
-                print("[cs2rig] fitted glove cuffs:", fits)
+                log_mod.logger.debug("fitted glove cuffs: %s", fits)
+        for slot in mesh.material_slots:
+            if slot.material is not None:
+                weather_coat.ensure_outermost(slot.material, getattr(context, "scene", None))
     except Exception:
-        remove_gloves(armature)
+        _strip_custom_gloves(armature)
+        if default is not None:
+            _show(default, True)
         raise
-    _show(default, False)
+    if default is not None:
+        _show(default, False)
     _show(mesh, True)
     mesh[WEAR_PROP] = wear
     mesh[SEED_PROP] = seed

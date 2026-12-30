@@ -9,6 +9,7 @@ active agent, first-person root, studio pivot or camera there.
 from __future__ import annotations
 
 import math
+import tempfile
 from pathlib import Path
 
 import bpy
@@ -85,7 +86,10 @@ def spots_in_scene(context: bpy.types.Context) -> dict[str, list[nav_core.Spot]]
 
 def ensure_spots(session, name: str, collection: bpy.types.Collection | None = None) -> list[nav_core.Spot]:
     """Read a map's spots if they are missing or were made from older game files."""
-    package = Path(session.install.maps_dir) / f"{name}.vpk"
+    from . import maps as maps_mod
+
+    game_map = maps_mod.find_game_map(session, name)
+    package = Path(game_map.package) if game_map is not None else (Path(session.install.maps_dir) / f"{name}.vpk")
     target = Path(session.cache.map_dir(name)) / SPOTS_NAME
     if not package.is_file():
         return nav_core.load_spots(target) if target.is_file() else []
@@ -93,7 +97,12 @@ def ensure_spots(session, name: str, collection: bpy.types.Collection | None = N
     if cached is not None:
         return cached
     try:
-        spots = nav_core.extract(session.converter, package, name)
+        if game_map is not None and game_map.source == "workshop":
+            with tempfile.TemporaryDirectory(prefix="cs2rig_spots_") as tmp_dir:
+                resolved_pkg = maps_mod._resolve_map_package(game_map, Path(tmp_dir))
+                spots = nav_core.extract(session.converter, resolved_pkg, name)
+        else:
+            spots = nav_core.extract(session.converter, package, name)
     except Exception as exc:
         log_mod.logger.warning("could not read the map locations of %s: %s", name, exc)
         return nav_core.load_spots(target) if target.is_file() else []

@@ -25,7 +25,22 @@ SURFACE_WEATHER_GROUP_NAME = "CS2_Live_Surface_Weather"
 CHAR_RAIN_ATTR = "cs2_char_rain"
 CHAR_SNOW_ATTR = "cs2_char_snow"
 SURFACE_WEATHER_MATERIAL_PROP = "cs2rig_surface_weather"
+_HELPER_PROP = "cs2rig_surface_weather_helper"
+_COAT_NORMAL_MIRRORED_PROP = "cs2rig_sw_coat_normal_mirrored"
+_HELPER_NAME_PREFIX = "Surface Weather Input "
 
+_SURFACE_WEATHER_SOCKETS: tuple[str, ...] = (
+    "Base Color",
+    "Metallic",
+    "Roughness",
+    "Normal",
+    "Coat Weight",
+    "Coat Roughness",
+    "Coat Normal",
+    "Specular IOR Level",
+)
+
+# Checked ONLY against the base game material stem (never paintkit or .stickers suffixes).
 _SKIP_MATERIAL_WORDS: tuple[str, ...] = (
     "glass",
     "lens",
@@ -33,23 +48,14 @@ _SKIP_MATERIAL_WORDS: tuple[str, ...] = (
     "scope",
     "optic",
     "visor",
-    "sticker",
-    "decal",
     "eyeball",
     "eye_l",
     "eye_r",
     "cornea",
     "eyelash",
-    "lash",
     "tearline",
     "reticle",
-    "holo",
-    "water",
-    "sky",
-    "fog",
-    "smoke",
-    "flame",
-    "fire",
+    "sticker_gaps",
 )
 
 _CHARACTER_WEAPON_ROLES: frozenset[str] = frozenset(
@@ -877,6 +883,63 @@ def _is_character_or_weapon_object(obj: bpy.types.Object) -> bool:
     return False
 
 
+def _vmat_stem(mat: bpy.types.Material) -> str:
+    """Extract the filename stem from a material's game vmat metadata, if present."""
+    raw = mat.get("cs2rig_game_material")
+    if isinstance(raw, str) and raw.strip():
+        part = raw.replace("\\", "/").rsplit("/", 1)[-1]
+        return part.split(".", 1)[0].lower()
+    vmat = mat.get("vmat")
+    try:
+        name = str(vmat["Name"])
+    except (TypeError, KeyError):
+        name = ""
+    if name:
+        part = name.replace("\\", "/").rsplit("/", 1)[-1]
+        return part.split(".", 1)[0].lower()
+    return ""
+
+
+def _base_material_stem(mat: bpy.types.Material) -> str:
+    """Resolve the underlying base game material stem, ignoring paintkit & `.stickers` suffixes."""
+    cur: bpy.types.Material = mat
+    seen: set[int] = set()
+    while cur is not None:
+        ptr = cur.as_pointer()
+        if ptr in seen:
+            break
+        seen.add(ptr)
+        nxt = None
+        for prop in ("cs2rig_sticker_base_material", "cs2rig_base_material"):
+            if prop not in cur.keys():
+                continue
+            ref = cur[prop]
+            if isinstance(ref, bpy.types.Material) and ref != cur:
+                nxt = ref
+                break
+            if isinstance(ref, str) and ref:
+                resolved = bpy.data.materials.get(ref)
+                if resolved is not None and resolved != cur:
+                    nxt = resolved
+                    break
+                return ref.split(".", 1)[0].lower()
+        if nxt is None:
+            break
+        cur = nxt
+
+    vmat_stem = _vmat_stem(cur)
+    if vmat_stem:
+        return vmat_stem
+    return cur.name.split(".", 1)[0].lower()
+
+
+def _is_weapon_sticker_material(mat: bpy.types.Material, base_stem: str) -> bool:
+    """True for opaque CS2 weapon body `.stickers` wrapper materials (excluding `sticker_gaps`)."""
+    if "sticker_gaps" in base_stem:
+        return False
+    return "cs2rig_sticker_base_material" in mat.keys() or mat.name.lower().endswith(".stickers")
+
+
 def _is_eligible_material(mat: bpy.types.Material | None) -> bool:
     if mat is None or mat.library is not None:
         return False
@@ -889,10 +952,11 @@ def _is_eligible_material(mat: bpy.types.Material | None) -> bool:
     role = str(mat.get(targets.ROLE_PROP, "") or "")
     if role in _FX_SKIP_ROLES:
         return False
-    if getattr(mat, "surface_render_method", "") == "BLENDED":
+    base_stem = _base_material_stem(mat)
+    if any(word in base_stem for word in _SKIP_MATERIAL_WORDS):
         return False
-    lowered = mat.name.lower()
-    if any(word in lowered for word in _SKIP_MATERIAL_WORDS):
+    is_weapon_sticker = _is_weapon_sticker_material(mat, base_stem)
+    if getattr(mat, "surface_render_method", "") == "BLENDED" and not is_weapon_sticker:
         return False
     tree = mat.node_tree
     if tree is None:
@@ -909,7 +973,7 @@ def _is_eligible_material(mat: bpy.types.Material | None) -> bool:
     if principled is None:
         return False
     trans = principled.inputs.get("Transmission Weight")
-    if trans is not None and (trans.is_linked or float(trans.default_value) > 0.05):
+    if trans is not None and (trans.is_linked or float(trans.default_value) > 0.2):
         return False
     alpha = principled.inputs.get("Alpha")
     if alpha is not None and (alpha.is_linked or float(alpha.default_value) < 0.99):
@@ -917,14 +981,127 @@ def _is_eligible_material(mat: bpy.types.Material | None) -> bool:
     return True
 
 
-def _has_surface_weather_node(mat: bpy.types.Material) -> bool:
+def _weather_nodes(tree: bpy.types.NodeTree) -> list[bpy.types.Node]:
+    return [
+        n
+        for n in tree.nodes
+        if n.type == "GROUP" and n.node_tree is not None and n.node_tree.name == SURFACE_WEATHER_GROUP_NAME
+    ]
+
+
+def _is_weather_helper(node: bpy.types.Node) -> bool:
+    return bool(node.get(_HELPER_PROP)) or node.name.startswith(_HELPER_NAME_PREFIX)
+
+
+def _has_surface_weather_node(mat: bpy.types.Material | None) -> bool:
     tree = mat.node_tree if mat is not None else None
     if tree is None:
         return False
-    return any(
-        n.type == "GROUP" and n.node_tree is not None and n.node_tree.name == SURFACE_WEATHER_GROUP_NAME
-        for n in tree.nodes
-    )
+    return bool(_weather_nodes(tree))
+
+
+def _is_outermost_and_intact(mat: bpy.types.Material | None) -> bool:
+    """True when `mat` has exactly one `CS2_Live_Surface_Weather` node feeding Principled BSDF directly."""
+    tree = mat.node_tree if mat is not None else None
+    if tree is None:
+        return False
+    sw_nodes = _weather_nodes(tree)
+    if len(sw_nodes) != 1:
+        return False
+    sw = sw_nodes[0]
+    principled = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if principled is None:
+        return False
+    for sock_name in _SURFACE_WEATHER_SOCKETS:
+        target = principled.inputs.get(sock_name)
+        src_out = sw.outputs.get(sock_name)
+        if target is None or src_out is None:
+            continue
+        if not target.is_linked or target.links[0].from_node != sw or target.links[0].from_socket != src_out:
+            return False
+    return True
+
+
+def unwrap_material(mat: bpy.types.Material | None) -> bool:
+    """Remove ``CS2_Live_Surface_Weather`` from `mat` and restore upstream links cleanly.
+
+    Idempotent: returns ``True`` if a weather node was removed, ``False`` if `mat`
+    was not wrapped.
+    """
+    if mat is None or mat.node_tree is None:
+        return False
+    tree = mat.node_tree
+    sw_nodes = _weather_nodes(tree)
+    if not sw_nodes:
+        return False
+
+    links = tree.links
+    principled = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    helpers_to_remove: set[bpy.types.Node] = set()
+
+    for sw in sw_nodes:
+        coat_normal_mirrored = bool(sw.get(_COAT_NORMAL_MIRRORED_PROP))
+        for sock_name in _SURFACE_WEATHER_SOCKETS:
+            sw_in = sw.inputs.get(sock_name)
+            sw_out = sw.outputs.get(sock_name)
+            if sw_in is None or sw_out is None:
+                continue
+
+            out_links = list(sw_out.links)
+            targets_to_wire = [lnk.to_socket for lnk in out_links]
+            for lnk in out_links:
+                links.remove(lnk)
+
+            if sw_in.is_linked:
+                in_link = sw_in.links[0]
+                from_node = in_link.from_node
+                from_sock = in_link.from_socket
+                if _is_weather_helper(from_node):
+                    helpers_to_remove.add(from_node)
+                    # Restore constant default values back onto Principled BSDF (leave unlinked).
+                    if from_node.type == "RGB":
+                        val = tuple(from_node.outputs[0].default_value)
+                        for dst in targets_to_wire:
+                            try:
+                                dst.default_value = val
+                            except (AttributeError, TypeError, ValueError):
+                                pass
+                    elif from_node.type == "VALUE":
+                        val = float(from_node.outputs[0].default_value)
+                        for dst in targets_to_wire:
+                            try:
+                                dst.default_value = val
+                            except (AttributeError, TypeError, ValueError):
+                                pass
+                else:
+                    # Skip restoring Coat Normal when it was only mirrored from Normal during injection.
+                    if sock_name == "Coat Normal" and coat_normal_mirrored:
+                        continue
+                    if targets_to_wire:
+                        for dst in targets_to_wire:
+                            links.new(from_sock, dst)
+                    elif principled is not None:
+                        bsdf_sock = principled.inputs.get(sock_name)
+                        if bsdf_sock is not None and not bsdf_sock.is_linked:
+                            links.new(from_sock, bsdf_sock)
+            else:
+                for dst in targets_to_wire:
+                    try:
+                        dst.default_value = sw_in.default_value
+                    except (AttributeError, TypeError, ValueError):
+                        pass
+
+        tree.nodes.remove(sw)
+
+    # Remove all temporary Surface Weather helper nodes that are no longer needed.
+    for node in list(tree.nodes):
+        if node in helpers_to_remove or _is_weather_helper(node):
+            if not any(out.is_linked for out in node.outputs):
+                tree.nodes.remove(node)
+
+    if SURFACE_WEATHER_MATERIAL_PROP in mat.keys():
+        del mat[SURFACE_WEATHER_MATERIAL_PROP]
+    return True
 
 
 def _inject_into_material(mat: bpy.types.Material, group: bpy.types.ShaderNodeTree) -> bool:
@@ -956,20 +1133,11 @@ def _inject_into_material(mat: bpy.types.Material, group: bpy.types.ShaderNodeTr
         if geom_fallback is None:
             geom_fallback = tree.nodes.new("ShaderNodeNewGeometry")
             geom_fallback.name = "Surface Weather Input Normal"
+            geom_fallback[_HELPER_PROP] = 1
             geom_fallback.location = (principled.location.x - 540.0, principled.location.y - 180.0)
         return geom_fallback.outputs["Normal"]
 
-    socket_order = (
-        "Base Color",
-        "Metallic",
-        "Roughness",
-        "Normal",
-        "Coat Weight",
-        "Coat Roughness",
-        "Coat Normal",
-        "Specular IOR Level",
-    )
-    for idx, sock_name in enumerate(socket_order):
+    for idx, sock_name in enumerate(_SURFACE_WEATHER_SOCKETS):
         target = principled.inputs.get(sock_name)
         src_in = node.inputs.get(sock_name)
         src_out = node.outputs.get(sock_name)
@@ -983,6 +1151,7 @@ def _inject_into_material(mat: bpy.types.Material, group: bpy.types.ShaderNodeTr
         elif sock_name == "Base Color":
             const = tree.nodes.new("ShaderNodeRGB")
             const.name = "Surface Weather Input Base Color"
+            const[_HELPER_PROP] = 1
             const.location = (principled.location.x - 540.0, principled.location.y + 180.0)
             vals = tuple(target.default_value)
             if len(vals) == 3:
@@ -994,11 +1163,13 @@ def _inject_into_material(mat: bpy.types.Material, group: bpy.types.ShaderNodeTr
         elif sock_name == "Coat Normal":
             if upstream_normal is not None:
                 links.new(upstream_normal, src_in)
+                node[_COAT_NORMAL_MIRRORED_PROP] = 1
             else:
                 links.new(_get_geom_normal(), src_in)
         else:
             const = tree.nodes.new("ShaderNodeValue")
             const.name = f"Surface Weather Input {sock_name}"
+            const[_HELPER_PROP] = 1
             const.location = (principled.location.x - 540.0, principled.location.y + 80.0 - idx * 55.0)
             const.outputs[0].default_value = float(target.default_value)
             links.new(const.outputs[0], src_in)
@@ -1006,6 +1177,35 @@ def _inject_into_material(mat: bpy.types.Material, group: bpy.types.ShaderNodeTr
 
     mat[SURFACE_WEATHER_MATERIAL_PROP] = 1
     return True
+
+
+def ensure_outermost(
+    mat: bpy.types.Material | None,
+    scene: bpy.types.Scene | None = None,
+    *,
+    force: bool = False,
+) -> bool:
+    """Ensure ``CS2_Live_Surface_Weather`` is cleanly wired as the outermost layer before Principled BSDF.
+
+    Re-injects when `force=True`, when `mat` was already wrapped, or when the
+    active scene has ``cs2_char_rain > 0`` or ``cs2_char_snow > 0``.
+    """
+    if mat is None:
+        return False
+    was_wrapped = _has_surface_weather_node(mat)
+    active_scene = scene if scene is not None else getattr(bpy.context, "scene", None)
+    rain, snow = get_surface_weather(active_scene)
+    if not force and not was_wrapped and rain <= 0.0 and snow <= 0.0:
+        return False
+    if not _is_eligible_material(mat):
+        return False
+    if was_wrapped and _is_outermost_and_intact(mat):
+        return True
+    unwrap_material(mat)
+    return _inject_into_material(mat, get_or_create_surface_weather_group())
+
+
+rewire_material = ensure_outermost
 
 
 def _eligible_scene_materials(scene: bpy.types.Scene) -> list[bpy.types.Material]:
@@ -1040,9 +1240,10 @@ def apply_surface_weather(
 ) -> int:
     """Inject ``CS2_Live_Surface_Weather`` on character/glove/weapon materials and update View Layer drivers.
 
-    - Skips glass/scope lenses, alpha-blended stickers/decals, FX materials, and
+    - Skips glass/scope lenses, alpha-blended decals, FX materials, and
       map materials (which already use ``CS2_Live_Wetness``).
-    - Leaves zero duplicate node instances on repeat calls.
+    - Leaves zero duplicate node instances on repeat calls and heals any
+      non-outermost wiring automatically.
     - Returns the number of eligible scene materials carrying the surface weather
       node group (0 when ``inject=False`` or no eligible character/weapon meshes exist).
     """
@@ -1066,7 +1267,10 @@ def apply_surface_weather(
     active_count = 0
     for mat in eligible:
         if _has_surface_weather_node(mat):
-            active_count += 1
+            if _is_outermost_and_intact(mat):
+                active_count += 1
+            elif ensure_outermost(mat, scene, force=True):
+                active_count += 1
         elif _inject_into_material(mat, group):
             active_count += 1
     return active_count

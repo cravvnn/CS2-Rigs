@@ -47,6 +47,10 @@ _FOG_RADIUS_NODE = "WFX_FOG_RADIUS"
 _FOG_HEIGHT_NODE = "WFX_FOG_HEIGHT"
 _WEATHER_OWNER_FIXED = "cs2_scene_weather"
 
+_tracked_smoke_roots: set[str] = set()
+_smoke_scan_needed: bool = True
+_in_smoke_depsgraph_sync: bool = False
+
 
 # ---------------------------------------------------------------------------
 # General Helpers (Mode-Safe, Blender 5.3 Layered Action Safe)
@@ -1878,8 +1882,19 @@ def _link_utility_child(
         obj.visible_shadow = bool(shadow)
 
 
-def _agent_world_torso_bounds(agent_obj: bpy.types.Object) -> tuple[Vector, float, Vector]:
-    """Compute world-space torso center, cutout radius, and local offset from `agent_obj.matrix_world`."""
+def _smoke_driver_bone_and_anchor(agent_obj: bpy.types.Object) -> tuple[str, Vector]:
+    """Return `(bone_name, world_anchor)` preferring `pelvis` or `spine_1`, else Object world origin."""
+    pose = getattr(agent_obj, "pose", None) if agent_obj.type == "ARMATURE" else None
+    if pose is not None:
+        pb = pose.bones.get("pelvis") or pose.bones.get("spine_1")
+        if pb is not None:
+            anchor = (agent_obj.matrix_world @ pb.matrix).translation.copy()
+            return pb.name, anchor
+    return "", agent_obj.matrix_world.translation.copy()
+
+
+def _agent_world_torso_bounds(agent_obj: bpy.types.Object) -> tuple[Vector, float, Vector, str]:
+    """Compute `(world_torso_center, cutout_radius, offset_from_anchor, bone_name)` for `agent_obj`."""
     min_x = min_y = min_z = float("inf")
     max_x = max_y = max_z = float("-inf")
     found_mesh = False
@@ -1901,7 +1916,7 @@ def _agent_world_torso_bounds(agent_obj: bpy.types.Object) -> tuple[Vector, floa
             max_x = max(max_x, wp.x)
             max_y = max(max_y, wp.y)
             max_z = max(max_z, wp.z)
-    base = agent_obj.matrix_world.translation.copy()
+    bone_name, anchor = _smoke_driver_bone_and_anchor(agent_obj)
     if found_mesh and max_z > min_z + 0.2:
         cx = 0.5 * (min_x + max_x)
         cy = 0.5 * (min_y + max_y)
@@ -1909,16 +1924,19 @@ def _agent_world_torso_bounds(agent_obj: bpy.types.Object) -> tuple[Vector, floa
         width = max(max_x - min_x, max_y - min_y)
         cut_r = max(0.75, min(1.35, 0.52 * width + 0.56))
         center = Vector((cx, cy, cz))
-        return center, cut_r, center - base
-    center = base + Vector((0.0, 0.0, 1.02))
-    return center, 0.94, Vector((0.0, 0.0, 1.02))
+        return center, cut_r, center - anchor, bone_name
+    if bone_name:
+        offset = Vector((0.0, 0.0, 0.14))
+        return anchor + offset, 0.94, offset, bone_name
+    offset = Vector((0.0, 0.0, 1.02))
+    return anchor + offset, 0.94, offset, ""
 
 
-def _detect_scene_agents(scene: bpy.types.Scene | None) -> list[tuple[bpy.types.Object, Vector, float, Vector]]:
-    """Return `[(agent_obj, world_torso_center, cutout_radius, offset_from_obj), ...]` for CS2 agents in `scene`."""
+def _detect_scene_agents(scene: bpy.types.Scene | None) -> list[tuple[bpy.types.Object, Vector, float, Vector, str]]:
+    """Return `[(agent_obj, world_torso_center, cutout_radius, offset_from_anchor, bone_name), ...]`."""
     if scene is None:
         return []
-    found: list[tuple[bpy.types.Object, Vector, float, Vector]] = []
+    found: list[tuple[bpy.types.Object, Vector, float, Vector, str]] = []
     seen: set[int] = set()
     for obj in scene.objects:
         if obj.library is not None:
@@ -1934,8 +1952,8 @@ def _detect_scene_agents(scene: bpy.types.Scene | None) -> list[tuple[bpy.types.
         if ptr in seen:
             continue
         seen.add(ptr)
-        center, cut_r, offset = _agent_world_torso_bounds(obj)
-        found.append((obj, center, cut_r, offset))
+        center, cut_r, offset, bone_name = _agent_world_torso_bounds(obj)
+        found.append((obj, center, cut_r, offset, bone_name))
     return found
 
 
@@ -1953,12 +1971,20 @@ def _clear_agent_cutout_drivers(tree: bpy.types.ShaderNodeTree) -> None:
                 node.inputs[ch_idx].driver_remove("default_value")
             except Exception:
                 pass
+    # Also sweep any stale/invalid drivers that driver_remove could not match.
+    for fc in list(anim.drivers):
+        if fc.data_path.startswith(f'nodes["{_AGENT_POS_PREFIX}'):
+            try:
+                anim.drivers.remove(fc)
+            except Exception:
+                pass
 
 
 def _attach_agent_position_drivers(
     node: bpy.types.Node,
     agent_obj: bpy.types.Object,
     offset: Vector,
+    bone_name: str = "",
 ) -> None:
     channels = ("LOC_X", "LOC_Y", "LOC_Z")
     offsets = (float(offset.x), float(offset.y), float(offset.z))
@@ -1972,6 +1998,8 @@ def _attach_agent_position_drivers(
             var.type = "TRANSFORMS"
             tgt = var.targets[0]
             tgt.id = agent_obj
+            if bone_name:
+                tgt.bone_target = bone_name
             tgt.transform_type = t_type
             tgt.transform_space = "WORLD_SPACE"
             drv.expression = f"p + ({off:.5f})"
@@ -1997,12 +2025,14 @@ def sync_smoke_reactive_agents(
     if st is None or st.fx_type != "smoke_grenade":
         return 0
 
+    _tracked_smoke_roots.add(fx_root.name)
+
     owner = str(fx_root.get(WORLD_FX_OWNER_PROP, ""))
-    selected: list[tuple[bpy.types.Object, Vector, float, Vector]] = []
+    selected: list[tuple[bpy.types.Object, Vector, float, Vector, str]] = []
     if st.reactive_agents and scene is not None:
         detected = _detect_scene_agents(scene)
-        by_name = {obj.name: (obj, ctr, rad, off) for obj, ctr, rad, off in detected}
-        candidates = [(obj.name, (ctr.x, ctr.y, ctr.z), rad) for obj, ctr, rad, _off in detected]
+        by_name = {obj.name: (obj, ctr, rad, off, bname) for obj, ctr, rad, off, bname in detected}
+        candidates = [(obj.name, (ctr.x, ctr.y, ctr.z), rad) for obj, ctr, rad, _off, _bname in detected]
         picked = wf_core.select_smoke_reactive_agents(
             (fx_root.location.x, fx_root.location.y, fx_root.location.z),
             st.radius * st.scale,
@@ -2033,12 +2063,12 @@ def sync_smoke_reactive_agents(
                 if pos_node is None or rad_node is None:
                     continue
                 if idx < len(selected):
-                    ag_obj, ctr, cut_r, offset = selected[idx]
+                    ag_obj, ctr, cut_r, offset, bone_name = selected[idx]
                     pos_node.inputs["X"].default_value = float(ctr.x)
                     pos_node.inputs["Y"].default_value = float(ctr.y)
                     pos_node.inputs["Z"].default_value = float(ctr.z)
                     rad_node.outputs[0].default_value = float(cut_r)
-                    _attach_agent_position_drivers(pos_node, ag_obj, offset)
+                    _attach_agent_position_drivers(pos_node, ag_obj, offset, bone_name=bone_name)
                 else:
                     pos_node.inputs["X"].default_value = 0.0
                     pos_node.inputs["Y"].default_value = 0.0
@@ -2046,6 +2076,122 @@ def sync_smoke_reactive_agents(
                     rad_node.outputs[0].default_value = 0.0
             tree.update_tag()
     return len(selected)
+
+
+def _smoke_root_has_stale_drivers(scene: bpy.types.Scene, fx_root: bpy.types.Object) -> bool:
+    """Return True if any bound reactive-smoke agent driver target is invalid or left `scene`."""
+    owner = str(fx_root.get(WORLD_FX_OWNER_PROP, ""))
+    seen_mats: set[int] = set()
+    for child in fx_root.children_recursive:
+        if child.get(targets.ROLE_PROP) != WORLD_FX_ROLE or child.get(WORLD_FX_OWNER_PROP) != owner:
+            continue
+        if not isinstance(child.data, bpy.types.Mesh):
+            continue
+        for mat in child.data.materials:
+            if mat is None or mat.node_tree is None:
+                continue
+            ptr = mat.as_pointer()
+            if ptr in seen_mats:
+                continue
+            seen_mats.add(ptr)
+            tree = mat.node_tree
+            anim = getattr(tree, "animation_data", None)
+            if anim is None or not anim.drivers:
+                continue
+            for fc in anim.drivers:
+                if not fc.data_path.startswith(f'nodes["{_AGENT_POS_PREFIX}'):
+                    continue
+                if not fc.is_valid:
+                    return True
+                drv = fc.driver
+                if drv is None or not drv.is_valid:
+                    return True
+                for var in drv.variables:
+                    for tgt in var.targets:
+                        tid = getattr(tgt, "id", None)
+                        if tid is None:
+                            return True
+                        if scene.objects.get(tid.name) is not tid:
+                            return True
+    return False
+
+
+@bpy.app.handlers.persistent
+def _on_smoke_load_pre(*_args) -> None:
+    global _smoke_scan_needed
+    _tracked_smoke_roots.clear()
+    _smoke_scan_needed = False
+
+
+@bpy.app.handlers.persistent
+def _on_smoke_load_post(*_args) -> None:
+    global _smoke_scan_needed
+    _tracked_smoke_roots.clear()
+    _smoke_scan_needed = True
+
+
+@bpy.app.handlers.persistent
+def _on_smoke_depsgraph_update(scene: bpy.types.Scene | None, _depsgraph=None) -> None:
+    """Lightweight O(1) reactive-smoke driver guard: clears stale voids when a bound agent is deleted."""
+    global _smoke_scan_needed, _in_smoke_depsgraph_sync
+    if _in_smoke_depsgraph_sync or scene is None:
+        return
+    if _smoke_scan_needed:
+        _smoke_scan_needed = False
+        _tracked_smoke_roots.clear()
+        for obj in scene.objects:
+            if is_utility_fx_root(obj):
+                st = utility_fx_state(obj)
+                if st is not None and st.fx_type == "smoke_grenade":
+                    _tracked_smoke_roots.add(obj.name)
+    if not _tracked_smoke_roots:
+        return
+
+    stale_roots: list[bpy.types.Object] = []
+    for name in list(_tracked_smoke_roots):
+        sroot = scene.objects.get(name)
+        if sroot is None:
+            if name not in bpy.data.objects:
+                _tracked_smoke_roots.discard(name)
+            continue
+        if not is_utility_fx_root(sroot):
+            _tracked_smoke_roots.discard(name)
+            continue
+        if _smoke_root_has_stale_drivers(scene, sroot):
+            stale_roots.append(sroot)
+
+    if not stale_roots:
+        return
+
+    _in_smoke_depsgraph_sync = True
+    try:
+        for sroot in stale_roots:
+            sync_smoke_reactive_agents(scene, sroot)
+    finally:
+        _in_smoke_depsgraph_sync = False
+
+
+def register_handlers() -> None:
+    global _smoke_scan_needed
+    _smoke_scan_needed = True
+    if _on_smoke_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(_on_smoke_depsgraph_update)
+    if _on_smoke_load_pre not in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.append(_on_smoke_load_pre)
+    if _on_smoke_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_on_smoke_load_post)
+
+
+def unregister_handlers() -> None:
+    global _smoke_scan_needed
+    _tracked_smoke_roots.clear()
+    _smoke_scan_needed = False
+    if _on_smoke_depsgraph_update in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(_on_smoke_depsgraph_update)
+    if _on_smoke_load_pre in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.remove(_on_smoke_load_pre)
+    if _on_smoke_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_smoke_load_post)
 
 
 def _build_smoke_grenade(

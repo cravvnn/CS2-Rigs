@@ -1342,7 +1342,7 @@ def _reports_errors(execute):
         started = time.monotonic()
         try:
             result = execute(self, context)
-        except (RuntimeError, OSError) as exc:  # setup, converter, download, import and file problems
+        except (RuntimeError, OSError, loadouts_core.LoadoutError) as exc:  # setup, converter, download, import, loadout and file problems
             log_mod.logger.error("%s failed: %s (%s)", _op_name(self), exc, _selection(context, _op_name(self)))
             _report_error(self, context, str(exc))
             return {"CANCELLED"}
@@ -4064,7 +4064,10 @@ class CS2RIG_OT_add_map(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return _building() is None and bool(_maps)
+        if _building() is not None or not _maps:
+            return False
+        wm = getattr(context, "window_manager", None)
+        return wm is not None and getattr(wm, "cs2rig_map", "") not in ("", "NONE")
 
     def _chosen(self, context) -> catalog_mod.GameMap:
         game_map = _maps.get(self.name) or _maps.get(context.window_manager.cs2rig_map)
@@ -4188,7 +4191,10 @@ class CS2RIG_OT_add_map_environment(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return _building() is None and bool(_maps)
+        if _building() is not None or not _maps:
+            return False
+        wm = getattr(context, "window_manager", None)
+        return wm is not None and getattr(wm, "cs2rig_map", "") not in ("", "NONE")
 
     @_reports_errors
     def execute(self, context):
@@ -6937,6 +6943,7 @@ def register():
     asset_browser.register()
     map_radar.register()
     attachment_mod.register_handlers()
+    world_fx.register_handlers()
     if _forget_glove_job not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_forget_glove_job)
     if _forget_finish_job not in bpy.app.handlers.load_pre:
@@ -8048,6 +8055,7 @@ def unregister():
     clip_browser.unregister()
     econ_icons.cancel_all()
     fx_previews.cancel_all()
+    world_fx.unregister_handlers()
     attachment_mod.unregister_handlers()
     if _forget_glove_job in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_forget_glove_job)

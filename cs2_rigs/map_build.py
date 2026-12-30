@@ -37,6 +37,7 @@ MAP_NAME_PROP = "cs2rig_map"
 SKY_WORLD_PROP = "cs2rig_sky_world"
 SKY_EXPOSURE_EV_PROP = "cs2rig_sky_exposure_ev"
 SKY_DIFFUSE_SCALE_PROP = "cs2rig_sky_diffuse_scale"
+SKY_CYCLES_ATTR = "cs2_sky_cycles"
 SKY_INDIRECT_NODE_NAME = "CS2 Sky Indirect Scale"
 PROBE_WORLDS_PROP = "cs2rig_probe_worlds"
 WORLD_KIND_PROP = "cs2rig_world_kind"
@@ -1514,6 +1515,18 @@ def _patch_lightmap_worlds(name: str) -> int:
                     except Exception:
                         pass
                     patched += 1
+            indirect_mix = tree.nodes.get("CS2 Sky Indirect Mix")
+            light_path_ind = tree.nodes.get("CS2 Sky Light Path")
+            if (
+                indirect_mix is not None
+                and light_path_ind is not None
+                and tree.nodes.get("CS2 Sky Hybrid Bypass") is None
+            ):
+                d_scale = float(world.get(SKY_DIFFUSE_SCALE_PROP, 0.25))
+                c_scale = maplights.calibrate_sky_cycles_diffuse_scale(d_scale)
+                _wire_sky_diffuse_controls(tree, light_path_ind, indirect_mix, d_scale, c_scale)
+                world["cs2rig_sky_cycles_diffuse_scale"] = float(c_scale)
+                patched += 1
             continue
         background = next((node for node in tree.nodes if node.type == "BACKGROUND"), None)
         if background is None:
@@ -1791,6 +1804,78 @@ def _sky_exr_mean_luminance(image: bpy.types.Image) -> float:
         return 1.0
 
 
+def _wire_sky_diffuse_controls(
+    tree: bpy.types.NodeTree,
+    light_path: bpy.types.Node,
+    indirect_mix: bpy.types.Node,
+    diffuse_scale: float,
+    cycles_diffuse_scale: float,
+) -> None:
+    """Wire EEVEE vs Cycles diffuse scaling and Hybrid Lightmap bypass into `CS2 Sky Indirect Mix`."""
+    nodes = tree.nodes
+    links = tree.links
+    base_x = indirect_mix.location.x
+    base_y = indirect_mix.location.y
+
+    is_cycles_depth = nodes.new("ShaderNodeMath")
+    is_cycles_depth.name = "CS2 Sky Is Cycles Diffuse"
+    is_cycles_depth.operation = "GREATER_THAN"
+    is_cycles_depth.inputs[1].default_value = 0.5
+    is_cycles_depth.location = (base_x - 540.0, base_y - 160.0)
+    links.new(_output(light_path, "Diffuse Depth"), is_cycles_depth.inputs[0])
+
+    cycles_attr = nodes.new("ShaderNodeAttribute")
+    cycles_attr.name = "CS2 Sky Cycles Attr"
+    cycles_attr.attribute_type = "VIEW_LAYER"
+    cycles_attr.attribute_name = SKY_CYCLES_ATTR
+    cycles_attr.location = (base_x - 540.0, base_y - 40.0)
+
+    is_cycles = nodes.new("ShaderNodeMath")
+    is_cycles.name = "CS2 Sky Cycles Active"
+    is_cycles.operation = "MAXIMUM"
+    is_cycles.use_clamp = True
+    is_cycles.location = (base_x - 360.0, base_y - 120.0)
+    links.new(is_cycles_depth.outputs[0], is_cycles.inputs[0])
+    links.new(_output(cycles_attr, "Fac", "Factor"), is_cycles.inputs[1])
+
+    cycles_mix = nodes.new("ShaderNodeMix")
+    cycles_mix.name = "CS2 Sky Cycles Diffuse"
+    cycles_mix.data_type = "FLOAT"
+    cycles_mix.clamp_factor = True
+    cycles_mix.location = (base_x - 180.0, base_y - 160.0)
+    links.new(is_cycles.outputs[0], _mix_socket(cycles_mix.inputs, "Factor_Float"))
+    _mix_socket(cycles_mix.inputs, "A_Float").default_value = float(diffuse_scale)
+    _mix_socket(cycles_mix.inputs, "B_Float").default_value = float(cycles_diffuse_scale)
+
+    lm_attr = nodes.new("ShaderNodeAttribute")
+    lm_attr.name = "CS2 Sky Hybrid Attr"
+    lm_attr.attribute_type = "VIEW_LAYER"
+    lm_attr.attribute_name = LIGHTMAP_ATTR
+    lm_attr.location = (base_x - 540.0, base_y - 340.0)
+
+    lm_clamp = nodes.new("ShaderNodeClamp")
+    lm_clamp.name = "CS2 Sky Hybrid Clamp"
+    lm_clamp.inputs["Min"].default_value = 0.0
+    lm_clamp.inputs["Max"].default_value = 1.0
+    lm_clamp.location = (base_x - 360.0, base_y - 340.0)
+    links.new(_output(lm_attr, "Fac", "Factor"), lm_clamp.inputs["Value"])
+
+    bypass = nodes.new("ShaderNodeMix")
+    bypass.name = "CS2 Sky Hybrid Bypass"
+    bypass.data_type = "FLOAT"
+    bypass.clamp_factor = True
+    bypass.location = (base_x - 180.0, base_y - 340.0)
+    links.new(lm_clamp.outputs["Result"], _mix_socket(bypass.inputs, "Factor_Float"))
+    links.new(_mix_socket(cycles_mix.outputs, "Result_Float"), _mix_socket(bypass.inputs, "A_Float"))
+    _mix_socket(bypass.inputs, "B_Float").default_value = 1.0
+
+    a_sock = _mix_socket(indirect_mix.inputs, "A_Float")
+    a_sock.default_value = float(diffuse_scale)
+    for old_link in list(a_sock.links):
+        links.remove(old_link)
+    links.new(_mix_socket(bypass.outputs, "Result_Float"), a_sock)
+
+
 def _inject_sky_indirect_split(
     world: bpy.types.World,
     diffuse_scale: float,
@@ -1800,11 +1885,23 @@ def _inject_sky_indirect_split(
 
     Keeps the single Background node and its Strength socket intact so `maplive.py`,
     `CS2 Lightmap Sky Base`, and `CS2 Lightmap Sky Strength` stay 100% compatible.
+    In Cycles (`Diffuse Depth > 0`), uses a gentler diffuse floor so shadows are never crushed.
+    When Hybrid Lightmaps is active (`cs2_lightmap -> 1`), blends the diffuse multiplier back
+    to 1.0 so `CS2 Lightmap Sky Cut` alone controls Hybrid sky fill without double-attenuation.
     """
     tree = world.node_tree
     if tree is None:
         return False
+    cycles_diffuse_scale = maplights.calibrate_sky_cycles_diffuse_scale(diffuse_scale)
     if tree.nodes.get(SKY_INDIRECT_NODE_NAME) is not None:
+        if tree.nodes.get("CS2 Sky Hybrid Bypass") is None:
+            indirect_mix = tree.nodes.get("CS2 Sky Indirect Mix")
+            light_path = tree.nodes.get("CS2 Sky Light Path")
+            if indirect_mix is not None and light_path is not None:
+                _wire_sky_diffuse_controls(tree, light_path, indirect_mix, diffuse_scale, cycles_diffuse_scale)
+                world[SKY_DIFFUSE_SCALE_PROP] = float(diffuse_scale)
+                world["cs2rig_sky_cycles_diffuse_scale"] = float(cycles_diffuse_scale)
+                return True
         return False
     background = next((n for n in tree.nodes if n.type == "BACKGROUND"), None)
     if background is None:
@@ -1830,6 +1927,7 @@ def _inject_sky_indirect_split(
     links.new(_output(light_path, "Is Glossy Ray"), _mix_socket(indirect_mix.inputs, "Factor_Float"))
     _mix_socket(indirect_mix.inputs, "A_Float").default_value = float(diffuse_scale)
     _mix_socket(indirect_mix.inputs, "B_Float").default_value = float(glossy_scale)
+    _wire_sky_diffuse_controls(tree, light_path, indirect_mix, diffuse_scale, cycles_diffuse_scale)
 
     ray_scale = nodes.new("ShaderNodeMix")
     ray_scale.name = "CS2 Sky Ray Scale"
@@ -1849,6 +1947,7 @@ def _inject_sky_indirect_split(
     links.new(_mix_socket(ray_scale.outputs, "Result_Float"), scale_node.inputs["Scale"])
     links.new(scale_node.outputs["Vector"], color_in)
     world[SKY_DIFFUSE_SCALE_PROP] = float(diffuse_scale)
+    world["cs2rig_sky_cycles_diffuse_scale"] = float(cycles_diffuse_scale)
     return True
 
 
@@ -2823,18 +2922,25 @@ def _apply_map_tint_and_uv2(
     principled = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
     if principled is None:
         return False
-    target_node = next(
-        (n for n in tree.nodes if n.type == "GROUP" and n.node_tree is not None and n.node_tree.name == SNOW_GLINT_GROUP_NAME),
+    blend_node = next(
+        (n for n in tree.nodes if n.type == "GROUP" and n.node_tree is not None and n.node_tree.name == LAYER_BLEND_GROUP_NAME),
         None,
     )
-    if target_node is None:
+    if blend_node is not None and blend_node.inputs.get("Base Color 1") is not None:
+        base = blend_node.inputs["Base Color 1"]
+    else:
         target_node = next(
-            (n for n in tree.nodes if n.type == "GROUP" and n.node_tree is not None and n.node_tree.name == WETNESS_GROUP_NAME),
-            principled,
+            (n for n in tree.nodes if n.type == "GROUP" and n.node_tree is not None and n.node_tree.name == SNOW_GLINT_GROUP_NAME),
+            None,
         )
-    base = target_node.inputs.get("Base Color")
-    if base is None:
-        base = principled.inputs.get("Base Color")
+        if target_node is None:
+            target_node = next(
+                (n for n in tree.nodes if n.type == "GROUP" and n.node_tree is not None and n.node_tree.name == WETNESS_GROUP_NAME),
+                principled,
+            )
+        base = target_node.inputs.get("Base Color")
+        if base is None:
+            base = principled.inputs.get("Base Color")
     if base is None:
         return False
     changed = False
@@ -3261,14 +3367,14 @@ def _apply_map_shaders(top: bpy.types.Collection, extras: dict | None = None) ->
                     if _apply_map_tint_and_uv2(material, spec, uv2_lookup.get(material)):
                         stats["tint"] += 1
             elif spec.kind == "blend":
+                if spec.color_tint is not None or spec.uv2_detail_blend > 0.01:
+                    if _apply_map_tint_and_uv2(material, spec, uv2_lookup.get(material)):
+                        stats["tint"] += 1
                 if spec.blend_color2_file:
                     if blend_group is None:
                         blend_group = _make_layer_blend_group()
                     if _apply_blend_shader(material, spec, blend_group, blend_image_cache):
                         blend_count += 1
-                if spec.color_tint is not None or spec.uv2_detail_blend > 0.01:
-                    if _apply_map_tint_and_uv2(material, spec, uv2_lookup.get(material)):
-                        stats["tint"] += 1
             elif spec.kind == "tint":
                 if _apply_map_tint_and_uv2(material, spec, uv2_lookup.get(material)):
                     stats["tint"] += 1

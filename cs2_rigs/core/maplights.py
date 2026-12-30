@@ -80,6 +80,8 @@ SKY_BASE_ROTATION = -360.0 * SKY_QUARTER_TURN  # degrees about Z for Blender's M
 SKY_TARGET_DIFFUSE_LUMINANCE = 0.30  # target linear indirect sky fill so EEVEE never washes out interiors
 SKY_DIFFUSE_SCALE_MIN = 0.04
 SKY_DIFFUSE_SCALE_MAX = 0.45
+SKY_CYCLES_DIFFUSE_SCALE_MIN = 0.45
+SKY_CYCLES_DIFFUSE_SCALE_MAX = 0.85
 SKY_GLOSSY_SCALE_MAX = 0.85
 DEFAULT_TINT = (255.0, 255.0, 255.0)
 DEFAULT_ANGULAR_DIAMETER = 0.53  # degrees, the sun seen from Earth
@@ -346,6 +348,12 @@ def calibrate_sky_diffuse_scale(
     return max(SKY_DIFFUSE_SCALE_MIN, min(SKY_DIFFUSE_SCALE_MAX, scale))
 
 
+def calibrate_sky_cycles_diffuse_scale(diffuse_scale: float) -> float:
+    """Gentler diffuse sky multiplier for Cycles, which physically traces sky occlusion."""
+    d = max(SKY_DIFFUSE_SCALE_MIN, float(diffuse_scale))
+    return max(d, min(SKY_CYCLES_DIFFUSE_SCALE_MAX, max(SKY_CYCLES_DIFFUSE_SCALE_MIN, math.sqrt(d))))
+
+
 def calibrate_sky_glossy_scale(effective_mean_luminance: float) -> float:
     """Reflection-ray sky multiplier: preserves crisp specular reflections without blowing out."""
     lum = max(0.05, float(effective_mean_luminance))
@@ -608,8 +616,11 @@ def extract(
     lightmaps: bool = False,
     lightmap_res: int = 0,
     shaders: bool = True,
+    extra_packages: tuple[Path, ...] = (),
 ) -> Extras:
     """Read a map's sky, lights, fog, indoor probes, animated props, baked lightmaps and shader specs."""
+    extra = tuple(Path(p) for p in extra_packages if p is not None)
+    sky_packages = tuple(dict.fromkeys((*extra, Path(map_package), Path(main_package))))
     text = converter.dump(Path(map_package), f"maps/{map_name}/entities/default_ents.vents_c")
     entities = parse_entities(text)
     source = sky_source(entities)
@@ -619,7 +630,7 @@ def extract(
         exposure_bias = 0.0
         path = source["material"].replace("\\", "/").removesuffix("_c")
         if path.endswith(".vmat"):
-            dump = _dump_any(converter, (Path(main_package), Path(map_package)), path + "_c")
+            dump = _dump_any(converter, sky_packages, path + "_c")
             found = material_sky(dump) if dump is not None else None
             if found is not None:
                 texture, exposure_bias = found
@@ -627,7 +638,7 @@ def extract(
             texture = path
         if texture is not None:
             texture = texture.replace("\\", "/")
-            exported = _export_any(converter, (Path(main_package), Path(map_package)), texture, Path(texture_dir))
+            exported = _export_any(converter, sky_packages, texture, Path(texture_dir))
             if exported is not None:
                 sky = make_sky(source, texture, exported, exposure_bias)
     lights = lights_from_entities(entities)
@@ -644,7 +655,11 @@ def extract(
     light_entities = sum(1 for entity in entities if entity.get("classname") in LIGHT_CLASSES)
     probes = _probes(converter, Path(map_package), map_name, entities, probe_dir)
     fog = maplive.fog_from_entities(entities)
-    animated_props = _extract_props(converter, main_package, map_package, entities, texture_dir) if props else []
+    animated_props = (
+        _extract_props(converter, main_package, map_package, entities, texture_dir, extra_packages=extra)
+        if props
+        else []
+    )
     lightmap_data = None
     if lightmaps:
         try:
@@ -671,6 +686,7 @@ def extract(
                 Path(main_package),
                 Path(map_package) if map_package is not None else None,
                 blend_dir=Path(texture_dir).parent / "blend_textures",
+                extra_packages=extra,
             )
             if extracted_shaders:
                 shader_data = extracted_shaders
@@ -696,13 +712,15 @@ def _extract_props(
     map_package: Path,
     entities: list[dict],
     texture_dir: Path,
+    *,
+    extra_packages: tuple[Path, ...] = (),
 ) -> list[dict]:
     """Export every unique animated prop model's clips; skip models that fail."""
     props = maplive.animated_props_from_entities(entities)
     if not props:
         return []
     out_dir = Path(texture_dir).parent / "props"
-    packages = (Path(main_package), Path(map_package))
+    packages = tuple(dict.fromkeys((*(Path(p) for p in extra_packages if p is not None), Path(main_package), Path(map_package))))
     files: dict[str, str] = {}
     for model in maplive.unique_prop_models(props):
         for package in packages:

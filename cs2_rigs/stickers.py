@@ -23,7 +23,7 @@ from pathlib import Path
 
 import bpy
 
-from . import importer
+from . import importer, weather_coat
 from .core import catalog as catalog_mod
 from .core import stickers as stickers_mod
 from .core.stickers import (
@@ -985,6 +985,13 @@ def _rebuild_body_stickers(
     remap: bool = False,
 ) -> list[AppliedSticker]:
     """Strip any existing sticker layers on target and rebuild shader layers for `items`."""
+    had_weather = any(
+        weather_coat._has_surface_weather_node(sl.material)
+        for obj in importer.weapon_objects(target)
+        if obj.type == "MESH"
+        for sl in obj.material_slots
+        if sl.material is not None
+    )
     strip_sticker_materials(target)
     if not items:
         return []
@@ -1089,6 +1096,7 @@ def _rebuild_body_stickers(
         wrapped[STICKER_BASE_MATERIAL_PROP] = base_mat
         mat_slot.material = wrapped
 
+        mat_was_wrapped = weather_coat.unwrap_material(wrapped)
         tree = wrapped.node_tree
         bsdf = _principled(wrapped)
         if tree is None or bsdf is None:
@@ -1224,6 +1232,8 @@ def _rebuild_body_stickers(
                 bsdf.inputs["Emission Strength"].default_value = 1.0
         if is_gap and cur_alpha is not None:
             tree.links.new(cur_alpha, bsdf.inputs["Alpha"])
+        if not is_gap:
+            weather_coat.ensure_outermost(wrapped, force=(mat_was_wrapped or had_weather))
 
     return updated_items
 

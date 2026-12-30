@@ -265,3 +265,31 @@ def test_pins_from_spots_and_nearest_pin():
     ct = pins[0]
     found = mapradar.nearest_pin(pins, ct.u + 0.005, ct.v - 0.005)
     assert found == ct
+
+
+def test_nuke_multi_level_pins_filter_upper_and_lower_independently():
+    @dataclass
+    class _Spot:
+        key: str
+        label: str
+        kind: str
+        origin: tuple[float, float, float]
+
+    nuke = mapradar.parse_overview(
+        "de_nuke",
+        NUKE_OVERVIEW,
+        radar_vtex="panorama/images/overheadmaps/de_nuke_radar_psd.vtex_c",
+        lower_radar_vtex="panorama/images/overheadmaps/de_nuke_lower_radar_psd.vtex_c",
+    )
+    assert nuke is not None
+    spots = [
+        _Spot("site_a", "Bombsite A", "bombsite", (650.0, -950.0, -350.0)),
+        _Spot("site_b", "Bombsite B", "bombsite", (650.0, -950.0, -760.0)),
+    ]
+    pins = mapradar.pins_from_spots(nuke, spots)
+    assert len(pins) == 2
+    upper = mapradar.nearest_pin(pins, pins[0].u, pins[0].v, level=mapradar.LEVEL_UPPER)
+    lower = mapradar.nearest_pin(pins, pins[0].u, pins[0].v, level=mapradar.LEVEL_LOWER)
+    assert upper is not None and upper.key == "site_a" and upper.level == mapradar.LEVEL_UPPER
+    assert lower is not None and lower.key == "site_b" and lower.level == mapradar.LEVEL_LOWER
+    assert lower.blender_z == pytest.approx(-760.0 * mapradar.UNIT)

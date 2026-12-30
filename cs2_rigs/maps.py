@@ -129,6 +129,22 @@ def _remove_old_exports(folder: Path) -> None:
             old.unlink(missing_ok=True)
 
 
+def find_game_map(session: Session, name: str) -> GameMap | None:
+    """Resolve an official or Steam Workshop GameMap by map name."""
+    official = Path(session.install.maps_dir) / f"{name}.vpk"
+    if official.is_file():
+        return GameMap(name, str(official), source="official")
+    ws_dir = getattr(session.install, "workshop_dir", None)
+    if ws_dir is not None and Path(ws_dir).is_dir():
+        from .core import catalog as catalog_mod
+
+        low = name.lower()
+        for ws_map in catalog_mod.workshop_maps_from_dir(Path(ws_dir)):
+            if ws_map.name.lower() == low and Path(ws_map.package).is_file():
+                return ws_map
+    return None
+
+
 def _resolve_map_package(game_map: GameMap, work_dir: Path) -> Path:
     """Resolve a map's VPK package, unpacking nested `maps/<name>.vpk` from Workshop addons if needed."""
     pkg = Path(game_map.package)
@@ -161,7 +177,9 @@ def _write_extras(
     A map without an entity lump, or whose sky or lightmap cannot be exported,
     still builds: it just keeps the glTF sun, the fallback sky and no lightmaps.
     """
-    pkg = resolved_package if resolved_package is not None else Path(game_map.package)
+    outer_pkg = Path(game_map.package)
+    pkg = resolved_package if resolved_package is not None else outer_pkg
+    extra_pkgs = (outer_pkg,) if pkg != outer_pkg and outer_pkg.is_file() else ()
     try:
         extras = maplights.extract(
             session.converter,
@@ -172,6 +190,7 @@ def _write_extras(
             export_dir / "probes",
             lightmaps=True,
             lightmap_res=maplightmaps.resolution_from_flag(res_8k),
+            extra_packages=extra_pkgs,
         )
     except Exception as exc:  # the geometry is still worth building
         log_mod.logger.warning("could not read the sky and lights of %s: %s", game_map.name, exc)
@@ -317,7 +336,7 @@ def upgrade_map_lightmaps(
         blender = bpy.app.binary_path
     if isinstance(game_map, str):
         name = game_map
-        game_map = GameMap(name, str(Path(session.install.maps_dir) / f"{name}.vpk"))
+        game_map = find_game_map(session, name) or GameMap(name, str(Path(session.install.maps_dir) / f"{name}.vpk"))
     library = library_path(session, game_map)
     if not library.is_file():
         raise RuntimeError(f"{game_map.name} has not been built yet. Add it to build it first.")
@@ -328,9 +347,12 @@ def upgrade_map_lightmaps(
     partial = folder / f"{game_map.name}.{os.getpid()}.lightmap.new.blend"
     partial.unlink(missing_ok=True)
     try:
+        outer_pkg = Path(game_map.package)
+        resolved_pkg = _resolve_map_package(game_map, work_dir)
+        extra_pkgs = (outer_pkg,) if resolved_pkg != outer_pkg and outer_pkg.is_file() else ()
         manifest = maplightmaps.extract(
             session.converter,
-            Path(game_map.package),
+            resolved_pkg,
             game_map.name,
             work_dir / "extract",
             res=maplightmaps.resolution_from_flag(res_8k),
@@ -342,12 +364,20 @@ def upgrade_map_lightmaps(
             extracted_shaders = mapshaders.extract_map_shaders(
                 session.converter,
                 Path(session.install.main_package),
-                Path(game_map.package),
+                resolved_pkg,
+                blend_dir=work_dir / "blend_textures",
+                extra_packages=extra_pkgs,
             )
             if extracted_shaders:
                 shader_specs = extracted_shaders
         except Exception as exc:
             log_mod.logger.warning("could not read map shaders of %s: %s", game_map.name, exc)
+        exposure_info = None
+        try:
+            ent_text = session.converter.dump(resolved_pkg, f"maps/{game_map.name}/entities/default_ents.vents_c")
+            exposure_info = maplights.exposure_from_entities(maplights.parse_entities(ent_text))
+        except Exception as exc:
+            log_mod.logger.warning("could not read exposure settings of %s: %s", game_map.name, exc)
         extras_path = work_dir / EXTRAS_NAME
         extras_payload = {
             "version": maplights.MANIFEST_VERSION,
@@ -355,6 +385,8 @@ def upgrade_map_lightmaps(
         }
         if shader_specs:
             extras_payload["shaders"] = shader_specs
+        if exposure_info is not None:
+            extras_payload["exposure"] = exposure_info
         extras_path.write_text(
             json.dumps(extras_payload, separators=(",", ":")),
             encoding="utf-8",
@@ -552,6 +584,10 @@ def remove_map(scene: bpy.types.Scene, name: str) -> None:
             or image.name == f"CS2 Lightmap {name} irradiance"
         ):
             bpy.data.images.remove(image)
+    if bool(scene.get("cs2rig_auto_exposure")) and not maps_in_scene(scene):
+        scene.view_settings.exposure = 0.0
+        if "cs2rig_auto_exposure" in scene.keys():
+            del scene["cs2rig_auto_exposure"]
 
 
 def is_environment_only(collection: bpy.types.Collection | None) -> bool:

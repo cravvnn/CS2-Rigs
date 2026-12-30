@@ -558,3 +558,130 @@ def test_sky_diffuse_and_exposure_calibration_tames_bright_maps():
     assert ev_inferno <= -0.05
     assert ev_anubis < ev_inferno
 
+
+def test_cycles_diffuse_scale_is_gentler_than_eevee():
+    d_dust2 = maplights.calibrate_sky_diffuse_scale(0.562)
+    d_inferno = maplights.calibrate_sky_diffuse_scale(2.279)
+    d_anubis = maplights.calibrate_sky_diffuse_scale(5.909)
+    c_dust2 = maplights.calibrate_sky_cycles_diffuse_scale(d_dust2)
+    c_inferno = maplights.calibrate_sky_cycles_diffuse_scale(d_inferno)
+    c_anubis = maplights.calibrate_sky_cycles_diffuse_scale(d_anubis)
+    assert maplights.SKY_CYCLES_DIFFUSE_SCALE_MIN <= c_anubis <= c_inferno <= c_dust2 <= maplights.SKY_CYCLES_DIFFUSE_SCALE_MAX
+    assert c_inferno > d_inferno
+    assert c_anubis > d_anubis
+
+
+def test_extract_searches_extra_packages_for_workshop_sky_and_props(tmp_path):
+    outer_ws = tmp_path / "3221491619_dir.vpk"
+    nested_map = tmp_path / "cs_alpine.vpk"
+    main_pkg = tmp_path / "pak01_dir.vpk"
+    outer_ws.write_bytes(b"")
+    nested_map.write_bytes(b"")
+    main_pkg.write_bytes(b"")
+
+    ws_ents = r'''
+[1/1] maps/cs_alpine/entities/default_ents.vents_c
+--- Data for block "DATA" ---
+<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+	m_name = "default_ents"
+	m_entityKeyValues =
+	[
+		{
+			keyValues3Data =
+			{
+				version = 1
+				values =
+				{
+					classname = "env_sky"
+					skyname = resource_name:"materials/skybox/alpine_sky_01.vmat"
+					targetname = "[PR#]alpine_sky"
+					brightnessscale = 1.0
+					angles = [ 0.0, 0.0, 0.0 ]
+				}
+				attributes = { }
+			}
+		},
+		{
+			keyValues3Data =
+			{
+				version = 1
+				values =
+				{
+					classname = "prop_dynamic"
+					model = resource_name:"models/alpine/custom_lift.vmdl"
+					IdleAnim = "move"
+					IdleAnimationLoopMode = "ANIM_LOOP_MODE_LOOPING"
+					origin = [ 0.0, 0.0, 0.0 ]
+				}
+				attributes = { }
+			}
+		},
+	]
+}
+'''
+    ws_sky_vmat = r'''
+--- Data for block "DATA" ---
+<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+	m_materialName = "materials/skybox/alpine_sky_01.vmat"
+	m_shaderName = "sky.vfx"
+	m_floatParams = [ { m_name = "g_flBrightnessExposureBias" m_flValue = 0.0 } ]
+	m_textureParams = [ { m_name = "g_tSkyTexture" m_pValue = resource:"materials/skybox/alpine_sky_01.vtex" } ]
+}
+'''
+
+    class WorkshopConverter:
+        def __init__(self):
+            self.dump_calls = []
+            self.tex_calls = []
+            self.anim_calls = []
+
+        def dump(self, package, path):
+            self.dump_calls.append((Path(package).name, path))
+            if Path(package) == nested_map and path.endswith("default_ents.vents_c"):
+                return ws_ents
+            if Path(package) == outer_ws and path == "materials/skybox/alpine_sky_01.vmat_c":
+                return ws_sky_vmat
+            raise ConverterError("not found")
+
+        def export_texture(self, package, path, out_dir, suffix=".exr"):
+            self.tex_calls.append((Path(package).name, path))
+            if Path(package) == outer_ws and path == "materials/skybox/alpine_sky_01.vtex_c":
+                out = Path(out_dir) / "alpine_sky_01.exr"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"exr")
+                return out
+            raise ConverterError("not found")
+
+        def export_animations(self, package, model, out_dir):
+            self.anim_calls.append((Path(package).name, model))
+            if Path(package) == outer_ws and model == "models/alpine/custom_lift.vmdl":
+                out = Path(out_dir) / "custom_lift.glb"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"glb")
+                return out
+            raise ConverterError("not found")
+
+    conv = WorkshopConverter()
+    extras = maplights.extract(
+        conv,
+        nested_map,
+        main_pkg,
+        "cs_alpine",
+        tmp_path / "sky",
+        probe_dir=None,
+        props=True,
+        shaders=False,
+        extra_packages=(outer_ws,),
+    )
+    assert extras.sky is not None
+    assert extras.sky.material == "materials/skybox/alpine_sky_01.vmat"
+    assert extras.sky.texture == "materials/skybox/alpine_sky_01.vtex"
+    assert Path(extras.sky.file).is_file()
+    assert conv.dump_calls[1] == (outer_ws.name, "materials/skybox/alpine_sky_01.vmat_c")
+    assert conv.tex_calls[0] == (outer_ws.name, "materials/skybox/alpine_sky_01.vtex_c")
+    assert len(extras.animated_props) == 1
+    assert Path(extras.animated_props[0]["file"]).is_file()
+    assert conv.anim_calls[0] == (outer_ws.name, "models/alpine/custom_lift.vmdl")
+

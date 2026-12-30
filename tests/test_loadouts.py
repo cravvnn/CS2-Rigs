@@ -1387,5 +1387,13 @@ def test_share_code_rejects_bad_json_and_wrong_version():
         lo.decode_share_code(pack(b"[1,2,3]"))
     with pytest.raises(lo.LoadoutError, match="version"):
         lo.decode_share_code(pack(b'{"v":99,"name":"Future","data":{}}'))
+    with pytest.raises(lo.LoadoutError, match="version"):
+        lo.decode_share_code(pack(b'{"v":true,"name":"BoolVersion","data":{}}'))
     with pytest.raises(lo.LoadoutError, match="wear"):
         lo.decode_share_code(pack(b'{"v":1,"name":"Bad","data":{"wear":5.0}}'))
+
+    # Trailing garbage bytes appended after a valid zlib stream must be rejected.
+    valid_zlib = zlib.compress(b'{"v":1,"name":"Ok","data":{}}', level=9)
+    trailing = lo.SHARE_CODE_PREFIX + base64.urlsafe_b64encode(valid_zlib + b"GARBAGE").decode("ascii").rstrip("=")
+    with pytest.raises(lo.LoadoutError, match="trailing|incomplete"):
+        lo.decode_share_code(trailing)

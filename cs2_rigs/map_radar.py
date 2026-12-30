@@ -27,6 +27,11 @@ _RADAR_IMG_PROP = "cs2rig_map_radar_preview"
 _DRAG_THRESHOLD_PX = 8.0
 _RAYCAST_TOP_Z = 500.0
 _RAYCAST_MAX_DIST = 1000.0
+_RAYCAST_LOCAL_HEADROOM = 2.8
+_RAYCAST_LOCAL_DEPTH = 12.0
+_RAYCAST_MAX_STEPS = 16
+_RAYCAST_STEP_EPS = 0.02
+_WALKABLE_NORMAL_Z = 0.25
 
 COLORS = dict(clip_browser.COLORS)
 COLORS.update(
@@ -127,6 +132,105 @@ def ensure_radar_png(
         return None
 
 
+def _raycast_candidates(context: bpy.types.Context, map_name: str) -> list[bpy.types.Object]:
+    """Visible, evaluated map mesh objects for raycasting (supports cropped and full maps)."""
+    scene = context.scene
+    collection = mapnav.map_collections(scene).get(map_name)
+    if collection is None:
+        return []
+
+    crop_coll = (
+        mapcrop.crop_collection(scene, map_name)
+        if mapcrop.crop_state(context, map_name) is not None
+        else None
+    )
+    if crop_coll is not None:
+        raw_objs = list(crop_coll.all_objects)
+    else:
+        raw_objs = list(collection.all_objects)
+        raw_objs.extend(mapcrop.crop_proxies(scene, map_name))
+
+    view_layer = getattr(context, "view_layer", None)
+    seen: set[int] = set()
+    candidates: list[bpy.types.Object] = []
+    for obj in raw_objs:
+        ptr = obj.as_pointer()
+        if ptr in seen:
+            continue
+        seen.add(ptr)
+        if obj.type != "MESH" or obj.data is None or obj.hide_viewport:
+            continue
+        if view_layer is not None:
+            try:
+                if not obj.visible_get(view_layer=view_layer):
+                    continue
+            except RuntimeError:
+                continue
+        candidates.append(obj)
+    return candidates
+
+
+def _cast_down_hits(
+    candidates: list[bpy.types.Object],
+    bx: float,
+    by: float,
+    origin_z: float,
+    max_dist: float,
+) -> tuple[list[float], list[float]]:
+    """Cast straight down at `(bx, by)` from `origin_z`, separating walkable floors from ceilings."""
+    direction = Vector((0.0, 0.0, -1.0))
+    walkable_hits: list[float] = []
+    fallback_hits: list[float] = []
+
+    for obj in candidates:
+        try:
+            inv = obj.matrix_world.inverted()
+        except ValueError:
+            continue
+        local_dir = inv.to_3x3() @ direction
+        dir_len = local_dir.length
+        if dir_len <= 1e-9:
+            continue
+        local_dir_norm = local_dir / dir_len
+        world_rot = obj.matrix_world.to_3x3()
+
+        cur_z = origin_z
+        traveled = 0.0
+        for _step in range(_RAYCAST_MAX_STEPS):
+            remaining = max_dist - traveled
+            if remaining <= 1e-4:
+                break
+            local_origin = inv @ Vector((bx, by, cur_z))
+            try:
+                hit, location, normal, _index = obj.ray_cast(
+                    local_origin,
+                    local_dir_norm,
+                    distance=remaining * dir_len,
+                )
+            except RuntimeError:
+                break
+            if not hit:
+                break
+            world_hit = obj.matrix_world @ location
+            hit_z = float(world_hit.z)
+            if hit_z > origin_z + 0.1 or hit_z < origin_z - max_dist - 0.1:
+                break
+            world_normal = world_rot @ normal
+            if world_normal.length > 1e-9:
+                world_normal.normalize()
+            if world_normal.z > _WALKABLE_NORMAL_Z:
+                walkable_hits.append(hit_z)
+            else:
+                fallback_hits.append(hit_z)
+            next_z = hit_z - _RAYCAST_STEP_EPS
+            if next_z >= cur_z - 1e-5:
+                break
+            traveled = origin_z - next_z
+            cur_z = next_z
+
+    return walkable_hits, fallback_hits
+
+
 def _raycast_map_z(
     context: bpy.types.Context,
     map_name: str,
@@ -136,46 +240,34 @@ def _raycast_map_z(
     start_z: float | None = None,
     fallback_z: float = 0.0,
 ) -> float:
-    """Raycast straight down onto the map's meshes at Blender `(bx, by)` to find the floor Z."""
-    scene = context.scene
-    collection = mapnav.map_collections(scene).get(map_name)
-    if collection is None:
-        return fallback_z
-
-    candidates = [
-        obj
-        for obj in collection.all_objects
-        if obj.type == "MESH" and obj.data is not None and not obj.hide_viewport
-    ]
-    candidates.extend(mapcrop.crop_proxies(scene, map_name))
+    """Raycast straight down onto the map's meshes at Blender `(bx, by)` to find the walkable floor Z."""
+    candidates = _raycast_candidates(context, map_name)
     if not candidates:
         return fallback_z
 
-    origin_z = _RAYCAST_TOP_Z if start_z is None else float(start_z)
-    origin = Vector((bx, by, origin_z))
-    direction = Vector((0.0, 0.0, -1.0))
+    # First cast in a local band just above `fallback_z` so indoor rooms, tunnels,
+    # underpasses and multi-level lower floors land on the walkable floor instead of roofs.
+    local_origin_z = float(fallback_z) + _RAYCAST_LOCAL_HEADROOM
+    if start_z is not None:
+        local_origin_z = min(local_origin_z, float(start_z))
+    local_walkable, local_fallback = _cast_down_hits(
+        candidates, bx, by, local_origin_z, _RAYCAST_LOCAL_DEPTH
+    )
+    if local_walkable:
+        return min(local_walkable, key=lambda z: abs(z - fallback_z))
 
-    best_z: float | None = None
-    for obj in candidates:
-        try:
-            inv = obj.matrix_world.inverted()
-        except ValueError:
-            continue
-        local_origin = inv @ origin
-        local_dir = inv.to_3x3() @ direction
-        if local_dir.length <= 1e-9:
-            continue
-        hit, location, normal, _index = obj.ray_cast(local_origin, local_dir.normalized(), distance=_RAYCAST_MAX_DIST)
-        if not hit:
-            continue
-        world_hit = obj.matrix_world @ location
-        if world_hit.z > origin_z + 0.1:
-            continue
-        # Prefer walkable upward-facing hits when available, otherwise highest hit below origin_z.
-        world_normal = (obj.matrix_world.to_3x3() @ normal).normalized()
-        if best_z is None or (world_normal.z > 0.25 and world_hit.z > best_z):
-            best_z = float(world_hit.z)
-    return fallback_z if best_z is None else best_z
+    # Fall back to a full top-down raycast (still strictly preferring upward-facing floors).
+    top_origin_z = _RAYCAST_TOP_Z if start_z is None else float(start_z)
+    top_walkable, top_fallback = _cast_down_hits(
+        candidates, bx, by, top_origin_z, _RAYCAST_MAX_DIST
+    )
+    if top_walkable:
+        return max(top_walkable)
+    if local_fallback:
+        return min(local_fallback, key=lambda z: abs(z - fallback_z))
+    if top_fallback:
+        return max(top_fallback)
+    return fallback_z
 
 
 def _fallback_z(context: bpy.types.Context, overview: mr.RadarOverview, pins: list[mr.RadarPin], u: float, v: float, level: str) -> float:
@@ -586,6 +678,24 @@ def _finish_active() -> None:
         _active_area = None
 
 
+def _close_other_popouts() -> None:
+    """Close any other open CS2 Rigs GPU popout so overlays never stack."""
+    clip_browser.close_browser()
+    for mod_name in ("studio_browser", "vfx_browser", "prop_browser", "asset_browser"):
+        try:
+            mod = __import__(f"{__package__}.{mod_name}", fromlist=["close_browser"])
+            close_fn = getattr(mod, "close_browser", None)
+            if callable(close_fn):
+                close_fn()
+        except Exception:
+            pass
+
+
+def close_browser() -> None:
+    """Close the active CS2 Radar Minimap popout if open."""
+    _finish_active()
+
+
 @persistent
 def _on_load_pre(_dummy=None) -> None:
     _finish_active()
@@ -629,9 +739,26 @@ class CS2RIG_OT_map_radar(bpy.types.Operator):
     _area = None
     _layout: mr.RadarLayout | None = None
 
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        if context is None:
+            return False
+        area = getattr(context, "area", None)
+        has_3d = area is not None and area.type == "VIEW_3D"
+        if not has_3d:
+            screen = getattr(context, "screen", None)
+            has_3d = bool(screen and any(a.type == "VIEW_3D" for a in screen.areas))
+        if not has_3d:
+            return False
+        scene = getattr(context, "scene", None)
+        if scene is None:
+            return False
+        return bool(maps.maps_in_scene(scene))
+
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event):
         global _active_state, _active_handle, _active_area
         _finish_active()
+        _close_other_popouts()
 
         name = self.map_name.strip() or mapcrop.target_map_name(context)
         if not name:

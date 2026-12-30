@@ -1889,8 +1889,13 @@ def decode_share_code(text: str) -> LoadoutPreset:
             raise LoadoutError("Loadout share code exceeds the 64 KB safety limit.")
         tail = decompressor.flush(SHARE_CODE_MAX_BYTES + 1 - len(raw))
         raw += tail
-        if len(raw) > SHARE_CODE_MAX_BYTES or not decompressor.eof or decompressor.unconsumed_tail:
-            raise LoadoutError("Loadout share code is incomplete or exceeds the 64 KB safety limit.")
+        if (
+            len(raw) > SHARE_CODE_MAX_BYTES
+            or not decompressor.eof
+            or decompressor.unconsumed_tail
+            or decompressor.unused_data
+        ):
+            raise LoadoutError("Loadout share code is incomplete, has trailing data, or exceeds the 64 KB safety limit.")
     except LoadoutError:
         raise
     except zlib.error:
@@ -1905,7 +1910,7 @@ def decode_share_code(text: str) -> LoadoutPreset:
         raise LoadoutError("Loadout share code payload must be a JSON object.")
 
     version = parsed.get("v", PRESET_VERSION)
-    if version != PRESET_VERSION:
+    if isinstance(version, bool) or version != PRESET_VERSION:
         raise LoadoutError(f"Unsupported loadout share code version {version!r}.")
 
     data = parsed.get("data") if isinstance(parsed.get("data"), dict) else parsed

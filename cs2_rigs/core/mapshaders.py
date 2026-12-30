@@ -767,6 +767,8 @@ def _select_candidate_vmats(
     wanted_stems: set[str] | None,
     map_hints: tuple[str, ...] | str,
     limit: int,
+    *,
+    include_all: bool = False,
 ) -> list[str]:
     hints = (map_hints,) if isinstance(map_hints, str) and map_hints else (tuple(map_hints) if not isinstance(map_hints, str) else ())
     tier1_map_special: list[str] = []
@@ -790,7 +792,7 @@ def _select_candidate_vmats(
             if len(tier1_map_special) >= limit:
                 break
             continue
-        in_map = _path_matches_map(low, hints) if hints else False
+        in_map = True if include_all else (_path_matches_map(low, hints) if hints else False)
         is_special = classify_material_name(stem) is not None
         is_blend_or_win = ("blend" in stem or "window" in stem) and in_map
         is_shared_window = "window_opaque_" in stem or "windows_glass_" in stem
@@ -975,6 +977,7 @@ def extract_map_shaders(
     material_names: Iterable[str] | None = None,
     *,
     blend_dir: Path | None = None,
+    extra_packages: tuple[Path, ...] = (),
 ) -> dict[str, dict]:
     """Scan VPKs for map-relevant VMATs and return `{stem_lower: spec.as_dict()}`."""
     wanted_stems: set[str] | None = None
@@ -986,12 +989,19 @@ def extract_map_shaders(
     map_hints = _map_folder_hints(map_package)
 
     packages: list[Path] = []
+    for raw_extra in extra_packages:
+        if raw_extra is None:
+            continue
+        ep = Path(raw_extra)
+        if ep.is_file() and ep not in packages:
+            packages.append(ep)
     if map_package is not None and Path(map_package).is_file():
-        packages.append(Path(map_package))
-    if main_package is not None and Path(main_package).is_file():
-        main_p = Path(main_package)
-        if main_p not in packages:
-            packages.append(main_p)
+        mp = Path(map_package)
+        if mp not in packages:
+            packages.append(mp)
+    main_p = Path(main_package) if main_package is not None else None
+    if main_p is not None and main_p.is_file() and main_p not in packages:
+        packages.append(main_p)
 
     shaders: dict[str, dict] = {}
     budget = _MAX_VMAT_CANDIDATES if wanted_stems is None else max(_MAX_VMAT_CANDIDATES, min(320, len(wanted_stems)))
@@ -1004,7 +1014,13 @@ def extract_map_shaders(
         except (vpk.VpkError, OSError):
             continue
         remaining = budget - len(shaders)
-        candidates = _select_candidate_vmats(entries, wanted_stems, map_hints, remaining)
+        candidates = _select_candidate_vmats(
+            entries,
+            wanted_stems,
+            map_hints,
+            remaining,
+            include_all=(main_p is None or pkg != main_p),
+        )
         if not candidates:
             continue
         for rel, block in _dump_vmat_batch(converter, pkg, candidates):
