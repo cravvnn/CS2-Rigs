@@ -347,3 +347,102 @@ def test_map_folder_aliases_and_candidate_tier_balancing():
     assert "materials/cs_office/office_plaster_wall.vmat_c" in selected
     assert "materials/cs_office/office_carpet_blue.vmat_c" in selected
     assert any(p.startswith("materials/glass/global_glass_") for p in selected)
+
+
+def test_parse_environment_blend_vmat_extracts_layer2_textures():
+    blend_vmat = r'''
+--- Data for block "DATA" ---
+<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+	m_materialName = "materials/de_inferno/brick/inferno_brick_03_paint_blend.vmat"
+	m_shaderName = "csgo_environment_blend.vfx"
+	m_vectorParams =
+	[
+		{
+			m_name = "g_vTexCoordScale2"
+			m_value = [ 2.0, 2.0, 0.0, 0.0 ]
+		},
+	]
+	m_textureParams =
+	[
+		{
+			m_name = "g_tColor1"
+			m_pValue = resource:"materials/de_inferno/plaster/inferno_plaster_hotel_01_color.vtex"
+		},
+		{
+			m_name = "g_tColor2"
+			m_pValue = resource:"materials/de_inferno/plaster/inferno_plaster_07b_color.vtex"
+		},
+		{
+			m_name = "g_tNormal2"
+			m_pValue = resource:"materials/de_inferno/plaster/inferno_plaster_07b_normal.vtex"
+		},
+	]
+}
+'''
+    spec = mapshaders.parse_vmat_shader("inferno_brick_03_paint_blend", blend_vmat)
+    assert spec is not None
+    assert spec.kind == "blend"
+    assert spec.blend_color2 == "materials/de_inferno/plaster/inferno_plaster_07b_color.vtex"
+    assert spec.blend_normal2 == "materials/de_inferno/plaster/inferno_plaster_07b_normal.vtex"
+    assert spec.blend_scale2 == pytest.approx((2.0, 2.0))
+    restored = mapshaders.MapMaterialShader.from_dict(spec.as_dict())
+    assert restored == spec
+
+
+def test_parse_parallax_and_lit_opaque_windows_never_become_transparent_glass():
+    parallax_vmat = r'''
+--- Data for block "DATA" ---
+<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+	m_materialName = "models/de_inferno/inferno_apartment_windows_01/inferno_apartment_windows_01_glass_sun.vmat"
+	m_shaderName = "csgo_simple_3layer_parallax.vfx"
+	m_floatParams =
+	[
+		{
+			m_name = "g_flLayer1EmissiveLevel"
+			m_flValue = 8.0
+		},
+	]
+}
+'''
+    spec = mapshaders.parse_vmat_shader("inferno_apartment_windows_01_glass_sun", parallax_vmat)
+    assert spec is not None
+    assert spec.kind == "opaque_window"
+    assert spec.emissive_clamp == pytest.approx(0.35)
+
+    # Fallback name classifier also excludes parallax/apartment windows.
+    assert mapshaders.classify_material_name("italy_windows_glass_01a") is None
+    assert mapshaders.classify_material_name("inferno_apartment_windows_01_glass") is None
+    assert mapshaders.classify_material_name("trike_glass") is None
+
+
+def test_inferno_glass_remap_keeps_clear_transmission():
+    inferno_glass = r'''
+--- Data for block "DATA" ---
+<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+	m_materialName = "materials/de_inferno/glass/inferno_glass_01.vmat"
+	m_shaderName = "csgo_glass.vfx"
+	m_vectorParams =
+	[
+		{
+			m_name = "g_flTranslucencyRemap"
+			m_value = [ 0.3, 1.0, 0.0, 0.0 ]
+		},
+		{
+			m_name = "GlassMaskTransmission"
+			m_value = [ 0.342, 0.342, 0.342, 0.0 ]
+		},
+		{
+			m_name = "GlassTintColor"
+			m_value = [ 1.0, 1.0, 1.0, 0.0 ]
+		},
+	]
+}
+'''
+    spec = mapshaders.parse_vmat_shader("inferno_glass_01", inferno_glass)
+    assert spec is not None
+    assert spec.kind == "glass"
+    assert spec.glass_transmission >= 0.80
+

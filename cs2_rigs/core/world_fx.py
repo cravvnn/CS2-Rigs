@@ -237,6 +237,7 @@ class UtilityFxState:
     team_tint: str = TEAM_TINT_NEUTRAL
     light_on: bool = True
     dissipate: bool = False
+    reactive_agents: bool = True
     seed: int = 0
 
     def to_json(self) -> str:
@@ -280,6 +281,7 @@ class UtilityFxState:
             team_tint=team_tint,
             light_on=bool(data.get("light_on", True)),
             dissipate=bool(data.get("dissipate", False)),
+            reactive_agents=bool(data.get("reactive_agents", True)),
             seed=_as_int(data.get("seed"), 0),
         )
 
@@ -291,6 +293,7 @@ def default_utility_state(
     mode: str = MODE_FREEZE,
     smoke_style: str = SMOKE_STYLE_VOLUMETRIC,
     team_tint: str = TEAM_TINT_NEUTRAL,
+    reactive_agents: bool = True,
     seed: int = 0,
 ) -> UtilityFxState:
     key = fx_type if fx_type in UTILITY_SPECS else "smoke_grenade"
@@ -308,6 +311,7 @@ def default_utility_state(
         team_tint=team_tint if team_tint in SMOKE_TINT_COLORS else TEAM_TINT_NEUTRAL,
         light_on=True,
         dissipate=False,
+        reactive_agents=bool(reactive_agents),
         seed=int(seed),
     )
 
@@ -496,6 +500,7 @@ class WeatherState:
     anisotropy: float = 0.35
     splashes: bool = True
     auto_wetness: bool = True
+    affect_characters: bool = True
     seed: int = 0
 
     def to_json(self) -> str:
@@ -533,6 +538,7 @@ class WeatherState:
             anisotropy=_clamp(_as_float(data.get("anisotropy"), spec.default_anisotropy), -0.9, 0.9),
             splashes=bool(data.get("splashes", spec.default_splashes)),
             auto_wetness=bool(data.get("auto_wetness", spec.default_auto_wetness)),
+            affect_characters=bool(data.get("affect_characters", True)),
             seed=_as_int(data.get("seed"), 0),
         )
 
@@ -542,6 +548,7 @@ def default_weather_state(
     *,
     floor_z: float = 0.0,
     freeze_mode: bool = False,
+    affect_characters: bool = True,
     seed: int = 0,
 ) -> WeatherState:
     key = weather_type if weather_type in WEATHER_SPECS else "rain"
@@ -562,6 +569,7 @@ def default_weather_state(
         anisotropy=spec.default_anisotropy,
         splashes=spec.default_splashes,
         auto_wetness=spec.default_auto_wetness,
+        affect_characters=bool(affect_characters),
         seed=int(seed),
     )
 
@@ -886,7 +894,7 @@ def weather_particle_count(
 ) -> int:
     """Compute a responsive, viewport-friendly particle count for Geometry Nodes distribution."""
     base_map = {
-        "rain": 3200,
+        "rain": 4400,
         "snow": 2600,
         "embers": 750,
         "fog": 0,
@@ -907,3 +915,50 @@ def weather_wetness_for_state(state: WeatherState) -> float | None:
     if spec is None or spec.kind != "rain":
         return None
     return _clamp(spec.wetness_target * (0.7 + 0.3 * state.intensity), 0.15, 1.0)
+
+
+def weather_surface_targets(state: WeatherState) -> tuple[float, float]:
+    """Return `(char_rain, char_snow)` in `[0, 1]` for character/weapon surface weather shaders."""
+    if not state.affect_characters:
+        return (0.0, 0.0)
+    spec = WEATHER_SPECS.get(state.weather_type)
+    if spec is None:
+        return (0.0, 0.0)
+    scale = 0.72 + 0.28 * float(state.intensity)
+    if spec.kind == "rain":
+        base = 0.68 if state.weather_type == "rain" else 0.94
+        return (_clamp(base * scale, 0.0, 1.0), 0.0)
+    if spec.kind == "snow":
+        base = 0.64 if state.weather_type == "snow" else 0.94
+        return (0.0, _clamp(base * scale, 0.0, 1.0))
+    return (0.0, 0.0)
+
+
+MAX_SMOKE_REACTIVE_AGENTS = 4
+
+
+def select_smoke_reactive_agents(
+    smoke_center: tuple[float, float, float],
+    smoke_radius: float,
+    candidates: list[tuple[str, tuple[float, float, float], float]],
+    *,
+    max_slots: int = MAX_SMOKE_REACTIVE_AGENTS,
+) -> list[tuple[str, tuple[float, float, float], float]]:
+    """Select up to `max_slots` nearest agents inside/near the smoke radius for cutout cavities.
+
+    Each candidate is `(agent_id, (world_x, world_y, world_z), cutout_radius)`.
+    Returns candidates sorted by horizontal distance to `smoke_center`, filtered to
+    those within `smoke_radius + cutout_radius + 1.8` m.
+    """
+    sx, sy, sz = (float(smoke_center[0]), float(smoke_center[1]), float(smoke_center[2]))
+    s_rad = max(0.25, float(smoke_radius))
+    scored: list[tuple[float, str, tuple[float, float, float], float]] = []
+    for aid, pos, c_rad in candidates:
+        px, py, pz = (float(pos[0]), float(pos[1]), float(pos[2]))
+        rad = _clamp(float(c_rad), 0.35, 2.2)
+        d_xy = math.hypot(px - sx, py - sy)
+        d_z = abs(pz - (sz + 1.0))
+        if d_xy <= s_rad + rad + 1.8 and d_z <= s_rad + 2.8:
+            scored.append((d_xy, str(aid), (px, py, pz), rad))
+    scored.sort(key=lambda item: (item[0], item[1]))
+    return [(aid, pos, rad) for _d, aid, pos, rad in scored[: max(0, int(max_slots))]]

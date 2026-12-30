@@ -15,15 +15,16 @@ import bpy
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
 
-from . import attachments as attachment_mod
+from . import asset_browser, attachments as attachment_mod
 from . import campath as campath_mod
-from . import clip_browser, clip_previews, combat_vfx, eyes, fp_rig, fx_previews, gloves, hdri, importer, loadouts, mapcrop as mapcrop_mod, maplive as maplive_mod, mapnav, maps, nla, paint, patches, prop_browser, props as props_mod, rig, session, stickers, studio, studio_browser, updater, vfx_browser, viewmodel, weapon_rig, world_fx, world_props
+from . import clip_browser, clip_previews, combat_vfx, econ_icons, eyes, fp_rig, fx_previews, gloves, hdri, importer, loadouts, map_radar, mapcrop as mapcrop_mod, maplive as maplive_mod, mapnav, maps, nla, paint, patches, prop_browser, props as props_mod, rig, session, stickers, studio, studio_browser, updater, vfx_browser, viewmodel, weapon_rig, weather_coat, world_fx, world_props
 from .core import attachments as attachments_core
 from .core import cache as cache_mod
 from .core import campath as campath_core
 from .core import clipdata as clipdata_mod
 from .core import combat_vfx as vfx_core
 from .core import hdri as hdri_core
+from .core import loadouts as loadouts_core
 from .core import log as log_mod
 from .core import catalog as catalog_mod
 from .core import gloves as gloves_mod
@@ -48,6 +49,12 @@ _agents: dict[str, catalog_mod.Agent] = {}
 _agent_shorts: dict[str, str] = {}
 _weapon_items: list[tuple[str, str, str]] = []
 _map_items: list[tuple[str, str, str]] = []
+_map_items_filtered: list[tuple[str, str, str]] = []
+_map_source_items: list[tuple[str, str, str]] = [
+    ("all", "All", "Show both official CS2 maps and subscribed Steam Workshop maps"),
+    ("official", "Official", "Show only official CS2 maps"),
+    ("workshop", "Workshop", "Show only subscribed Steam Workshop maps"),
+]
 _weapons: dict[str, catalog_mod.Weapon] = {}
 _maps: dict[str, catalog_mod.GameMap] = {}
 _clip_labels: list[str] = []
@@ -1013,6 +1020,7 @@ def _util_state_from_wm(wm, fx_type: str | None = None, *, base: wf_core.Utility
         team_tint=str(getattr(wm, "cs2rig_util_smoke_tint", wf_core.TEAM_TINT_NEUTRAL) or wf_core.TEAM_TINT_NEUTRAL),
         light_on=base.light_on if base is not None else True,
         dissipate=base.dissipate if base is not None else False,
+        reactive_agents=bool(getattr(wm, "cs2rig_util_reactive_agents", True)),
         seed=int(getattr(wm, "cs2rig_util_seed", 0)),
     )
 
@@ -1033,6 +1041,7 @@ def _sync_world_fx_controls(context, root: bpy.types.Object | None = None) -> No
         wm.cs2rig_util_fx_mode = st.mode if st.mode in (wf_core.MODE_FREEZE, wf_core.MODE_ANIMATED) else wf_core.MODE_FREEZE
         wm.cs2rig_util_smoke_style = st.smoke_style if st.smoke_style in (wf_core.SMOKE_STYLE_VOLUMETRIC, wf_core.SMOKE_STYLE_SPRITE) else wf_core.SMOKE_STYLE_VOLUMETRIC
         wm.cs2rig_util_smoke_tint = st.team_tint if st.team_tint in wf_core.SMOKE_TINT_COLORS else wf_core.TEAM_TINT_NEUTRAL
+        wm.cs2rig_util_reactive_agents = bool(st.reactive_agents)
         wm.cs2rig_util_phase = max(0.0, min(1.0, float(st.phase)))
         wm.cs2rig_util_start_frame = max(1, int(st.start_frame))
         wm.cs2rig_util_intensity = max(0.05, min(6.0, float(st.intensity)))
@@ -1132,31 +1141,50 @@ def _weather_state_from_wm(wm, *, base: wf_core.WeatherState | None = None) -> w
         anisotropy=spec.default_anisotropy,
         splashes=spec.default_splashes,
         auto_wetness=bool(getattr(wm, "cs2rig_weather_auto_wet", spec.default_auto_wetness)),
+        affect_characters=bool(getattr(wm, "cs2rig_weather_affect_chars", True)),
         seed=base.seed if base is not None else 0,
     )
 
 
 def _sync_weather_controls(context) -> None:
-    """Sync Weather controls to the scene's active Weather system (zero I/O)."""
+    """Sync Weather controls and Character/Weapon surface weather sliders (zero I/O)."""
     global _syncing_weather
     if context is None or getattr(context, "window_manager", None) is None or getattr(context, "scene", None) is None:
         return
-    st = world_fx.weather_state(context.scene)
-    if st is None:
-        return
     wm = context.window_manager
+    st = world_fx.weather_state(context.scene)
+    char_rain, char_snow = weather_coat.get_surface_weather(context.scene)
     _syncing_weather = True
     try:
-        wm.cs2rig_weather_kind = st.weather_type if st.weather_type in wf_core.WEATHER_SPECS else "rain"
-        wm.cs2rig_weather_intensity = max(0.05, min(5.0, float(st.intensity)))
-        wm.cs2rig_weather_wind_speed = max(0.0, min(20.0, float(st.wind_speed)))
-        wm.cs2rig_weather_wind_angle = float(st.wind_angle) % 360.0
-        wm.cs2rig_weather_drop_size = max(0.2, min(4.0, float(st.particle_size)))
-        wm.cs2rig_weather_bounds = max(2.0, min(80.0, float(st.bounds_radius)))
-        wm.cs2rig_weather_freeze = bool(st.freeze_mode)
-        wm.cs2rig_weather_auto_wet = bool(st.auto_wetness)
+        wm.cs2rig_char_rain = char_rain
+        wm.cs2rig_char_snow = char_snow
+        if st is not None:
+            wm.cs2rig_weather_kind = st.weather_type if st.weather_type in wf_core.WEATHER_SPECS else "rain"
+            wm.cs2rig_weather_intensity = max(0.05, min(5.0, float(st.intensity)))
+            wm.cs2rig_weather_wind_speed = max(0.0, min(20.0, float(st.wind_speed)))
+            wm.cs2rig_weather_wind_angle = float(st.wind_angle) % 360.0
+            wm.cs2rig_weather_drop_size = max(0.2, min(4.0, float(st.particle_size)))
+            wm.cs2rig_weather_bounds = max(2.0, min(80.0, float(st.bounds_radius)))
+            wm.cs2rig_weather_freeze = bool(st.freeze_mode)
+            wm.cs2rig_weather_auto_wet = bool(st.auto_wetness)
+            wm.cs2rig_weather_affect_chars = bool(st.affect_characters)
     finally:
         _syncing_weather = False
+
+
+def _on_surface_weather_changed(self, context) -> None:
+    """Update live Character & Weapon Rain Droplets / Snow Dusting shaders."""
+    if _syncing_weather or context is None or getattr(context, "scene", None) is None:
+        return
+    try:
+        weather_coat.apply_surface_weather(
+            context.scene,
+            rain=float(self.cs2rig_char_rain),
+            snow=float(self.cs2rig_char_snow),
+        )
+    except Exception as exc:
+        log_mod.logger.exception("updating character surface weather failed")
+        self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update Surface Weather."
 
 
 def _on_weather_kind_changed(self, context) -> None:
@@ -1189,6 +1217,7 @@ def _on_weather_setting_changed(self, context) -> None:
     state = _weather_state_from_wm(self, base=existing)
     try:
         world_fx.apply_weather(context, state)
+        _sync_weather_controls(context)
         _sync_live_controls(context)
     except Exception as exc:
         log_mod.logger.exception("updating weather settings failed")
@@ -1451,9 +1480,22 @@ def _fill_lists(context: bpy.types.Context, current: session.Session) -> None:
         (weapon.key, weapon.name or weapon.label, _KIND_LABELS.get(weapon.kind, "Weapon")) for weapon in _weapons.values()
     ]
     _maps.clear()
-    _maps.update({game_map.name: game_map for game_map in catalog_mod.maps_in(current.install.maps_dir)})
+    for game_map in catalog_mod.maps_in(current.install.maps_dir):
+        _maps[game_map.name] = game_map
+    ws_dir = getattr(current.install, "workshop_dir", None)
+    if ws_dir is not None and ws_dir.is_dir():
+        try:
+            for ws_map in catalog_mod.workshop_maps_from_dir(ws_dir):
+                if ws_map.name not in _maps:
+                    _maps[ws_map.name] = ws_map
+        except Exception as exc:
+            log_mod.logger.warning("scanning Steam Workshop maps failed: %s", exc)
     _map_items[:] = [
-        (m.name, f"{m.name}  (backdrop)" if m.is_backdrop else m.name, "Backdrop scene" if m.is_backdrop else "Playable map")
+        (
+            m.name,
+            f"{m.name}  (workshop)" if m.source == "workshop" else (f"{m.name}  (backdrop)" if m.is_backdrop else m.name),
+            f"Steam Workshop map ({m.workshop_id})" if m.source == "workshop" else ("Backdrop scene" if m.is_backdrop else "Playable map"),
+        )
         for m in _maps.values()
     ]
     _clip_labels[:] = [catalog_mod.clip_label(clip) for clip in sorted(data.get("clips", []), key=catalog_mod.clip_order)]
@@ -2707,20 +2749,20 @@ class CS2RIG_OT_reset_sticker_transform(bpy.types.Operator):
 
 class CS2RIG_OT_apply_gen_code(bpy.types.Operator):
     bl_idname = "cs2rig.apply_gen_code"
-    bl_label = "Apply !gen"
+    bl_label = "Apply Link / !gen"
     bl_description = (
-        "Apply a !gen code from a community server or marketplace. Imports the weapon when the scene has none, "
-        "then applies its finish, wear, seed and stickers. About 10 seconds the first time"
+        "Apply a CS2 inspect link, !gen/!g/!s/!gengl code, or CS2L1: loadout share code. "
+        "Imports the weapon when the scene has none, then applies its finish, wear, seed, stickers and charm"
     )
     bl_options = {"REGISTER", "UNDO"}
 
     mode: EnumProperty(
         name="Mode",
-        description="Where to place the !gen weapon: Auto (active target), Standalone, or Holster on Agent",
+        description="Where to place the weapon: Auto (active target), Standalone, or Holster on Agent",
         items=(
             ("auto", "Auto", "Apply to the active weapon, agent hands, or import standalone"),
-            ("standalone", "Standalone", "Always import the !gen weapon standalone without changing the agent"),
-            ("holster", "Holster", "Add the !gen weapon directly onto the agent's chosen holster slot"),
+            ("standalone", "Standalone", "Always import the weapon standalone without changing the agent"),
+            ("holster", "Holster", "Add the weapon directly onto the agent's chosen holster slot"),
         ),
         default="auto",
         options={"SKIP_SAVE"},
@@ -2736,10 +2778,20 @@ class CS2RIG_OT_apply_gen_code(bpy.types.Operator):
     @_reports_errors
     def execute(self, context):
         wm = context.window_manager
+        raw_code = wm.cs2rig_gen_code.strip()
+        if loadouts_core.is_share_code(raw_code):
+            preset = loadouts_core.decode_share_code(raw_code)
+            result = loadouts.apply_preset(context, session.get(), preset)
+            _sync_to_scene(context)
+            _sync_sticker_controls(context)
+            for warning in result.warnings:
+                self.report({"WARNING"}, warning)
+            self.report({"INFO"}, f"Applied loadout: {result.summary}.")
+            return {"FINISHED"}
         result = loadouts.apply_code(
             context,
             session.get(),
-            wm.cs2rig_gen_code,
+            raw_code,
             mode=self.mode,
             holster_slot=wm.cs2rig_holster_slot,
         )
@@ -2754,7 +2806,7 @@ class CS2RIG_OT_apply_gen_code(bpy.types.Operator):
 class CS2RIG_OT_copy_gen_code(bpy.types.Operator):
     bl_idname = "cs2rig.copy_gen_code"
     bl_label = "Copy !gen"
-    bl_description = "Copy the active weapon's finish, wear, seed and stickers as a !gen code"
+    bl_description = "Copy the active weapon's finish, wear, seed, stickers and charm as a !gen code"
     bl_options = {"REGISTER"}
 
     @classmethod
@@ -2768,6 +2820,75 @@ class CS2RIG_OT_copy_gen_code(bpy.types.Operator):
         context.window_manager.clipboard = code
         context.window_manager.cs2rig_gen_code = code
         self.report({"INFO"}, "Copied the !gen code.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_copy_share_code(bpy.types.Operator):
+    bl_idname = "cs2rig.copy_share_code"
+    bl_label = "Copy Loadout Code"
+    bl_description = "Copy the full agent, gloves, weapons, skins, stickers and charms as a shareable CS2L1: code"
+    bl_options = {"REGISTER"}
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            bool(_agent_items)
+            and (importer.find_weapon_target(context) is not None or importer.find_character_rig(context) is not None)
+        )
+
+    @_reports_errors
+    def execute(self, context):
+        code = asset_browser.copy_loadout_share_code(context, sess=session.get())
+        self.report({"INFO"}, f"Copied CS2L1: loadout share code ({len(code)} chars).")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_paste_share_code(bpy.types.Operator):
+    bl_idname = "cs2rig.paste_share_code"
+    bl_label = "Paste Loadout Code"
+    bl_description = "Paste a CS2L1: community loadout code from the clipboard and apply it to the scene"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(_kits)
+
+    @_reports_errors
+    def execute(self, context):
+        result = asset_browser.paste_loadout_share_code(context, sess=session.get())
+        _sync_to_scene(context)
+        _sync_sticker_controls(context)
+        for warning in result.warnings:
+            self.report({"WARNING"}, warning)
+        self.report({"INFO"}, f"Applied loadout: {result.summary}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_swap_held_weapon(bpy.types.Operator):
+    bl_idname = "cs2rig.swap_held_weapon"
+    bl_label = "Hold"
+    bl_description = "Equip this holstered weapon into the agent's hands and auto-holster the previously held weapon"
+    bl_options = {"REGISTER", "UNDO"}
+
+    slot: StringProperty(default="")
+    instance: StringProperty(default="")
+
+    @classmethod
+    def poll(cls, context):
+        agent = importer.find_agent_armature(context)
+        return agent is not None and not importer.is_viewmodel_arms(agent)
+
+    @_reports_errors
+    def execute(self, context):
+        msg = asset_browser.swap_held_weapon(
+            context,
+            self.slot,
+            instance_id=self.instance,
+            sess=session.get(),
+        )
+        _sync_to_scene(context)
+        _sync_sticker_controls(context)
+        self.report({"INFO"}, msg)
         return {"FINISHED"}
 
 
@@ -4853,6 +4974,7 @@ class CS2RIG_OT_spawn_utility_fx(bpy.types.Operator):
             mode=mode,
             smoke_style=str(wm.cs2rig_util_smoke_style or wf_core.SMOKE_STYLE_VOLUMETRIC),
             team_tint=str(wm.cs2rig_util_smoke_tint or wf_core.TEAM_TINT_NEUTRAL),
+            reactive_agents=bool(wm.cs2rig_util_reactive_agents),
             seed=int(wm.cs2rig_util_seed),
         )
         root = world_fx.spawn_utility_fx(context, sess, state)
@@ -4938,7 +5060,22 @@ class CS2RIG_OT_remove_weather(bpy.types.Operator):
     @_reports_errors
     def execute(self, context):
         world_fx.remove_weather(context.scene)
+        _sync_weather_controls(context)
         self.report({"INFO"}, "Removed Weather.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_reset_surface_weather(bpy.types.Operator):
+    bl_idname = "cs2rig.reset_surface_weather"
+    bl_label = "Reset Surface"
+    bl_description = "Reset character and weapon rain droplets and snow dusting to 0"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @_reports_errors
+    def execute(self, context):
+        weather_coat.clear_surface_weather(context.scene)
+        _sync_weather_controls(context)
+        self.report({"INFO"}, "Reset character and weapon surface weather.")
         return {"FINISHED"}
 
 
@@ -5517,6 +5654,10 @@ def _draw_holster_block(body, context, target: bpy.types.Object | None, agent: b
             )
             root_inst = importer.peek_instance_id(root) or importer.instance_id(root)
             op.instance = root_inst
+            raw_slot = str(root.get(attachment_mod.HOLSTER_SLOT_PROP, ""))
+            hold_op = row.operator("cs2rig.swap_held_weapon", text="Hold", icon="VIEW_PAN")
+            hold_op.slot = raw_slot
+            hold_op.instance = root_inst
             rem = row.operator("cs2rig.remove_holstered", text="", icon="X")
             rem.instance = root_inst
         if len(roots) > 1:
@@ -5547,7 +5688,7 @@ def _draw_weapon(
     row = body.row(align=True)
     row.operator("cs2rig.apply_gen_code", text="Import Standalone", icon="ADD").mode = "standalone"
     if armature is not None and not importer.is_viewmodel_arms(armature):
-        row.operator("cs2rig.apply_gen_code", text="Holster !gen", icon="ARMATURE_DATA").mode = "holster"
+        row.operator("cs2rig.apply_gen_code", text="Holster Link", icon="ARMATURE_DATA").mode = "holster"
     body.separator()
     body.prop(wm, "cs2rig_weapon")
     acting_on_holstered = target is not None and importer.is_holstered_weapon(target)
@@ -5609,6 +5750,12 @@ def _draw_loadouts(layout, context) -> None:
     if body is None:
         return
     body.use_property_split = True
+    op = body.operator("cs2rig.browse_assets", text="Open Loadout & Asset Showcase", icon="ASSET_MANAGER")
+    op.initial_tab = "loadout"
+    srow = body.row(align=True)
+    srow.operator("cs2rig.copy_share_code", text="Copy Code", icon="COPYDOWN")
+    srow.operator("cs2rig.paste_share_code", text="Paste Code", icon="PASTEDOWN")
+    body.separator()
     body.prop(wm, "cs2rig_preset")
     body.prop(wm, "cs2rig_preset_name")
     row = body.row(align=True)
@@ -6049,6 +6196,7 @@ def _draw_world_fx(layout, context) -> None:
             if st.fx_type == "smoke_grenade":
                 body.prop(wm, "cs2rig_util_smoke_style")
                 body.prop(wm, "cs2rig_util_smoke_tint")
+                body.prop(wm, "cs2rig_util_reactive_agents")
             if st.mode == wf_core.MODE_FREEZE:
                 body.prop(wm, "cs2rig_util_phase", slider=True)
             else:
@@ -6077,6 +6225,17 @@ def _draw_world_fx(layout, context) -> None:
         body.prop(wm, "cs2rig_weather_freeze")
         if wm.cs2rig_weather_kind in ("rain", "heavy_storm"):
             body.prop(wm, "cs2rig_weather_auto_wet")
+        if wm.cs2rig_weather_kind in ("rain", "heavy_storm", "snow", "blizzard"):
+            body.prop(wm, "cs2rig_weather_affect_chars")
+
+    # Live Character & Weapon Surface Weather (Rain Droplets + Snow Dusting).
+    body.separator()
+    shead = body.row(align=True)
+    shead.label(text="Character & Weapon Surface", icon="MATFLUID")
+    if wm.cs2rig_char_rain > 0.001 or wm.cs2rig_char_snow > 0.001:
+        shead.operator("cs2rig.reset_surface_weather", text="Reset", icon="X")
+    body.prop(wm, "cs2rig_char_rain", slider=True)
+    body.prop(wm, "cs2rig_char_snow", slider=True)
 
 
 def _draw_map(
@@ -6092,6 +6251,9 @@ def _draw_map(
         return
     body.use_property_split = True
     wm = context.window_manager
+    if any(m.source == "workshop" for m in _maps.values()):
+        src_row = body.row(align=True)
+        src_row.prop(wm, "cs2rig_map_source", expand=True)
     body.prop(wm, "cs2rig_map")
     body.prop(wm, "cs2rig_map_link")
     body.prop(wm, "cs2rig_map_sky")
@@ -6130,6 +6292,9 @@ def _draw_map(
         if chosen is not None and chosen[1].kind == "camera":
             row.operator("cs2rig.map_camera_view", text="Camera View", icon="CAMERA_DATA")
     if collections:
+        radar_target = _target_live_map(context) or next(iter(collections))
+        rop = body.operator("cs2rig.map_radar", text="Open Radar Minimap", icon="TRACKING")
+        rop.map_name = radar_target
         body.prop(wm, "cs2rig_crop_radius")
         row = body.row(align=True)
         row.operator("cs2rig.crop_map_view", icon="VIEW_CAMERA")
@@ -6549,6 +6714,7 @@ class CS2RIG_PT_main(bpy.types.Panel):
 
         # Compact 1-row Quick Browsers strip.
         qrow = layout.row(align=True)
+        qrow.operator("cs2rig.browse_assets", text="Assets", icon="ASSET_MANAGER")
         qrow.operator("cs2rig.browse_clips", text="Clips", icon="ACTION")
         qrow.operator("cs2rig.browse_combat_vfx", text="FX", icon="SHADERFX")
         qrow.operator("cs2rig.browse_world_props", text="Props", icon="MESH_CUBE")
@@ -6671,6 +6837,9 @@ _classes = (
     CS2RIG_OT_reset_sticker_transform,
     CS2RIG_OT_apply_gen_code,
     CS2RIG_OT_copy_gen_code,
+    CS2RIG_OT_copy_share_code,
+    CS2RIG_OT_paste_share_code,
+    CS2RIG_OT_swap_held_weapon,
     CS2RIG_OT_save_preset,
     CS2RIG_OT_load_preset,
     CS2RIG_OT_delete_preset,
@@ -6742,6 +6911,7 @@ _classes = (
     CS2RIG_OT_clear_world_fx,
     CS2RIG_OT_apply_weather,
     CS2RIG_OT_remove_weather,
+    CS2RIG_OT_reset_surface_weather,
     CS2RIG_OT_remove_world_prop,
     CS2RIG_OT_build_fx_previews,
     CS2RIG_OT_cancel_fx_previews,
@@ -6764,6 +6934,8 @@ def register():
     studio_browser.register()
     vfx_browser.register()
     prop_browser.register()
+    asset_browser.register()
+    map_radar.register()
     attachment_mod.register_handlers()
     if _forget_glove_job not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_forget_glove_job)
@@ -7010,8 +7182,8 @@ def register():
         default=0,
     )
     wm.cs2rig_gen_code = StringProperty(
-        name="!gen Code",
-        description="A !gen, !g, !s or !gengl code from a community server or marketplace",
+        name="Inspect Link / !gen",
+        description="A CS2 inspect link, !gen/!g/!s/!gengl code, or CS2L1: loadout share code",
     )
     wm.cs2rig_preset = EnumProperty(
         name="Preset",
@@ -7022,7 +7194,25 @@ def register():
         name="Preset Name",
         description="The name to save the current loadout under",
     )
-    wm.cs2rig_map = EnumProperty(name="Map", description="The map to add to the scene. Backdrop scenes are the small scenes behind the game's menus", items=lambda self, context: _map_items or _PRESS_REFRESH)
+    wm.cs2rig_map_source = EnumProperty(
+        name="Map Source",
+        description="Filter maps by Official CS2 install or subscribed Steam Workshop maps",
+        items=_map_source_items,
+        default="all",
+    )
+
+    def _filtered_map_enum(self, context):
+        if not _map_items:
+            return _PRESS_REFRESH
+        src = str(getattr(self, "cs2rig_map_source", "all") or "all")
+        if src == "all":
+            return _map_items
+        _map_items_filtered[:] = [
+            item for item in _map_items if (_maps.get(item[0]) is not None and _maps[item[0]].source == src)
+        ]
+        return _map_items_filtered or [("NONE", f"No {src} maps", f"No {src} maps found")]
+
+    wm.cs2rig_map = EnumProperty(name="Map", description="The map to add to the scene. Backdrop scenes are the small scenes behind the game's menus", items=_filtered_map_enum)
     wm.cs2rig_map_link = BoolProperty(
         name="Link to Map File",
         description="Keep the map in its own file and link to it, so this file stays small. Turn off to copy the map into this file",
@@ -7780,11 +7970,41 @@ def register():
         default=False,
         update=_on_weather_setting_changed,
     )
+    wm.cs2rig_util_reactive_agents = BoolProperty(
+        name="Reactive Agents",
+        description="Part billowing smoke around agents standing inside the cloud (Cycles & EEVEE)",
+        default=True,
+        update=lambda self, ctx: _on_util_fx_field_changed(self, ctx, "reactive_agents", bool(self.cs2rig_util_reactive_agents)),
+    )
     wm.cs2rig_weather_auto_wet = BoolProperty(
         name="Auto Map Wetness",
         description="Automatically dial up Live Map surface wetness when Rain or Heavy Storm is active",
         default=True,
         update=_on_weather_setting_changed,
+    )
+    wm.cs2rig_weather_affect_chars = BoolProperty(
+        name="Wet/Snow Characters",
+        description="Automatically drive beaded rain droplets or top-surface snow dusting on agents, gloves and weapons",
+        default=True,
+        update=_on_weather_setting_changed,
+    )
+    wm.cs2rig_char_rain = FloatProperty(
+        name="Rain Droplets",
+        description="Live beaded rain droplets and wet specular sheen on agents, gloves and weapons",
+        min=0.0,
+        max=1.0,
+        default=0.0,
+        precision=2,
+        update=_on_surface_weather_changed,
+    )
+    wm.cs2rig_char_snow = FloatProperty(
+        name="Snow Dusting",
+        description="Live top-surface powdery snow accumulation on agents, shoulders, helmets and weapons",
+        min=0.0,
+        max=1.0,
+        default=0.0,
+        precision=2,
+        update=_on_surface_weather_changed,
     )
     wm.cs2rig_ui_tab = EnumProperty(
         name="Workspace",
@@ -7820,10 +8040,13 @@ def register():
 
 def unregister():
     global _exit_hooked, _map_job, _preview_job, _glove_job, _finish_job
+    map_radar.unregister()
+    asset_browser.unregister()
     prop_browser.unregister()
     vfx_browser.unregister()
     studio_browser.unregister()
     clip_browser.unregister()
+    econ_icons.cancel_all()
     fx_previews.cancel_all()
     attachment_mod.unregister_handlers()
     if _forget_glove_job in bpy.app.handlers.load_pre:
@@ -7849,6 +8072,11 @@ def unregister():
     wm = bpy.types.WindowManager
     for name in (
         "cs2rig_error",
+        "cs2rig_char_snow",
+        "cs2rig_char_rain",
+        "cs2rig_weather_affect_chars",
+        "cs2rig_util_reactive_agents",
+        "cs2rig_map_source",
         "cs2rig_lamp_scale",
         "cs2rig_ui_tools",
         "cs2rig_ui_all",

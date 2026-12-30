@@ -15,7 +15,7 @@ import uuid
 import bpy
 from mathutils import Euler, Matrix, Vector
 
-from . import vfx_pool
+from . import vfx_pool, weather_coat
 from .core import targets
 from .core import world_fx as wf_core
 from .session import Session
@@ -35,6 +35,9 @@ _OPACITY_NODE_NAME = "WFX_OPACITY"
 _VOL_DENSITY_NODE_NAME = "WFX_VOL_DENSITY"
 _INTENSITY_MULT_NODE_NAME = "WFX_INTENSITY_MULT"
 _TINT_NODE_NAME = "WFX_TINT"
+_FIRE_TIME_NODE_NAME = "WFX_FIRE_TIME"
+_AGENT_POS_PREFIX = "WFX_AGENT_POS_"
+_AGENT_RAD_PREFIX = "WFX_AGENT_RAD_"
 _WEATHER_COLOR_NODE = "WFX_COLOR"
 _WEATHER_EMISSION_NODE = "WFX_EMISSION"
 _FOG_COLOR_NODE = "WFX_FOG_COLOR"
@@ -119,6 +122,16 @@ def _ensure_eevee_volume_settings(scene: bpy.types.Scene) -> None:
     if hasattr(eevee, "volumetric_tile_size") and str(eevee.volumetric_tile_size) in ("16", "8"):
         try:
             eevee.volumetric_tile_size = "4"
+        except Exception:
+            pass
+    if hasattr(eevee, "use_volumetric_shadows"):
+        try:
+            eevee.use_volumetric_shadows = True
+        except Exception:
+            pass
+    if hasattr(eevee, "volumetric_shadow_samples") and int(eevee.volumetric_shadow_samples) < 16:
+        try:
+            eevee.volumetric_shadow_samples = 16
         except Exception:
             pass
 
@@ -771,6 +784,133 @@ def _make_additive_material(
     return mat
 
 
+def _add_reactive_agent_cutout_nodes(
+    tree: bpy.types.ShaderNodeTree,
+    *,
+    x_base: float = -760.0,
+    y_base: float = -860.0,
+):
+    """Build 4 world-space swirling agent-proximity cavity masks returning a scalar in `[0, 1]`.
+
+    When every ``WFX_AGENT_RAD_{i}`` is `0.0`, the output is strictly `1.0` (zero cutout).
+    """
+    geom = tree.nodes.new("ShaderNodeNewGeometry")
+    geom.location = (x_base - 360.0, y_base)
+
+    # Organic swirling turbulence so carved smoke cavities have soft billowing edges!
+    swirl = tree.nodes.new("ShaderNodeTexNoise")
+    swirl.noise_dimensions = "3D"
+    swirl.inputs["Scale"].default_value = 2.1
+    swirl.inputs["Detail"].default_value = 5.0
+    swirl.inputs["Roughness"].default_value = 0.62
+    swirl.location = (x_base - 180.0, y_base + 140.0)
+    tree.links.new(geom.outputs["Position"], swirl.inputs["Vector"])
+
+    swirl_off = tree.nodes.new("ShaderNodeMapRange")
+    swirl_off.clamp = True
+    swirl_off.inputs["From Min"].default_value = 0.20
+    swirl_off.inputs["From Max"].default_value = 0.80
+    swirl_off.inputs["To Min"].default_value = -0.22
+    swirl_off.inputs["To Max"].default_value = 0.22
+    swirl_off.location = (x_base, y_base + 140.0)
+    tree.links.new(swirl.outputs["Fac"], swirl_off.inputs["Value"])
+
+    combined_sock = None
+    for idx in range(wf_core.MAX_SMOKE_REACTIVE_AGENTS):
+        y = y_base - idx * 240.0
+        pos_node = tree.nodes.new("ShaderNodeCombineXYZ")
+        pos_node.name = f"{_AGENT_POS_PREFIX}{idx}"
+        pos_node.inputs["X"].default_value = 0.0
+        pos_node.inputs["Y"].default_value = 0.0
+        pos_node.inputs["Z"].default_value = -1000.0
+        pos_node.location = (x_base - 180.0, y)
+
+        rad_node = tree.nodes.new("ShaderNodeValue")
+        rad_node.name = f"{_AGENT_RAD_PREFIX}{idx}"
+        rad_node.outputs[0].default_value = 0.0
+        rad_node.location = (x_base - 180.0, y - 120.0)
+
+        diff = tree.nodes.new("ShaderNodeVectorMath")
+        diff.operation = "SUBTRACT"
+        diff.location = (x_base + 20.0, y)
+        tree.links.new(geom.outputs["Position"], diff.inputs[0])
+        tree.links.new(pos_node.outputs["Vector"], diff.inputs[1])
+
+        # Vertical ellipsoid stretch so agent head-to-legs clears cleanly without over-widening.
+        ellip = tree.nodes.new("ShaderNodeVectorMath")
+        ellip.operation = "MULTIPLY"
+        ellip.inputs[1].default_value = (1.0, 1.0, 0.72)
+        ellip.location = (x_base + 180.0, y)
+        tree.links.new(diff.outputs["Vector"], ellip.inputs[0])
+
+        dist = tree.nodes.new("ShaderNodeVectorMath")
+        dist.operation = "LENGTH"
+        dist.location = (x_base + 340.0, y)
+        tree.links.new(ellip.outputs["Vector"], dist.inputs[0])
+
+        dist_swirl = tree.nodes.new("ShaderNodeMath")
+        dist_swirl.operation = "ADD"
+        dist_swirl.location = (x_base + 500.0, y)
+        tree.links.new(dist.outputs["Value"], dist_swirl.inputs[0])
+        tree.links.new(swirl_off.outputs["Result"], dist_swirl.inputs[1])
+
+        rad_safe = tree.nodes.new("ShaderNodeMath")
+        rad_safe.operation = "MAXIMUM"
+        rad_safe.inputs[1].default_value = 0.001
+        rad_safe.location = (x_base + 180.0, y - 120.0)
+        tree.links.new(rad_node.outputs[0], rad_safe.inputs[0])
+
+        lo_edge = tree.nodes.new("ShaderNodeMath")
+        lo_edge.operation = "MULTIPLY"
+        lo_edge.inputs[1].default_value = 0.62
+        lo_edge.location = (x_base + 360.0, y - 90.0)
+        tree.links.new(rad_safe.outputs["Value"], lo_edge.inputs[0])
+
+        hi_edge = tree.nodes.new("ShaderNodeMath")
+        hi_edge.operation = "MULTIPLY"
+        hi_edge.inputs[1].default_value = 1.24
+        hi_edge.location = (x_base + 360.0, y - 160.0)
+        tree.links.new(rad_safe.outputs["Value"], hi_edge.inputs[0])
+
+        cavity = tree.nodes.new("ShaderNodeMapRange")
+        cavity.interpolation_type = "SMOOTHSTEP"
+        cavity.clamp = True
+        cavity.inputs["To Min"].default_value = 0.0
+        cavity.inputs["To Max"].default_value = 1.0
+        cavity.location = (x_base + 660.0, y - 20.0)
+        tree.links.new(dist_swirl.outputs["Value"], cavity.inputs["Value"])
+        tree.links.new(lo_edge.outputs["Value"], cavity.inputs["From Min"])
+        tree.links.new(hi_edge.outputs["Value"], cavity.inputs["From Max"])
+
+        # Active gate: strictly 1.0 when radius == 0.0!
+        active_gate = tree.nodes.new("ShaderNodeMath")
+        active_gate.operation = "MULTIPLY"
+        active_gate.use_clamp = True
+        active_gate.inputs[1].default_value = 100.0
+        active_gate.location = (x_base + 660.0, y - 170.0)
+        tree.links.new(rad_node.outputs[0], active_gate.inputs[0])
+
+        slot_keep = tree.nodes.new("ShaderNodeMix")
+        slot_keep.data_type = "FLOAT"
+        slot_keep.clamp_factor = True
+        slot_keep.inputs["A"].default_value = 1.0
+        slot_keep.location = (x_base + 860.0, y - 60.0)
+        tree.links.new(active_gate.outputs["Value"], slot_keep.inputs["Factor"])
+        tree.links.new(cavity.outputs["Result"], slot_keep.inputs["B"])
+
+        if combined_sock is None:
+            combined_sock = slot_keep.outputs["Result"]
+        else:
+            mul = tree.nodes.new("ShaderNodeMath")
+            mul.operation = "MULTIPLY"
+            mul.location = (x_base + 1040.0, y - 60.0)
+            tree.links.new(combined_sock, mul.inputs[0])
+            tree.links.new(slot_keep.outputs["Result"], mul.inputs[1])
+            combined_sock = mul.outputs["Value"]
+
+    return combined_sock
+
+
 def _make_lit_smoke_material(
     name: str,
     owner_prop: str,
@@ -787,6 +927,7 @@ def _make_lit_smoke_material(
     radial_mask: bool = True,
     alpha_power: float = 1.0,
     facing_fade: bool = True,
+    reactive_cutout: bool = False,
 ) -> bpy.types.Material:
     """Alpha-blended lit smoke / sprite puff shader (Cycles + Blender 5.3 EEVEE parity)."""
     mat = bpy.data.materials.new(_unique_name(name, bpy.data.materials))
@@ -908,6 +1049,16 @@ def _make_lit_smoke_material(
         tree.links.new(f_ramp.outputs["Result"], f_mul.inputs[1])
         fac_sock = f_mul.outputs["Value"]
 
+    if reactive_cutout:
+        cut_sock = _add_reactive_agent_cutout_nodes(tree, x_base=-760.0, y_base=-760.0)
+        c_mul = tree.nodes.new("ShaderNodeMath")
+        c_mul.operation = "MULTIPLY"
+        c_mul.use_clamp = True
+        c_mul.location = (400, -140)
+        tree.links.new(fac_sock, c_mul.inputs[0])
+        tree.links.new(cut_sock, c_mul.inputs[1])
+        fac_sock = c_mul.outputs["Value"]
+
     transp = tree.nodes.new("ShaderNodeBsdfTransparent")
     transp.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
     transp.location = (360, 340)
@@ -944,7 +1095,7 @@ def _make_volumetric_smoke_material(
     *,
     density_mult: float = 1.0,
 ) -> bpy.types.Material:
-    """Fast multi-octave 3D Noise Principled Volume CS2 smoke dome shader (Cycles + EEVEE)."""
+    """Crisp multi-octave Voronoi + Noise Principled Volume CS2 smoke dome shader with agent-reactive cutout."""
     mat = bpy.data.materials.new(_unique_name(name, bpy.data.materials))
     mat[WORLD_FX_OWNER_PROP] = owner
     mat[targets.ROLE_PROP] = WORLD_FX_ROLE
@@ -957,152 +1108,214 @@ def _make_volumetric_smoke_material(
     tree.nodes.clear()
 
     coord = tree.nodes.new("ShaderNodeTexCoord")
-    coord.location = (-1300, 100)
+    coord.location = (-1680, 120)
 
-    # Shift object coords so dome center is near (0, 0, 0.36 * height) and normalize to unit sphere.
+    # Shift object coords so dome center is near (0, 0, 0.34 * height) and normalize to unit dome.
     shift = tree.nodes.new("ShaderNodeVectorMath")
     shift.operation = "SUBTRACT"
-    shift.inputs[1].default_value = (0.0, 0.0, float(height) * 0.36)
-    shift.location = (-1080, 260)
+    shift.inputs[1].default_value = (0.0, 0.0, float(height) * 0.34)
+    shift.location = (-1420, 300)
     tree.links.new(coord.outputs["Object"], shift.inputs[0])
 
     inv_scale = tree.nodes.new("ShaderNodeVectorMath")
     inv_scale.operation = "MULTIPLY"
-    inv_r = 1.0 / max(0.25, float(radius) * 1.06)
-    inv_h = 1.0 / max(0.25, float(height) * 0.72)
+    inv_r = 1.0 / max(0.25, float(radius) * 1.08)
+    inv_h = 1.0 / max(0.25, float(height) * 0.74)
     inv_scale.inputs[1].default_value = (inv_r, inv_r, inv_h)
-    inv_scale.location = (-880, 260)
+    inv_scale.location = (-1220, 300)
     tree.links.new(shift.outputs["Vector"], inv_scale.inputs[0])
 
     rad_len = tree.nodes.new("ShaderNodeVectorMath")
     rad_len.operation = "LENGTH"
-    rad_len.location = (-680, 260)
+    rad_len.location = (-1020, 300)
     tree.links.new(inv_scale.outputs["Vector"], rad_len.inputs[0])
 
     rad_falloff = tree.nodes.new("ShaderNodeMapRange")
     rad_falloff.interpolation_type = "SMOOTHSTEP"
     rad_falloff.clamp = True
-    rad_falloff.inputs["From Min"].default_value = 0.22
+    rad_falloff.inputs["From Min"].default_value = 0.24
     rad_falloff.inputs["From Max"].default_value = 1.02
     rad_falloff.inputs["To Min"].default_value = 1.0
     rad_falloff.inputs["To Max"].default_value = 0.0
-    rad_falloff.location = (-460, 280)
+    rad_falloff.location = (-780, 300)
     tree.links.new(rad_len.outputs["Value"], rad_falloff.inputs["Value"])
 
-    # Multi-scale 3D noise + Voronoi cellular billows for lush puffy cauliflower CS2 smoke!
+    # Domain-warped 3D coordinates for rolling turbulent CS2 billowing puffs!
     seed_off = tree.nodes.new("ShaderNodeVectorMath")
     seed_off.operation = "ADD"
     seed_off.inputs[1].default_value = (float(seed % 37) * 3.1, float((seed * 7) % 41) * 2.3, float((seed * 13) % 29) * 1.7)
-    seed_off.location = (-1080, -80)
+    seed_off.location = (-1420, -80)
     tree.links.new(coord.outputs["Object"], seed_off.inputs[0])
 
     r_norm = max(0.4, float(radius) / 3.4)
-    noise_macro = tree.nodes.new("ShaderNodeTexNoise")
-    noise_macro.noise_dimensions = "3D"
-    noise_macro.inputs["Scale"].default_value = 1.45 / r_norm
-    noise_macro.inputs["Detail"].default_value = 6.0
-    noise_macro.inputs["Roughness"].default_value = 0.65
-    noise_macro.inputs["Distortion"].default_value = 0.35
-    noise_macro.location = (-860, -80)
-    tree.links.new(seed_off.outputs["Vector"], noise_macro.inputs["Vector"])
 
-    # Inverted 3D Voronoi F1 creates unmistakable puffy cauliflower cloud lobes!
-    voro = tree.nodes.new("ShaderNodeTexVoronoi")
-    voro.voronoi_dimensions = "3D"
-    voro.feature = "F1"
-    voro.inputs["Scale"].default_value = 0.95 / r_norm
-    voro.location = (-860, -340)
-    tree.links.new(seed_off.outputs["Vector"], voro.inputs["Vector"])
+    warp_noise = tree.nodes.new("ShaderNodeTexNoise")
+    warp_noise.noise_dimensions = "3D"
+    warp_noise.inputs["Scale"].default_value = 0.72 / r_norm
+    warp_noise.inputs["Detail"].default_value = 3.0
+    warp_noise.inputs["Roughness"].default_value = 0.55
+    warp_noise.location = (-1240, -280)
+    tree.links.new(seed_off.outputs["Vector"], warp_noise.inputs["Vector"])
 
-    voro_puff = tree.nodes.new("ShaderNodeMapRange")
-    voro_puff.interpolation_type = "SMOOTHSTEP"
-    voro_puff.clamp = True
-    voro_puff.inputs["From Min"].default_value = 0.0
-    voro_puff.inputs["From Max"].default_value = 0.88
-    voro_puff.inputs["To Min"].default_value = 1.0
-    voro_puff.inputs["To Max"].default_value = 0.0
-    voro_puff.location = (-660, -340)
-    tree.links.new(voro.outputs["Distance"], voro_puff.inputs["Value"])
+    warp_center = tree.nodes.new("ShaderNodeVectorMath")
+    warp_center.operation = "SUBTRACT"
+    warp_center.inputs[1].default_value = (0.5, 0.5, 0.5)
+    warp_center.location = (-1040, -280)
+    tree.links.new(warp_noise.outputs["Color"], warp_center.inputs[0])
 
-    # Blend Voronoi puffs + multi-octave Noise into rich billowing volume density.
-    n_mix = tree.nodes.new("ShaderNodeMix")
-    n_mix.data_type = "FLOAT"
-    n_mix.inputs["Factor"].default_value = 0.45
-    n_mix.location = (-480, -140)
-    tree.links.new(noise_macro.outputs["Fac"], n_mix.inputs["A"])
-    tree.links.new(voro_puff.outputs["Result"], n_mix.inputs["B"])
+    warp_scale = tree.nodes.new("ShaderNodeVectorMath")
+    warp_scale.operation = "SCALE"
+    warp_scale.inputs["Scale"].default_value = 0.42 * r_norm
+    warp_scale.location = (-860, -280)
+    tree.links.new(warp_center.outputs["Vector"], warp_scale.inputs[0])
 
-    # Carve silhouette edges strongly so outer billows sculpt into distinct puffs!
-    inv_noise = tree.nodes.new("ShaderNodeMath")
-    inv_noise.operation = "SUBTRACT"
-    inv_noise.inputs[0].default_value = 1.0
-    inv_noise.location = (-320, -140)
-    tree.links.new(n_mix.outputs["Result"], inv_noise.inputs[1])
+    warped_p = tree.nodes.new("ShaderNodeVectorMath")
+    warped_p.operation = "ADD"
+    warped_p.location = (-680, -140)
+    tree.links.new(seed_off.outputs["Vector"], warped_p.inputs[0])
+    tree.links.new(warp_scale.outputs["Vector"], warped_p.inputs[1])
+
+    # Octave 1: Macro Voronoi F1 cauliflower billows.
+    voro_macro = tree.nodes.new("ShaderNodeTexVoronoi")
+    voro_macro.voronoi_dimensions = "3D"
+    voro_macro.feature = "F1"
+    voro_macro.inputs["Scale"].default_value = 1.05 / r_norm
+    voro_macro.location = (-500, -40)
+    tree.links.new(warped_p.outputs["Vector"], voro_macro.inputs["Vector"])
+
+    voro1_puff = tree.nodes.new("ShaderNodeMapRange")
+    voro1_puff.interpolation_type = "SMOOTHSTEP"
+    voro1_puff.clamp = True
+    voro1_puff.inputs["From Min"].default_value = 0.0
+    voro1_puff.inputs["From Max"].default_value = 0.80
+    voro1_puff.inputs["To Min"].default_value = 1.0
+    voro1_puff.inputs["To Max"].default_value = 0.0
+    voro1_puff.location = (-300, -40)
+    tree.links.new(voro_macro.outputs["Distance"], voro1_puff.inputs["Value"])
+
+    # Octave 2: Secondary medium Voronoi F1 turbulent lobes breaking up outer silhouette.
+    voro_med = tree.nodes.new("ShaderNodeTexVoronoi")
+    voro_med.voronoi_dimensions = "3D"
+    voro_med.feature = "F1"
+    voro_med.inputs["Scale"].default_value = 2.35 / r_norm
+    voro_med.location = (-500, -280)
+    tree.links.new(warped_p.outputs["Vector"], voro_med.inputs["Vector"])
+
+    voro2_puff = tree.nodes.new("ShaderNodeMapRange")
+    voro2_puff.interpolation_type = "SMOOTHSTEP"
+    voro2_puff.clamp = True
+    voro2_puff.inputs["From Min"].default_value = 0.0
+    voro2_puff.inputs["From Max"].default_value = 0.82
+    voro2_puff.inputs["To Min"].default_value = 1.0
+    voro2_puff.inputs["To Max"].default_value = 0.0
+    voro2_puff.location = (-300, -280)
+    tree.links.new(voro_med.outputs["Distance"], voro2_puff.inputs["Value"])
+
+    # Octave 3: High-frequency FBM turbulence for crisp wispy smoke edges.
+    noise_detail = tree.nodes.new("ShaderNodeTexNoise")
+    noise_detail.noise_dimensions = "3D"
+    noise_detail.inputs["Scale"].default_value = 2.75 / r_norm
+    noise_detail.inputs["Detail"].default_value = 8.0
+    noise_detail.inputs["Roughness"].default_value = 0.68
+    noise_detail.inputs["Distortion"].default_value = 0.45
+    noise_detail.location = (-500, -520)
+    tree.links.new(warped_p.outputs["Vector"], noise_detail.inputs["Vector"])
+
+    # Blend multi-octave Voronoi puffs + turbulent detail.
+    v_blend = tree.nodes.new("ShaderNodeMix")
+    v_blend.data_type = "FLOAT"
+    v_blend.inputs["Factor"].default_value = 0.34
+    v_blend.location = (-100, -140)
+    tree.links.new(voro1_puff.outputs["Result"], v_blend.inputs["A"])
+    tree.links.new(voro2_puff.outputs["Result"], v_blend.inputs["B"])
+
+    billow = tree.nodes.new("ShaderNodeMix")
+    billow.data_type = "FLOAT"
+    billow.inputs["Factor"].default_value = 0.32
+    billow.location = (80, -180)
+    tree.links.new(v_blend.outputs["Result"], billow.inputs["A"])
+    tree.links.new(noise_detail.outputs["Fac"], billow.inputs["B"])
+
+    # Carve outer silhouette boldly so puffs look sculpted & turbulent, never marshmallow-smooth!
+    inv_billow = tree.nodes.new("ShaderNodeMath")
+    inv_billow.operation = "SUBTRACT"
+    inv_billow.inputs[0].default_value = 1.0
+    inv_billow.location = (240, -180)
+    tree.links.new(billow.outputs["Result"], inv_billow.inputs[1])
 
     erode_amt = tree.nodes.new("ShaderNodeMath")
     erode_amt.operation = "MULTIPLY"
-    erode_amt.inputs[1].default_value = 0.92
-    erode_amt.location = (-160, -140)
-    tree.links.new(inv_noise.outputs["Value"], erode_amt.inputs[0])
+    erode_amt.inputs[1].default_value = 1.06
+    erode_amt.location = (400, -180)
+    tree.links.new(inv_billow.outputs["Value"], erode_amt.inputs[0])
 
     carved = tree.nodes.new("ShaderNodeMath")
     carved.operation = "SUBTRACT"
     carved.use_clamp = True
-    carved.location = (0, 120)
+    carved.location = (560, 120)
     tree.links.new(rad_falloff.outputs["Result"], carved.inputs[0])
     tree.links.new(erode_amt.outputs["Value"], carved.inputs[1])
 
-    # Crisp billowing transition so puffs read solid and sculpted in both Cycles & EEVEE.
+    # Crisp CS2 billowing cloud edge transition (Cycles + EEVEE parity).
     shaper = tree.nodes.new("ShaderNodeMapRange")
     shaper.interpolation_type = "SMOOTHSTEP"
     shaper.clamp = True
-    shaper.inputs["From Min"].default_value = 0.08
-    shaper.inputs["From Max"].default_value = 0.36
+    shaper.inputs["From Min"].default_value = 0.10
+    shaper.inputs["From Max"].default_value = 0.28
     shaper.inputs["To Min"].default_value = 0.0
     shaper.inputs["To Max"].default_value = 1.0
-    shaper.location = (180, 120)
+    shaper.location = (740, 120)
     tree.links.new(carved.outputs["Value"], shaper.inputs["Value"])
+
+    # Live agent-reactive smoke cavity cutout (up to 4 agents, zero bake, Cycles + EEVEE!).
+    cutout_keep = _add_reactive_agent_cutout_nodes(tree, x_base=-760.0, y_base=-880.0)
+
+    shaped_cut = tree.nodes.new("ShaderNodeMath")
+    shaped_cut.operation = "MULTIPLY"
+    shaped_cut.location = (920, 60)
+    tree.links.new(shaper.outputs["Result"], shaped_cut.inputs[0])
+    tree.links.new(cutout_keep, shaped_cut.inputs[1])
 
     # Density driver node (keyframeable in Animated mode!) + live density multiplier.
     dens_val = tree.nodes.new("ShaderNodeValue")
     dens_val.name = _VOL_DENSITY_NODE_NAME
-    dens_val.outputs[0].default_value = max(0.0, float(base_density) * 4.4)
-    dens_val.location = (60, -140)
+    dens_val.outputs[0].default_value = max(0.0, float(base_density) * 6.8)
+    dens_val.location = (740, -140)
 
     dens_live = tree.nodes.new("ShaderNodeMath")
     dens_live.name = _INTENSITY_MULT_NODE_NAME
     dens_live.operation = "MULTIPLY"
     dens_live.inputs[1].default_value = max(0.0, float(density_mult))
-    dens_live.location = (220, -140)
+    dens_live.location = (920, -140)
     tree.links.new(dens_val.outputs[0], dens_live.inputs[0])
 
     dens_mul = tree.nodes.new("ShaderNodeMath")
     dens_mul.operation = "MULTIPLY"
-    dens_mul.location = (380, 40)
-    tree.links.new(shaper.outputs["Result"], dens_mul.inputs[0])
+    dens_mul.location = (1100, 40)
+    tree.links.new(shaped_cut.outputs["Value"], dens_mul.inputs[0])
     tree.links.new(dens_live.outputs["Value"], dens_mul.inputs[1])
 
     tint_rgb = tree.nodes.new("ShaderNodeRGB")
     tint_rgb.name = _TINT_NODE_NAME
     tint_rgb.outputs[0].default_value = (float(color_rgb[0]), float(color_rgb[1]), float(color_rgb[2]), 1.0)
-    tint_rgb.location = (380, 260)
+    tint_rgb.location = (1100, 260)
 
     vol = tree.nodes.new("ShaderNodeVolumePrincipled")
-    vol.inputs["Anisotropy"].default_value = 0.28
+    vol.inputs["Anisotropy"].default_value = 0.36
     if "Emission Strength" in vol.inputs:
         vol.inputs["Emission Strength"].default_value = 0.0
-    vol.location = (580, 100)
+    vol.location = (1300, 100)
     tree.links.new(tint_rgb.outputs[0], vol.inputs["Color"])
     tree.links.new(dens_mul.outputs["Value"], vol.inputs["Density"])
 
     out = tree.nodes.new("ShaderNodeOutputMaterial")
-    out.location = (860, 100)
+    out.location = (1580, 100)
     tree.links.new(vol.outputs["Volume"], out.inputs["Volume"])
     return mat
 
 
 def _make_char_ground_material(name: str, owner: str, *, is_incendiary: bool = False) -> bpy.types.Material:
-    """Subtle scorched soot ground char disc (Cycles + EEVEE blended, shadow-free)."""
+    """Crisp scorched soot ground decal with hot glowing fuel-puddle core (Cycles + EEVEE blended)."""
     mat = bpy.data.materials.new(_unique_name(name, bpy.data.materials))
     mat[WORLD_FX_OWNER_PROP] = owner
     mat[targets.ROLE_PROP] = WORLD_FX_ROLE
@@ -1117,69 +1330,418 @@ def _make_char_ground_material(name: str, owner: str, *, is_incendiary: bool = F
     tree.nodes.clear()
 
     coord = tree.nodes.new("ShaderNodeTexCoord")
-    coord.location = (-900, 100)
+    coord.location = (-1080, 100)
 
-    rmask = _build_radial_uv_mask(tree, coord.outputs["UV"], inner=0.14, outer=0.48, x_base=-680, y_base=-140)
+    rmask = _build_radial_uv_mask(tree, coord.outputs["UV"], inner=0.14, outer=0.49, x_base=-860, y_base=-120)
+    core_glow_mask = _build_radial_uv_mask(tree, coord.outputs["UV"], inner=0.04, outer=0.38, x_base=-860, y_base=-380)
 
     noise = tree.nodes.new("ShaderNodeTexNoise")
-    noise.inputs["Scale"].default_value = 5.5
-    noise.inputs["Detail"].default_value = 5.0
-    noise.inputs["Roughness"].default_value = 0.65
-    noise.location = (-680, 160)
+    noise.inputs["Scale"].default_value = 6.2
+    noise.inputs["Detail"].default_value = 6.0
+    noise.inputs["Roughness"].default_value = 0.68
+    noise.location = (-860, 180)
     tree.links.new(coord.outputs["UV"], noise.inputs["Vector"])
 
     n_mod = tree.nodes.new("ShaderNodeMapRange")
     n_mod.clamp = True
-    n_mod.inputs["From Min"].default_value = 0.25
+    n_mod.inputs["From Min"].default_value = 0.22
     n_mod.inputs["From Max"].default_value = 0.78
-    n_mod.inputs["To Min"].default_value = 0.35
-    n_mod.inputs["To Max"].default_value = 0.82
-    n_mod.location = (-440, 160)
+    n_mod.inputs["To Min"].default_value = 0.45
+    n_mod.inputs["To Max"].default_value = 0.92
+    n_mod.location = (-560, 180)
     tree.links.new(noise.outputs["Fac"], n_mod.inputs["Value"])
+
+    # Natural organic hot ember glow blotches in the scorched puddle center (zero geometric grid!).
+    ember_noise = tree.nodes.new("ShaderNodeTexNoise")
+    ember_noise.inputs["Scale"].default_value = 9.0
+    ember_noise.inputs["Detail"].default_value = 7.0
+    ember_noise.inputs["Roughness"].default_value = 0.68
+    ember_noise.inputs["Distortion"].default_value = 0.85
+    ember_noise.location = (-620, -480)
+    tree.links.new(coord.outputs["UV"], ember_noise.inputs["Vector"])
+
+    ember_mask = tree.nodes.new("ShaderNodeMapRange")
+    ember_mask.interpolation_type = "SMOOTHSTEP"
+    ember_mask.clamp = True
+    ember_mask.inputs["From Min"].default_value = 0.44
+    ember_mask.inputs["From Max"].default_value = 0.76
+    ember_mask.inputs["To Min"].default_value = 0.08
+    ember_mask.inputs["To Max"].default_value = 1.0
+    ember_mask.location = (-400, -480)
+    tree.links.new(ember_noise.outputs["Fac"], ember_mask.inputs["Value"])
+
+    glow_fac = tree.nodes.new("ShaderNodeMath")
+    glow_fac.operation = "MULTIPLY"
+    glow_fac.location = (-180, -420)
+    tree.links.new(core_glow_mask, glow_fac.inputs[0])
+    tree.links.new(ember_mask.outputs["Result"], glow_fac.inputs[1])
+
+    glow_str = tree.nodes.new("ShaderNodeMath")
+    glow_str.operation = "MULTIPLY"
+    glow_str.inputs[1].default_value = 1.15 if not is_incendiary else 1.55
+    glow_str.location = (0, -420)
+    tree.links.new(glow_fac.outputs["Value"], glow_str.inputs[0])
 
     fac_mul = tree.nodes.new("ShaderNodeMath")
     fac_mul.operation = "MULTIPLY"
     fac_mul.use_clamp = True
-    fac_mul.location = (-160, -40)
+    fac_mul.location = (-180, -40)
     tree.links.new(rmask, fac_mul.inputs[0])
     tree.links.new(n_mod.outputs["Result"], fac_mul.inputs[1])
 
     bsdf = tree.nodes.new("ShaderNodeBsdfPrincipled")
-    bsdf.inputs["Base Color"].default_value = (0.018, 0.018, 0.020, 1.0)
-    bsdf.inputs["Roughness"].default_value = 0.96
+    bsdf.inputs["Base Color"].default_value = (0.014, 0.014, 0.016, 1.0)
+    bsdf.inputs["Roughness"].default_value = 0.88
     if "Specular IOR Level" in bsdf.inputs:
-        bsdf.inputs["Specular IOR Level"].default_value = 0.05
-    # Subtle ember/chemical heat glow in the very center of the scorch mark.
+        bsdf.inputs["Specular IOR Level"].default_value = 0.12
     if "Emission Strength" in bsdf.inputs:
         if is_incendiary:
-            bsdf.inputs["Emission Color"].default_value = (0.12, 0.45, 0.95, 1.0)
-            bsdf.inputs["Emission Strength"].default_value = 0.35
+            bsdf.inputs["Emission Color"].default_value = (0.14, 0.56, 1.0, 1.0)
         else:
-            bsdf.inputs["Emission Color"].default_value = (0.85, 0.22, 0.03, 1.0)
-            bsdf.inputs["Emission Strength"].default_value = 0.28
-    bsdf.location = (80, 160)
+            bsdf.inputs["Emission Color"].default_value = (1.0, 0.30, 0.04, 1.0)
+        tree.links.new(glow_str.outputs["Value"], bsdf.inputs["Emission Strength"])
+    bsdf.location = (160, 160)
 
     transp = tree.nodes.new("ShaderNodeBsdfTransparent")
     transp.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
-    transp.location = (80, 340)
+    transp.location = (160, 340)
 
     mix_sh = tree.nodes.new("ShaderNodeMixShader")
-    mix_sh.location = (380, 220)
+    mix_sh.location = (440, 220)
     tree.links.new(fac_mul.outputs["Value"], mix_sh.inputs["Fac"])
     tree.links.new(transp.outputs["BSDF"], mix_sh.inputs[1])
     tree.links.new(bsdf.outputs["BSDF"], mix_sh.inputs[2])
 
     lp = tree.nodes.new("ShaderNodeLightPath")
-    lp.location = (380, 440)
+    lp.location = (440, 440)
 
     shadow_gate = tree.nodes.new("ShaderNodeMixShader")
-    shadow_gate.location = (600, 260)
+    shadow_gate.location = (660, 260)
     tree.links.new(lp.outputs["Is Shadow Ray"], shadow_gate.inputs["Fac"])
     tree.links.new(mix_sh.outputs["Shader"], shadow_gate.inputs[1])
     tree.links.new(transp.outputs["BSDF"], shadow_gate.inputs[2])
 
     out = tree.nodes.new("ShaderNodeOutputMaterial")
-    out.location = (800, 260)
+    out.location = (860, 260)
+    tree.links.new(shadow_gate.outputs["Shader"], out.inputs["Surface"])
+    return mat
+
+
+def _make_animated_fire_material(
+    name: str,
+    owner: str,
+    image_a: bpy.types.Image | None,
+    image_b: bpy.types.Image | None,
+    color_rgb: tuple[float, float, float],
+    base_strength: float,
+    *,
+    intensity: float = 1.0,
+    phase_offset: float = 0.0,
+    initial_time: float = 0.0,
+    desaturate: bool = False,
+) -> bpy.types.Material:
+    """Grounded CS2 Molotov/Incendiary flame shader with anchored base & upward turbulent UV lick.
+
+    Base contact (V = 0) stays pinned cleanly to the scorched floor while upper
+    flames lick upward via scrolling 3D turbulence + dual-frame CS2 texture crossfade.
+    """
+    mat = bpy.data.materials.new(_unique_name(name, bpy.data.materials))
+    mat[WORLD_FX_OWNER_PROP] = owner
+    mat[targets.ROLE_PROP] = WORLD_FX_ROLE
+    mat["cs2rig_wfx_driver"] = "intensity"
+    if bpy.app.version < (5, 0, 0):
+        mat.use_nodes = True
+    mat.surface_render_method = "BLENDED"
+    mat.use_backface_culling = False
+    if hasattr(mat, "cycles") and hasattr(mat.cycles, "emission_sampling"):
+        mat.cycles.emission_sampling = "NONE"
+
+    tree = mat.node_tree
+    tree.nodes.clear()
+
+    coord = tree.nodes.new("ShaderNodeTexCoord")
+    coord.location = (-1680, 120)
+
+    uv_sep = tree.nodes.new("ShaderNodeSeparateXYZ")
+    uv_sep.location = (-1460, 120)
+    tree.links.new(coord.outputs["UV"], uv_sep.inputs["Vector"])
+
+    # Keyframeable shader time (0..duration_s in Animated mode, constant in Freeze mode).
+    time_val = tree.nodes.new("ShaderNodeValue")
+    time_val.name = _FIRE_TIME_NODE_NAME
+    time_val.outputs[0].default_value = float(initial_time)
+    time_val.location = (-1680, -320)
+
+    # Pin V=0 strictly to ground so flame bases never wobble or lift!
+    height_pin = tree.nodes.new("ShaderNodeMapRange")
+    height_pin.interpolation_type = "SMOOTHSTEP"
+    height_pin.clamp = True
+    height_pin.inputs["From Min"].default_value = 0.0
+    height_pin.inputs["From Max"].default_value = 0.26
+    height_pin.inputs["To Min"].default_value = 0.0
+    height_pin.inputs["To Max"].default_value = 1.0
+    height_pin.location = (-1220, -40)
+    tree.links.new(uv_sep.outputs["Y"], height_pin.inputs["Value"])
+
+    # Upward-scrolling 3D turbulent UV distortion coordinates: (U*3.0 + seed, V*2.2 - t*2.6, t*0.7).
+    u_sc = tree.nodes.new("ShaderNodeMath")
+    u_sc.operation = "MULTIPLY_ADD"
+    u_sc.inputs[1].default_value = 3.0
+    u_sc.inputs[2].default_value = float(phase_offset) * 1.9
+    u_sc.location = (-1220, -240)
+    tree.links.new(uv_sep.outputs["X"], u_sc.inputs[0])
+
+    v_sc = tree.nodes.new("ShaderNodeMath")
+    v_sc.operation = "MULTIPLY"
+    v_sc.inputs[1].default_value = 2.2
+    v_sc.location = (-1220, -380)
+    tree.links.new(uv_sep.outputs["Y"], v_sc.inputs[0])
+
+    t_scroll = tree.nodes.new("ShaderNodeMath")
+    t_scroll.operation = "MULTIPLY"
+    t_scroll.inputs[1].default_value = 2.6
+    t_scroll.location = (-1420, -460)
+    tree.links.new(time_val.outputs[0], t_scroll.inputs[0])
+
+    v_scroll = tree.nodes.new("ShaderNodeMath")
+    v_scroll.operation = "SUBTRACT"
+    v_scroll.location = (-1040, -380)
+    tree.links.new(v_sc.outputs["Value"], v_scroll.inputs[0])
+    tree.links.new(t_scroll.outputs["Value"], v_scroll.inputs[1])
+
+    t_z = tree.nodes.new("ShaderNodeMath")
+    t_z.operation = "MULTIPLY"
+    t_z.inputs[1].default_value = 0.72
+    t_z.location = (-1220, -540)
+    tree.links.new(time_val.outputs[0], t_z.inputs[0])
+
+    n_vec = tree.nodes.new("ShaderNodeCombineXYZ")
+    n_vec.location = (-860, -360)
+    tree.links.new(u_sc.outputs["Value"], n_vec.inputs["X"])
+    tree.links.new(v_scroll.outputs["Value"], n_vec.inputs["Y"])
+    tree.links.new(t_z.outputs["Value"], n_vec.inputs["Z"])
+
+    warp_noise = tree.nodes.new("ShaderNodeTexNoise")
+    warp_noise.noise_dimensions = "3D"
+    warp_noise.inputs["Scale"].default_value = 1.0
+    warp_noise.inputs["Detail"].default_value = 4.0
+    warp_noise.inputs["Roughness"].default_value = 0.58
+    warp_noise.location = (-680, -360)
+    tree.links.new(n_vec.outputs["Vector"], warp_noise.inputs["Vector"])
+
+    # Center noise to (-0.5..+0.5) and scale by height_pin so V=0 has 0 displacement!
+    w_center = tree.nodes.new("ShaderNodeVectorMath")
+    w_center.operation = "SUBTRACT"
+    w_center.inputs[1].default_value = (0.5, 0.5, 0.5)
+    w_center.location = (-500, -360)
+    tree.links.new(warp_noise.outputs["Color"], w_center.inputs[0])
+
+    w_amp = tree.nodes.new("ShaderNodeVectorMath")
+    w_amp.operation = "MULTIPLY"
+    w_amp.inputs[1].default_value = (0.20, 0.13, 0.0)
+    w_amp.location = (-320, -360)
+    tree.links.new(w_center.outputs["Vector"], w_amp.inputs[0])
+
+    w_pinned = tree.nodes.new("ShaderNodeVectorMath")
+    w_pinned.operation = "SCALE"
+    w_pinned.location = (-140, -280)
+    tree.links.new(w_amp.outputs["Vector"], w_pinned.inputs[0])
+    tree.links.new(height_pin.outputs["Result"], w_pinned.inputs["Scale"])
+
+    uv_warped = tree.nodes.new("ShaderNodeVectorMath")
+    uv_warped.operation = "ADD"
+    uv_warped.location = (20, 120)
+    tree.links.new(coord.outputs["UV"], uv_warped.inputs[0])
+    tree.links.new(w_pinned.outputs["Vector"], uv_warped.inputs[1])
+
+    # Sample CS2 fire_onsurface / fire_particle_2 (with organic dual-frame crossfade when image_b present).
+    def _sample_fire_tex(img: bpy.types.Image, y_pos: float):
+        tex = tree.nodes.new("ShaderNodeTexImage")
+        tex.image = img
+        tex.extension = "CLIP"
+        tex.location = (220, y_pos)
+        tree.links.new(uv_warped.outputs["Vector"], tex.inputs["Vector"])
+        col_sock = tex.outputs["Color"]
+        if desaturate:
+            bw = tree.nodes.new("ShaderNodeRGBToBW")
+            bw.location = (480, y_pos)
+            tree.links.new(col_sock, bw.inputs["Color"])
+            comb = tree.nodes.new("ShaderNodeCombineXYZ")
+            comb.location = (620, y_pos)
+            tree.links.new(bw.outputs["Val"], comb.inputs["X"])
+            tree.links.new(bw.outputs["Val"], comb.inputs["Y"])
+            tree.links.new(bw.outputs["Val"], comb.inputs["Z"])
+            col_sock = comb.outputs["Vector"]
+        premul = tree.nodes.new("ShaderNodeVectorMath")
+        premul.operation = "SCALE"
+        premul.location = (780, y_pos)
+        tree.links.new(col_sock, premul.inputs[0])
+        tree.links.new(tex.outputs["Alpha"], premul.inputs["Scale"])
+        return premul.outputs["Vector"]
+
+    if image_a is not None:
+        vec_a = _sample_fire_tex(image_a, 320)
+        if image_b is not None and image_b is not image_a:
+            vec_b = _sample_fire_tex(image_b, 40)
+            # Smooth crossfade wave 0..1 driven by time_val.
+            t_osc = tree.nodes.new("ShaderNodeMath")
+            t_osc.operation = "MULTIPLY_ADD"
+            t_osc.inputs[1].default_value = 6.2
+            t_osc.inputs[2].default_value = float(phase_offset)
+            t_osc.location = (480, -180)
+            tree.links.new(time_val.outputs[0], t_osc.inputs[0])
+
+            s_wave = tree.nodes.new("ShaderNodeMath")
+            s_wave.operation = "SINE"
+            s_wave.location = (640, -180)
+            tree.links.new(t_osc.outputs["Value"], s_wave.inputs[0])
+
+            xfade_fac = tree.nodes.new("ShaderNodeMapRange")
+            xfade_fac.clamp = True
+            xfade_fac.inputs["From Min"].default_value = -1.0
+            xfade_fac.inputs["From Max"].default_value = 1.0
+            xfade_fac.inputs["To Min"].default_value = 0.0
+            xfade_fac.inputs["To Max"].default_value = 1.0
+            xfade_fac.location = (800, -180)
+            tree.links.new(s_wave.outputs["Value"], xfade_fac.inputs["Value"])
+
+            xfade = tree.nodes.new("ShaderNodeMix")
+            xfade.data_type = "VECTOR"
+            xfade.clamp_factor = True
+            xfade.location = (980, 180)
+            tree.links.new(xfade_fac.outputs["Result"], next(s for s in xfade.inputs if s.identifier == "Factor_Float"))
+            tree.links.new(vec_a, next(s for s in xfade.inputs if s.identifier == "A_Vector"))
+            tree.links.new(vec_b, next(s for s in xfade.inputs if s.identifier == "B_Vector"))
+            base_vec = next(s for s in xfade.outputs if s.identifier == "Result_Vector")
+        else:
+            base_vec = vec_a
+    else:
+        # Procedural rising flame tongue fallback if texture missing.
+        rad = _build_radial_uv_mask(tree, uv_warped.outputs["Vector"], inner=0.05, outer=0.48, x_base=220, y_base=180)
+        comb = tree.nodes.new("ShaderNodeCombineXYZ")
+        comb.location = (780, 180)
+        tree.links.new(rad, comb.inputs["X"])
+        tree.links.new(rad, comb.inputs["Y"])
+        tree.links.new(rad, comb.inputs["Z"])
+        base_vec = comb.outputs["Vector"]
+
+    # Upward-licking flame intensity modulation so tongues visibly rise & dance!
+    lick_mod = tree.nodes.new("ShaderNodeMapRange")
+    lick_mod.clamp = True
+    lick_mod.inputs["From Min"].default_value = 0.24
+    lick_mod.inputs["From Max"].default_value = 0.78
+    lick_mod.inputs["To Min"].default_value = 0.72
+    lick_mod.inputs["To Max"].default_value = 1.32
+    lick_mod.location = (980, -20)
+    tree.links.new(warp_noise.outputs["Fac"], lick_mod.inputs["Value"])
+
+    # Soft side & top edge feathering so cards never show rectangular edges.
+    u_in = tree.nodes.new("ShaderNodeMapRange")
+    u_in.interpolation_type = "SMOOTHSTEP"
+    u_in.clamp = True
+    u_in.inputs["From Min"].default_value = 0.0
+    u_in.inputs["From Max"].default_value = 0.16
+    u_in.location = (-860, -640)
+    tree.links.new(uv_sep.outputs["X"], u_in.inputs["Value"])
+
+    u_out = tree.nodes.new("ShaderNodeMapRange")
+    u_out.interpolation_type = "SMOOTHSTEP"
+    u_out.clamp = True
+    u_out.inputs["From Min"].default_value = 1.0
+    u_out.inputs["From Max"].default_value = 0.84
+    u_out.location = (-860, -820)
+    tree.links.new(uv_sep.outputs["X"], u_out.inputs["Value"])
+
+    v_top = tree.nodes.new("ShaderNodeMapRange")
+    v_top.interpolation_type = "SMOOTHSTEP"
+    v_top.clamp = True
+    v_top.inputs["From Min"].default_value = 1.0
+    v_top.inputs["From Max"].default_value = 0.80
+    v_top.location = (-860, -1000)
+    tree.links.new(uv_sep.outputs["Y"], v_top.inputs["Value"])
+
+    v_base = tree.nodes.new("ShaderNodeMapRange")
+    v_base.interpolation_type = "SMOOTHSTEP"
+    v_base.clamp = True
+    v_base.inputs["From Min"].default_value = 0.0
+    v_base.inputs["From Max"].default_value = 0.04
+    v_base.location = (-860, -1180)
+    tree.links.new(uv_sep.outputs["Y"], v_base.inputs["Value"])
+
+    m_u = tree.nodes.new("ShaderNodeMath")
+    m_u.operation = "MULTIPLY"
+    m_u.location = (-600, -720)
+    tree.links.new(u_in.outputs["Result"], m_u.inputs[0])
+    tree.links.new(u_out.outputs["Result"], m_u.inputs[1])
+
+    m_v = tree.nodes.new("ShaderNodeMath")
+    m_v.operation = "MULTIPLY"
+    m_v.location = (-600, -1040)
+    tree.links.new(v_top.outputs["Result"], m_v.inputs[0])
+    tree.links.new(v_base.outputs["Result"], m_v.inputs[1])
+
+    edge_mask = tree.nodes.new("ShaderNodeMath")
+    edge_mask.operation = "MULTIPLY"
+    edge_mask.location = (-400, -880)
+    tree.links.new(m_u.outputs["Value"], edge_mask.inputs[0])
+    tree.links.new(m_v.outputs["Value"], edge_mask.inputs[1])
+
+    edge_lick = tree.nodes.new("ShaderNodeMath")
+    edge_lick.operation = "MULTIPLY"
+    edge_lick.location = (1160, -60)
+    tree.links.new(edge_mask.outputs["Value"], edge_lick.inputs[0])
+    tree.links.new(lick_mod.outputs["Result"], edge_lick.inputs[1])
+
+    tint = tree.nodes.new("ShaderNodeVectorMath")
+    tint.operation = "MULTIPLY"
+    tint.inputs[1].default_value = (float(color_rgb[0]), float(color_rgb[1]), float(color_rgb[2]))
+    tint.location = (1160, 200)
+    tree.links.new(base_vec, tint.inputs[0])
+
+    masked_rgb = tree.nodes.new("ShaderNodeVectorMath")
+    masked_rgb.operation = "SCALE"
+    masked_rgb.location = (1340, 180)
+    tree.links.new(tint.outputs["Vector"], masked_rgb.inputs[0])
+    tree.links.new(edge_lick.outputs["Value"], masked_rgb.inputs["Scale"])
+
+    em_base = tree.nodes.new("ShaderNodeValue")
+    em_base.name = _EMISSION_BASE_NODE_NAME
+    em_base.outputs[0].default_value = max(0.0, float(base_strength))
+    em_base.location = (1160, -240)
+
+    em_mult = tree.nodes.new("ShaderNodeMath")
+    em_mult.name = _INTENSITY_MULT_NODE_NAME
+    em_mult.operation = "MULTIPLY"
+    em_mult.inputs[1].default_value = max(0.0, float(intensity))
+    em_mult.location = (1340, -240)
+    tree.links.new(em_base.outputs[0], em_mult.inputs[0])
+
+    emission = tree.nodes.new("ShaderNodeEmission")
+    emission.name = _EMISSION_NODE_NAME
+    emission.location = (1520, 140)
+    tree.links.new(masked_rgb.outputs["Vector"], emission.inputs["Color"])
+    tree.links.new(em_mult.outputs["Value"], emission.inputs["Strength"])
+
+    transp = tree.nodes.new("ShaderNodeBsdfTransparent")
+    transp.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+    transp.location = (1520, 320)
+
+    add_sh = tree.nodes.new("ShaderNodeAddShader")
+    add_sh.location = (1720, 220)
+    tree.links.new(transp.outputs["BSDF"], add_sh.inputs[0])
+    tree.links.new(emission.outputs["Emission"], add_sh.inputs[1])
+
+    lp = tree.nodes.new("ShaderNodeLightPath")
+    lp.location = (1720, 440)
+
+    shadow_gate = tree.nodes.new("ShaderNodeMixShader")
+    shadow_gate.location = (1940, 260)
+    tree.links.new(lp.outputs["Is Shadow Ray"], shadow_gate.inputs["Fac"])
+    tree.links.new(add_sh.outputs["Shader"], shadow_gate.inputs[1])
+    tree.links.new(transp.outputs["BSDF"], shadow_gate.inputs[2])
+
+    out = tree.nodes.new("ShaderNodeOutputMaterial")
+    out.location = (2140, 260)
     tree.links.new(shadow_gate.outputs["Shader"], out.inputs["Surface"])
     return mat
 
@@ -1316,6 +1878,176 @@ def _link_utility_child(
         obj.visible_shadow = bool(shadow)
 
 
+def _agent_world_torso_bounds(agent_obj: bpy.types.Object) -> tuple[Vector, float, Vector]:
+    """Compute world-space torso center, cutout radius, and local offset from `agent_obj.matrix_world`."""
+    min_x = min_y = min_z = float("inf")
+    max_x = max_y = max_z = float("-inf")
+    found_mesh = False
+    for child in (agent_obj, *agent_obj.children_recursive):
+        if child.type != "MESH" or child.hide_viewport:
+            continue
+        role = str(child.get(targets.ROLE_PROP, "") or "")
+        if role in (targets.WEAPON_ROOT_ROLE, targets.WEAPON_BODY_ROLE, targets.HOLSTERED_ROLE, WORLD_FX_ROLE, WEATHER_ROLE):
+            continue
+        if child.get(WORLD_FX_OWNER_PROP) or child.get(WEATHER_OWNER_PROP):
+            continue
+        found_mesh = True
+        mw = child.matrix_world
+        for corner in child.bound_box:
+            wp = mw @ Vector(corner)
+            min_x = min(min_x, wp.x)
+            min_y = min(min_y, wp.y)
+            min_z = min(min_z, wp.z)
+            max_x = max(max_x, wp.x)
+            max_y = max(max_y, wp.y)
+            max_z = max(max_z, wp.z)
+    base = agent_obj.matrix_world.translation.copy()
+    if found_mesh and max_z > min_z + 0.2:
+        cx = 0.5 * (min_x + max_x)
+        cy = 0.5 * (min_y + max_y)
+        cz = min_z + 0.56 * (max_z - min_z)
+        width = max(max_x - min_x, max_y - min_y)
+        cut_r = max(0.75, min(1.35, 0.52 * width + 0.56))
+        center = Vector((cx, cy, cz))
+        return center, cut_r, center - base
+    center = base + Vector((0.0, 0.0, 1.02))
+    return center, 0.94, Vector((0.0, 0.0, 1.02))
+
+
+def _detect_scene_agents(scene: bpy.types.Scene | None) -> list[tuple[bpy.types.Object, Vector, float, Vector]]:
+    """Return `[(agent_obj, world_torso_center, cutout_radius, offset_from_obj), ...]` for CS2 agents in `scene`."""
+    if scene is None:
+        return []
+    found: list[tuple[bpy.types.Object, Vector, float, Vector]] = []
+    seen: set[int] = set()
+    for obj in scene.objects:
+        if obj.library is not None:
+            continue
+        is_ag = targets.is_agent(obj) or (
+            obj.type == "MESH"
+            and obj.parent is None
+            and (obj.get(targets.ROLE_PROP) == targets.AGENT_ROLE or targets.AGENT_KEY_PROP in obj.keys())
+        )
+        if not is_ag:
+            continue
+        ptr = obj.as_pointer()
+        if ptr in seen:
+            continue
+        seen.add(ptr)
+        center, cut_r, offset = _agent_world_torso_bounds(obj)
+        found.append((obj, center, cut_r, offset))
+    return found
+
+
+def _clear_agent_cutout_drivers(tree: bpy.types.ShaderNodeTree) -> None:
+    anim = getattr(tree, "animation_data", None)
+    if anim is None:
+        return
+    for idx in range(wf_core.MAX_SMOKE_REACTIVE_AGENTS):
+        node_name = f"{_AGENT_POS_PREFIX}{idx}"
+        node = tree.nodes.get(node_name)
+        if node is None:
+            continue
+        for ch_idx in range(3):
+            try:
+                node.inputs[ch_idx].driver_remove("default_value")
+            except Exception:
+                pass
+
+
+def _attach_agent_position_drivers(
+    node: bpy.types.Node,
+    agent_obj: bpy.types.Object,
+    offset: Vector,
+) -> None:
+    channels = ("LOC_X", "LOC_Y", "LOC_Z")
+    offsets = (float(offset.x), float(offset.y), float(offset.z))
+    for ch_idx, (t_type, off) in enumerate(zip(channels, offsets)):
+        try:
+            fcurve = node.inputs[ch_idx].driver_add("default_value")
+            drv = fcurve.driver
+            drv.type = "SCRIPTED"
+            var = drv.variables.new()
+            var.name = "p"
+            var.type = "TRANSFORMS"
+            tgt = var.targets[0]
+            tgt.id = agent_obj
+            tgt.transform_type = t_type
+            tgt.transform_space = "WORLD_SPACE"
+            drv.expression = f"p + ({off:.5f})"
+        except Exception:
+            pass
+
+
+def sync_smoke_reactive_agents(
+    scene: bpy.types.Scene | None,
+    root: bpy.types.Object | None,
+    *,
+    state: wf_core.UtilityFxState | None = None,
+) -> int:
+    """Bind up to 4 live CS2 agent cutout cavities on a Smoke Grenade FX (Cycles + EEVEE, zero bake).
+
+    Returns the number of active agent cutout slots bound (0 when `reactive_agents` is False
+    or no CS2 agents are within the smoke radius).
+    """
+    fx_root = utility_fx_root(root)
+    if fx_root is None:
+        return 0
+    st = state if state is not None else utility_fx_state(fx_root)
+    if st is None or st.fx_type != "smoke_grenade":
+        return 0
+
+    owner = str(fx_root.get(WORLD_FX_OWNER_PROP, ""))
+    selected: list[tuple[bpy.types.Object, Vector, float, Vector]] = []
+    if st.reactive_agents and scene is not None:
+        detected = _detect_scene_agents(scene)
+        by_name = {obj.name: (obj, ctr, rad, off) for obj, ctr, rad, off in detected}
+        candidates = [(obj.name, (ctr.x, ctr.y, ctr.z), rad) for obj, ctr, rad, _off in detected]
+        picked = wf_core.select_smoke_reactive_agents(
+            (fx_root.location.x, fx_root.location.y, fx_root.location.z),
+            st.radius * st.scale,
+            candidates,
+            max_slots=wf_core.MAX_SMOKE_REACTIVE_AGENTS,
+        )
+        for aid, _pos, _rad in picked:
+            if aid in by_name:
+                selected.append(by_name[aid])
+
+    seen_mats: set[bpy.types.Material] = set()
+    for child in fx_root.children_recursive:
+        if child.get(targets.ROLE_PROP) != WORLD_FX_ROLE or child.get(WORLD_FX_OWNER_PROP) != owner:
+            continue
+        if not isinstance(child.data, bpy.types.Mesh):
+            continue
+        for mat in child.data.materials:
+            if mat is None or mat in seen_mats or mat.node_tree is None:
+                continue
+            seen_mats.add(mat)
+            tree = mat.node_tree
+            if tree.nodes.get(f"{_AGENT_POS_PREFIX}0") is None:
+                continue
+            _clear_agent_cutout_drivers(tree)
+            for idx in range(wf_core.MAX_SMOKE_REACTIVE_AGENTS):
+                pos_node = tree.nodes.get(f"{_AGENT_POS_PREFIX}{idx}")
+                rad_node = tree.nodes.get(f"{_AGENT_RAD_PREFIX}{idx}")
+                if pos_node is None or rad_node is None:
+                    continue
+                if idx < len(selected):
+                    ag_obj, ctr, cut_r, offset = selected[idx]
+                    pos_node.inputs["X"].default_value = float(ctr.x)
+                    pos_node.inputs["Y"].default_value = float(ctr.y)
+                    pos_node.inputs["Z"].default_value = float(ctr.z)
+                    rad_node.outputs[0].default_value = float(cut_r)
+                    _attach_agent_position_drivers(pos_node, ag_obj, offset)
+                else:
+                    pos_node.inputs["X"].default_value = 0.0
+                    pos_node.inputs["Y"].default_value = 0.0
+                    pos_node.inputs["Z"].default_value = -1000.0
+                    rad_node.outputs[0].default_value = 0.0
+            tree.update_tag()
+    return len(selected)
+
+
 def _build_smoke_grenade(
     context: bpy.types.Context,
     sess: Session | None,
@@ -1358,6 +2090,7 @@ def _build_smoke_grenade(
                 self_lit=0.06,
                 radial_mask=True,
                 alpha_power=0.88,
+                reactive_cutout=True,
             )
             materials.append(mat)
 
@@ -1389,7 +2122,7 @@ def _build_smoke_grenade(
         else:
             _keyframe_smoke_bloom(cloud_obj, materials, state, fps, owner, is_volume=False)
     else:
-        # Default Volumetric Dome mode (fast Principled Volume + CS2 silhouette wisps).
+        # Default Volumetric Dome mode (crisp billowing Principled Volume + CS2 silhouette wisps).
         _ensure_eevee_volume_settings(context.scene)
         _ensure_cycles_transparent_bounces(context.scene, 24)
         _ensure_cycles_volume_bounces(context.scene, 2)
@@ -1408,7 +2141,7 @@ def _build_smoke_grenade(
         dome_obj = bpy.data.objects.new(_unique_name(f"{root.name} Volume Dome", bpy.data.objects), dome_mesh)
         _link_utility_child(dome_obj, col, root, owner, "smoke_volume", shadow=True)
 
-        # Subtle CS2 surface wisp cards hugging the dome silhouette.
+        # Subtle CS2 surface wisp cards hugging the dome silhouette (also respect agent cutouts!).
         wisps = wf_core.smoke_wisp_cards(radius, height, count=24, seed=state.seed)
         wisp_frames = [4, 20, 36, 52]
         wisp_mats: list[bpy.types.Material] = []
@@ -1431,6 +2164,7 @@ def _build_smoke_grenade(
                     tintable=True,
                     self_lit=0.05,
                     radial_mask=True,
+                    reactive_cutout=True,
                 )
             )
         w_verts: list[tuple[float, float, float]] = []
@@ -1461,6 +2195,8 @@ def _build_smoke_grenade(
         else:
             _keyframe_smoke_bloom(dome_obj, [vol_mat], state, fps, owner, is_volume=True)
             _keyframe_smoke_bloom(wisp_obj, wisp_mats, state, fps, owner, is_volume=False)
+
+    sync_smoke_reactive_agents(context.scene, root, state=state)
 
 
 def _keyframe_smoke_bloom(
@@ -1517,6 +2253,170 @@ def _keyframe_smoke_bloom(
             _tag_action(mat.node_tree, WORLD_FX_OWNER_PROP, owner)
 
 
+def _build_fire_ember_gn_tree(
+    name: str,
+    owner: str,
+    radius: float,
+    seed: int,
+    ember_proto: bpy.types.Object,
+    *,
+    freeze_mode: bool,
+    freeze_time: float,
+) -> bpy.types.NodeTree:
+    """Smooth continuous rising embers above a grounded fire carpet (zero sawtooth block jump!)."""
+    ng = bpy.data.node_groups.new(_unique_name(name, bpy.data.node_groups), "GeometryNodeTree")
+    ng[WORLD_FX_OWNER_PROP] = owner
+    ng[targets.ROLE_PROP] = WORLD_FX_ROLE
+
+    ng.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    ng.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+
+    nodes = ng.nodes
+    links = ng.links
+
+    out_node = nodes.new("NodeGroupOutput")
+    out_node.location = (1180, 120)
+
+    count = max(24, min(72, int(round(radius * 18.0))))
+    pts = nodes.new("GeometryNodePoints")
+    pts.inputs["Count"].default_value = count
+    pts.location = (-960, 260)
+
+    # Random cylindrical disk start positions within fire puddle radius.
+    r_max = float(radius) * 0.88
+    rand_pos = nodes.new("FunctionNodeRandomValue")
+    rand_pos.data_type = "FLOAT_VECTOR"
+    rand_pos.inputs["Min"].default_value = (-r_max, -r_max, 0.08)
+    rand_pos.inputs["Max"].default_value = (r_max, r_max, 2.45)
+    rand_pos.inputs["Seed"].default_value = int(seed) * 19 + 41
+    rand_pos.location = (-960, 40)
+
+    if freeze_mode:
+        t_val = nodes.new("ShaderNodeValue")
+        t_val.outputs[0].default_value = float(freeze_time)
+        t_val.location = (-960, -240)
+        time_sock = t_val.outputs[0]
+    else:
+        scene_t = nodes.new("GeometryNodeInputSceneTime")
+        scene_t.location = (-960, -240)
+        time_sock = scene_t.outputs["Seconds"]
+
+    # Upward speed + gentle turbulent swirl!
+    rise = nodes.new("ShaderNodeMath")
+    rise.operation = "MULTIPLY"
+    rise.inputs[1].default_value = 1.15
+    rise.location = (-680, -220)
+    links.new(time_sock, rise.inputs[0])
+
+    sep = nodes.new("ShaderNodeSeparateXYZ")
+    sep.location = (-680, 40)
+    links.new(rand_pos.outputs["Value"], sep.inputs["Vector"])
+
+    z_add = nodes.new("ShaderNodeMath")
+    z_add.operation = "ADD"
+    z_add.location = (-460, -100)
+    links.new(sep.outputs["Z"], z_add.inputs[0])
+    links.new(rise.outputs["Value"], z_add.inputs[1])
+
+    z_mod = nodes.new("ShaderNodeMath")
+    z_mod.operation = "FLOORED_MODULO"
+    z_mod.inputs[1].default_value = 2.40
+    z_mod.location = (-260, -100)
+    links.new(z_add.outputs["Value"], z_mod.inputs[0])
+
+    z_lift = nodes.new("ShaderNodeMath")
+    z_lift.operation = "ADD"
+    z_lift.inputs[1].default_value = 0.08
+    z_lift.location = (-80, -100)
+    links.new(z_mod.outputs["Value"], z_lift.inputs[0])
+
+    # Gentle horizontal helical drift via 3D noise.
+    t_vec = nodes.new("ShaderNodeCombineXYZ")
+    t_vec.location = (-680, -380)
+    links.new(time_sock, t_vec.inputs["Z"])
+
+    n_in = nodes.new("ShaderNodeVectorMath")
+    n_in.operation = "ADD"
+    n_in.location = (-460, -340)
+    links.new(rand_pos.outputs["Value"], n_in.inputs[0])
+    links.new(t_vec.outputs["Vector"], n_in.inputs[1])
+
+    swirl = nodes.new("ShaderNodeTexNoise")
+    swirl.noise_dimensions = "3D"
+    swirl.inputs["Scale"].default_value = 0.65
+    swirl.inputs["Detail"].default_value = 2.0
+    swirl.location = (-260, -340)
+    links.new(n_in.outputs["Vector"], swirl.inputs["Vector"])
+
+    swirl_c = nodes.new("ShaderNodeVectorMath")
+    swirl_c.operation = "SUBTRACT"
+    swirl_c.inputs[1].default_value = (0.5, 0.5, 0.5)
+    swirl_c.location = (-60, -340)
+    links.new(swirl.outputs["Color"], swirl_c.inputs[0])
+
+    swirl_s = nodes.new("ShaderNodeVectorMath")
+    swirl_s.operation = "MULTIPLY"
+    swirl_s.inputs[1].default_value = (0.38, 0.38, 0.0)
+    swirl_s.location = (120, -340)
+    links.new(swirl_c.outputs["Vector"], swirl_s.inputs[0])
+
+    base_pos = nodes.new("ShaderNodeCombineXYZ")
+    base_pos.location = (120, 40)
+    links.new(sep.outputs["X"], base_pos.inputs["X"])
+    links.new(sep.outputs["Y"], base_pos.inputs["Y"])
+    links.new(z_lift.outputs["Value"], base_pos.inputs["Z"])
+
+    final_pos = nodes.new("ShaderNodeVectorMath")
+    final_pos.operation = "ADD"
+    final_pos.location = (320, 60)
+    links.new(base_pos.outputs["Vector"], final_pos.inputs[0])
+    links.new(swirl_s.outputs["Vector"], final_pos.inputs[1])
+
+    # Clamp radial disk so embers stay inside the circular fire puddle.
+    xy_only = nodes.new("ShaderNodeVectorMath")
+    xy_only.operation = "MULTIPLY"
+    xy_only.inputs[1].default_value = (1.0, 1.0, 0.0)
+    xy_only.location = (320, -140)
+    links.new(final_pos.outputs["Vector"], xy_only.inputs[0])
+
+    xy_len = nodes.new("ShaderNodeVectorMath")
+    xy_len.operation = "LENGTH"
+    xy_len.location = (480, -140)
+    links.new(xy_only.outputs["Vector"], xy_len.inputs[0])
+
+    in_disk = nodes.new("ShaderNodeMath")
+    in_disk.operation = "LESS_THAN"
+    in_disk.inputs[1].default_value = r_max * 1.02
+    in_disk.location = (640, -140)
+    links.new(xy_len.outputs["Value"], in_disk.inputs[0])
+
+    set_pos = nodes.new("GeometryNodeSetPosition")
+    set_pos.location = (620, 180)
+    links.new(pts.outputs["Points"], set_pos.inputs["Geometry"])
+    links.new(final_pos.outputs["Vector"], set_pos.inputs["Position"])
+
+    rand_sc = nodes.new("FunctionNodeRandomValue")
+    rand_sc.data_type = "FLOAT"
+    rand_sc.inputs["Min"].default_value = 0.55
+    rand_sc.inputs["Max"].default_value = 1.35
+    rand_sc.inputs["Seed"].default_value = int(seed) * 31 + 77
+    rand_sc.location = (640, -320)
+
+    obj_info = nodes.new("GeometryNodeObjectInfo")
+    obj_info.inputs["Object"].default_value = ember_proto
+    obj_info.location = (640, -20)
+
+    inst = nodes.new("GeometryNodeInstanceOnPoints")
+    inst.location = (920, 140)
+    links.new(set_pos.outputs["Geometry"], inst.inputs["Points"])
+    links.new(in_disk.outputs["Value"], inst.inputs["Selection"])
+    links.new(obj_info.outputs["Geometry"], inst.inputs["Instance"])
+    links.new(rand_sc.outputs["Value"], inst.inputs["Scale"])
+
+    links.new(inst.outputs["Instances"], out_node.inputs["Geometry"])
+    return ng
+
+
 def _build_fire_carpet(
     context: bpy.types.Context,
     sess: Session | None,
@@ -1531,67 +2431,55 @@ def _build_fire_carpet(
     _ensure_cycles_transparent_bounces(context.scene, 28)
     radius = state.radius
     fps = _scene_fps(context.scene)
+    init_time = float(state.phase) * 3.0 if state.mode == wf_core.MODE_FREEZE else 0.0
 
-    # 1. Scorched ground char disc (z = +0.004 m).
+    # 1. Crisp scorched ground decal + hot glowing fuel puddle (z = +0.004 m).
     char_mat = _make_char_ground_material(f"{root.name} Char Mat", owner, is_incendiary=is_incendiary)
     char_mesh = _build_disc_mesh(f"{root.name} Ground Char", WORLD_FX_OWNER_PROP, owner, radius * 1.18, 0.004, char_mat)
     char_obj = bpy.data.objects.new(_unique_name(f"{root.name} Ground Char", bpy.data.objects), char_mesh)
     _link_utility_child(char_obj, col, root, owner, "fire_char", shadow=False)
 
-    # 2. Multi-axis crossed flame plumes (16 organic clusters).
+    # 2. Ground-anchored multi-axis crossed flame plumes (16 organic clusters strictly at Z = 0!).
     clusters = wf_core.fire_cluster_layout(radius=radius, count=16, seed=state.seed)
     flame_mats: list[bpy.types.Material] = []
-    # 4 varied fire_onsurface frames + 2 fire_particle_2 frames.
-    surf_frames = [8, 28, 52, 74]
-    part_frames = [4, 12]
-    flame_strength = 9.5
-    warm_tint = (1.0, 0.78, 0.42) if not is_incendiary else (1.0, 0.72, 0.34)
-    for fi in surf_frames:
-        img = _load_vfx_image(sess, wf_core.TEX_FIRE_SURFACE, WORLD_FX_OWNER_PROP, owner, image_cache, frame=fi)
+    # 6 varied dual-frame CS2 fire_onsurface.vtex_c pairs (CS2's real ground-rooted Molotov flame sheets!)
+    # with warm vibrant CS2 amber-orange color so AgX renders hot golden-orange flames, never pale pink!
+    surf_pairs = ((4, 34), (16, 48), (28, 62), (40, 74), (54, 84), (68, 12))
+    flame_strength = 11.5
+    warm_tint = (1.0, 0.44, 0.08) if not is_incendiary else (1.0, 0.42, 0.07)
+    for idx_p, (fa, fb) in enumerate(surf_pairs):
+        img_a = _load_vfx_image(sess, wf_core.TEX_FIRE_SURFACE, WORLD_FX_OWNER_PROP, owner, image_cache, frame=fa)
+        img_b = _load_vfx_image(sess, wf_core.TEX_FIRE_SURFACE, WORLD_FX_OWNER_PROP, owner, image_cache, frame=fb)
         flame_mats.append(
-            _make_additive_material(
-                f"{root.name} Flame S{fi}",
-                WORLD_FX_OWNER_PROP,
+            _make_animated_fire_material(
+                f"{root.name} Flame S{fa}",
                 owner,
-                WORLD_FX_ROLE,
-                img,
+                img_a,
+                img_b,
                 warm_tint,
                 flame_strength,
                 intensity=state.intensity,
-                bottom_taper=True,
-            )
-        )
-    for fi in part_frames:
-        img = _load_vfx_image(sess, wf_core.TEX_FIRE_PARTICLE, WORLD_FX_OWNER_PROP, owner, image_cache, frame=fi)
-        flame_mats.append(
-            _make_additive_material(
-                f"{root.name} Flame P{fi}",
-                WORLD_FX_OWNER_PROP,
-                owner,
-                WORLD_FX_ROLE,
-                img,
-                (1.0, 0.84, 0.46),
-                flame_strength * 1.15,
-                intensity=state.intensity,
-                bottom_taper=True,
+                phase_offset=idx_p * 1.25 + float(state.seed) * 0.31,
+                initial_time=init_time,
             )
         )
 
     blue_mat_idx = -1
     if is_incendiary:
-        # CT signature cool electric-blue chemical base core right along the ground layer!
-        img_blue = _load_vfx_image(sess, wf_core.TEX_FIRE_SURFACE, WORLD_FX_OWNER_PROP, owner, image_cache, frame=18)
-        blue_mat = _make_additive_material(
+        # CT signature cool electric-blue chemical base core glued along the floor!
+        img_blue_a = _load_vfx_image(sess, wf_core.TEX_FIRE_SURFACE, WORLD_FX_OWNER_PROP, owner, image_cache, frame=18)
+        img_blue_b = _load_vfx_image(sess, wf_core.TEX_FIRE_SURFACE, WORLD_FX_OWNER_PROP, owner, image_cache, frame=52)
+        blue_mat = _make_animated_fire_material(
             f"{root.name} CT Blue Core",
-            WORLD_FX_OWNER_PROP,
             owner,
-            WORLD_FX_ROLE,
-            img_blue,
-            (0.18, 0.62, 1.0),
-            flame_strength * 1.35,
+            img_blue_a,
+            img_blue_b,
+            (0.14, 0.58, 1.0),
+            flame_strength * 1.25,
             intensity=state.intensity,
+            phase_offset=2.4 + float(state.seed) * 0.23,
+            initial_time=init_time,
             desaturate=True,
-            bottom_taper=True,
         )
         blue_mat_idx = len(flame_mats)
         flame_mats.append(blue_mat)
@@ -1602,25 +2490,24 @@ def _build_fire_carpet(
     mat_indices: list[int] = []
 
     for idx, cl in enumerate(clusters):
-        cx, cy, cz = cl["pos"]
+        cx, cy, _cz = cl["pos"]
         hw = cl["width"] * 0.5
         h = cl["height"]
         yaw = cl["yaw"]
-        m_idx = (idx % len(surf_frames)) if cl["tex"] == wf_core.TEX_FIRE_SURFACE else (len(surf_frames) + (idx % len(part_frames)))
+        m_idx = idx % len(surf_pairs)
 
-        # 3-axis crossed vertical planes (0, 60, 120 deg) so fire looks dense from every angle.
+        # Strictly grounded at Z = 0.006 m (origin at base, zero floating/wiggle!).
         for plane_i in range(3):
             ang = yaw + plane_i * (math.pi / 3.0)
             ux = math.cos(ang) * hw
             uy = math.sin(ang) * hw
-            p0 = Vector((cx - ux, cy - uy, cz + 0.01))
-            p1 = Vector((cx + ux, cy + uy, cz + 0.01))
-            p2 = Vector((cx + ux, cy + uy, cz + h))
-            p3 = Vector((cx - ux, cy - uy, cz + h))
+            p0 = Vector((cx - ux, cy - uy, 0.006))
+            p1 = Vector((cx + ux, cy + uy, 0.006))
+            p2 = Vector((cx + ux, cy + uy, h))
+            p3 = Vector((cx - ux, cy - uy, h))
             _append_quad(verts, faces, uvs, mat_indices, p0, p1, p2, p3, m_idx)
 
         if is_incendiary and blue_mat_idx >= 0:
-            # Low electric-blue chemical base flame hugging the ground under the orange tips.
             bh = h * (0.44 if cl["is_core"] else 0.34)
             bhw = hw * 0.92
             for plane_i in range(2):
@@ -1632,10 +2519,10 @@ def _build_fire_carpet(
                     faces,
                     uvs,
                     mat_indices,
-                    Vector((cx - ux, cy - uy, cz + 0.015)),
-                    Vector((cx + ux, cy + uy, cz + 0.015)),
-                    Vector((cx + ux, cy + uy, cz + bh)),
-                    Vector((cx - ux, cy - uy, cz + bh)),
+                    Vector((cx - ux, cy - uy, 0.008)),
+                    Vector((cx + ux, cy + uy, 0.008)),
+                    Vector((cx + ux, cy + uy, bh)),
+                    Vector((cx - ux, cy - uy, bh)),
                     blue_mat_idx,
                 )
 
@@ -1643,7 +2530,7 @@ def _build_fire_carpet(
     flame_obj = bpy.data.objects.new(_unique_name(f"{root.name} Flames", bpy.data.objects), flame_mesh)
     _link_utility_child(flame_obj, col, root, owner, "fire_flames", shadow=False)
 
-    # 3. Rising glowing ember streaks (spark.vtex_c).
+    # 3. Smoothly rising fine glowing embers via Geometry Nodes (zero rigid block jump!).
     img_spark = _load_vfx_image(sess, wf_core.TEX_SPARK, WORLD_FX_OWNER_PROP, owner, image_cache, frame=0)
     ember_mat = _make_additive_material(
         f"{root.name} Embers Mat",
@@ -1651,23 +2538,47 @@ def _build_fire_carpet(
         owner,
         WORLD_FX_ROLE,
         img_spark,
-        (1.0, 0.62, 0.16),
-        14.0,
+        (1.0, 0.64, 0.16),
+        16.0,
         intensity=state.intensity,
     )
-    e_verts: list[tuple[float, float, float]] = []
-    e_faces: list[tuple[int, int, int, int]] = []
-    e_uvs: list[tuple[float, float]] = []
-    e_mids: list[int] = []
-    for emb in wf_core.fire_ember_streaks(radius=radius, count=30, seed=state.seed):
-        p_s = Vector(emb["start"])
-        p_e = Vector(emb["end"])
-        _append_crossed_ribbon(e_verts, e_faces, e_uvs, e_mids, p_s, p_e, emb["width"], 0)
-    ember_mesh = _finalize_mesh(f"{root.name} Embers", WORLD_FX_OWNER_PROP, owner, e_verts, e_faces, e_uvs, e_mids, [ember_mat])
+    ep_verts: list[tuple[float, float, float]] = []
+    ep_faces: list[tuple[int, int, int, int]] = []
+    ep_uvs: list[tuple[float, float]] = []
+    ep_mids: list[int] = []
+    _append_crossed_ribbon(
+        ep_verts,
+        ep_faces,
+        ep_uvs,
+        ep_mids,
+        Vector((0.0, 0.0, -0.055)),
+        Vector((0.0, 0.0, 0.055)),
+        0.011,
+        0,
+    )
+    ember_proto_mesh = _finalize_mesh(f"{root.name} Ember Proto", WORLD_FX_OWNER_PROP, owner, ep_verts, ep_faces, ep_uvs, ep_mids, [ember_mat])
+    ember_proto = bpy.data.objects.new(_unique_name(f"{root.name} Ember Proto", bpy.data.objects), ember_proto_mesh)
+    _link_utility_child(ember_proto, col, root, owner, "fire_ember_proto", shadow=False)
+    ember_proto.hide_viewport = True
+    ember_proto.hide_render = True
+
+    ember_mesh = bpy.data.meshes.new(_unique_name(f"{root.name} Embers", bpy.data.meshes))
+    ember_mesh[WORLD_FX_OWNER_PROP] = owner
     ember_obj = bpy.data.objects.new(_unique_name(f"{root.name} Embers", bpy.data.objects), ember_mesh)
     _link_utility_child(ember_obj, col, root, owner, "fire_embers", shadow=False)
+    ember_ng = _build_fire_ember_gn_tree(
+        f"{root.name} Embers GN",
+        owner,
+        radius,
+        state.seed,
+        ember_proto,
+        freeze_mode=(state.mode == wf_core.MODE_FREEZE),
+        freeze_time=init_time,
+    )
+    ember_mod = ember_obj.modifiers.new(name="CS2FireEmbersGN", type="NODES")
+    ember_mod.node_group = ember_ng
 
-    # 4. Translucent dark heat-smoke wisps rising above.
+    # 4. Translucent dark heat-smoke wisps rising gently above the flames.
     img_smoke = _load_vfx_image(sess, wf_core.TEX_SMOKE, WORLD_FX_OWNER_PROP, owner, image_cache, frame=0)
     smoke_mat = _make_lit_smoke_material(
         f"{root.name} Heat Smoke Mat",
@@ -1704,16 +2615,16 @@ def _build_fire_carpet(
     smoke_obj = bpy.data.objects.new(_unique_name(f"{root.name} Heat Smoke", bpy.data.objects), smoke_mesh)
     _link_utility_child(smoke_obj, col, root, owner, "fire_smoke", shadow=False)
 
-    # 5. Two warm flickering POINT lights illuminating nearby agents/maps.
+    # 5. Warm flickering ground fire lights firmly seated at Z = 0.35 m!
     lights: list[tuple[bpy.types.Object, float]] = []
     if state.light_on:
         light_defs = (
-            ("Fire Light Main", Vector((0.35, -0.25, 0.72)), (1.0, 0.46, 0.12), 420.0, 0.45),
+            ("Fire Light Main", Vector((0.35, -0.25, 0.35)), (1.0, 0.46, 0.12), 460.0, 0.42),
             (
                 "Fire Light Fill",
-                Vector((-0.45, 0.35, 0.48)),
+                Vector((-0.45, 0.35, 0.35)),
                 (0.24, 0.64, 1.0) if is_incendiary else (1.0, 0.56, 0.18),
-                260.0,
+                280.0,
                 0.35,
             ),
         )
@@ -1732,24 +2643,47 @@ def _build_fire_carpet(
             _link_utility_child(lobj, col, root, owner, "fire_light", shadow=True)
             lights.append((lobj, base_pow * state.intensity))
 
-    # 6. Animated flicker keyframes.
+    # 6. Grounded shader-driven fire animation (ZERO object-level scale/location wiggle!).
     if state.mode == wf_core.MODE_ANIMATED:
         start_f = max(1, int(state.start_frame))
-        dur_f = max(24, int(round(wf_core.UTILITY_SPECS[state.fx_type].duration_s * fps)))
-        step = 2
-        for frame in range(start_f, start_f + dur_f + 1, step):
+        dur_s = wf_core.UTILITY_SPECS[state.fx_type].duration_s
+        dur_f = max(24, int(round(dur_s * fps)))
+        end_f = start_f + dur_f
+
+        # Smooth linear shader time on every flame material -> organic upward-licking flames rooted at Z=0!
+        for m_idx, fmat in enumerate(flame_mats):
+            tree = fmat.node_tree
+            if tree is None:
+                continue
+            t_node = tree.nodes.get(_FIRE_TIME_NODE_NAME)
+            if t_node is not None:
+                t_node.outputs[0].default_value = 0.0
+                t_node.outputs[0].keyframe_insert("default_value", frame=start_f)
+                t_node.outputs[0].default_value = float(dur_s)
+                t_node.outputs[0].keyframe_insert("default_value", frame=end_f)
+                t_anim = getattr(tree, "animation_data", None)
+                t_act = t_anim.action if t_anim is not None else None
+                for fc in _iter_action_fcurves(t_act):
+                    if _FIRE_TIME_NODE_NAME in fc.data_path:
+                        for kp in fc.keyframe_points:
+                            kp.interpolation = "LINEAR"
+            em_base = tree.nodes.get(_EMISSION_BASE_NODE_NAME)
+            if em_base is not None:
+                base_e = float(em_base.outputs[0].default_value)
+                for frame in range(start_f, end_f + 1, 3):
+                    t_s = (frame - start_f) / fps
+                    fl = wf_core.fire_flicker_envelope(t_s, seed=state.seed + m_idx * 13)
+                    em_base.outputs[0].default_value = max(0.0, base_e * (0.85 + 0.15 * fl))
+                    em_base.outputs[0].keyframe_insert("default_value", frame=frame)
+            _tag_action(tree, WORLD_FX_OWNER_PROP, owner)
+
+        # Flickering grounded firelights (Z = 0.35 m).
+        for frame in range(start_f, end_f + 1, 2):
             t_s = (frame - start_f) / fps
-            fl = wf_core.fire_flicker_envelope(t_s, seed=state.seed)
-            flame_obj.scale = Vector((1.0 + (fl - 1.0) * 0.12, 1.0 - (fl - 1.0) * 0.10, 0.96 + (fl - 1.0) * 0.32))
-            flame_obj.keyframe_insert("scale", frame=frame)
-            ember_obj.location = Vector((0.0, 0.0, (t_s * 0.65) % 0.65))
-            ember_obj.keyframe_insert("location", frame=frame)
             for l_idx, (lobj, base_p) in enumerate(lights):
                 fl_l = wf_core.fire_flicker_envelope(t_s, seed=state.seed + l_idx * 17)
                 lobj.data.energy = max(0.0, base_p * fl_l)
                 lobj.data.keyframe_insert("energy", frame=frame)
-        _tag_action(flame_obj, WORLD_FX_OWNER_PROP, owner)
-        _tag_action(ember_obj, WORLD_FX_OWNER_PROP, owner)
         for lobj, _bp in lights:
             _tag_action(lobj.data, WORLD_FX_OWNER_PROP, owner)
 
@@ -2420,6 +3354,8 @@ def spawn_utility_fx(
         if _can_fast_update_utility(old_state, persisted, root, owner):
             _fast_update_utility(old_state, persisted, root, owner, location, frame_current=float(context.scene.frame_current))
             root[WORLD_FX_STATE_PROP] = persisted.to_json()
+            if persisted.fx_type == "smoke_grenade":
+                sync_smoke_reactive_agents(context.scene, root, state=persisted)
             return root
         col = next((c for c in bpy.data.collections if c.get(WORLD_FX_OWNER_PROP) == owner), None)
         if col is None:
@@ -2506,7 +3442,7 @@ def remove_utility_fx(target: bpy.types.Object | None) -> bool:
 
 
 def _make_rain_material(name: str, owner: str, color_rgb: tuple[float, float, float], intensity: float) -> bpy.types.Material:
-    """Translucent glossy/Fresnel water-streak shader catching lights in BOTH Cycles & EEVEE."""
+    """Physically transparent CS2 de_train gossamer raindrop shader with Fresnel sheen (Cycles + EEVEE)."""
     mat = bpy.data.materials.new(_unique_name(name, bpy.data.materials))
     mat[WEATHER_OWNER_PROP] = owner
     mat[targets.ROLE_PROP] = WEATHER_ROLE
@@ -2521,99 +3457,156 @@ def _make_rain_material(name: str, owner: str, color_rgb: tuple[float, float, fl
     tree.nodes.clear()
 
     coord = tree.nodes.new("ShaderNodeTexCoord")
-    coord.location = (-860, 120)
+    coord.location = (-1200, 120)
     sep = tree.nodes.new("ShaderNodeSeparateXYZ")
-    sep.location = (-660, 120)
+    sep.location = (-1000, 120)
     tree.links.new(coord.outputs["UV"], sep.inputs["Vector"])
 
-    # Taper streak opacity smoothly along V (brighter droplet head, fading tail).
-    v_fade = tree.nodes.new("ShaderNodeMapRange")
-    v_fade.interpolation_type = "SMOOTHSTEP"
-    v_fade.clamp = True
-    v_fade.inputs["From Min"].default_value = 0.0
-    v_fade.inputs["From Max"].default_value = 0.85
-    v_fade.inputs["To Min"].default_value = 0.04
-    v_fade.inputs["To Max"].default_value = 0.56
-    v_fade.location = (-440, 160)
-    tree.links.new(sep.outputs["Y"], v_fade.inputs["Value"])
+    # Motion-blurred drop profile along V: leading tip fades cleanly (0->0.16), long gossamer tail fades (0.28->1.0).
+    v_head = tree.nodes.new("ShaderNodeMapRange")
+    v_head.interpolation_type = "SMOOTHSTEP"
+    v_head.clamp = True
+    v_head.inputs["From Min"].default_value = 0.0
+    v_head.inputs["From Max"].default_value = 0.16
+    v_head.inputs["To Min"].default_value = 0.0
+    v_head.inputs["To Max"].default_value = 1.0
+    v_head.location = (-760, 240)
+    tree.links.new(sep.outputs["Y"], v_head.inputs["Value"])
 
-    # Soft horizontal edges across U so streaks are crisp needles, never harsh ribbons.
+    v_tail = tree.nodes.new("ShaderNodeMapRange")
+    v_tail.interpolation_type = "SMOOTHSTEP"
+    v_tail.clamp = True
+    v_tail.inputs["From Min"].default_value = 1.0
+    v_tail.inputs["From Max"].default_value = 0.20
+    v_tail.inputs["To Min"].default_value = 0.0
+    v_tail.inputs["To Max"].default_value = 1.0
+    v_tail.location = (-760, 20)
+    tree.links.new(sep.outputs["Y"], v_tail.inputs["Value"])
+
+    v_prof = tree.nodes.new("ShaderNodeMath")
+    v_prof.operation = "MULTIPLY"
+    v_prof.location = (-520, 140)
+    tree.links.new(v_head.outputs["Result"], v_prof.inputs[0])
+    tree.links.new(v_tail.outputs["Result"], v_prof.inputs[1])
+
+    # Delicate razor-soft horizontal bell curve across U so drops never read as grey ribbons.
     u_center = tree.nodes.new("ShaderNodeMath")
     u_center.operation = "SUBTRACT"
     u_center.inputs[1].default_value = 0.5
-    u_center.location = (-440, -60)
+    u_center.location = (-760, -180)
     tree.links.new(sep.outputs["X"], u_center.inputs[0])
 
     u_abs = tree.nodes.new("ShaderNodeMath")
     u_abs.operation = "ABSOLUTE"
-    u_abs.location = (-260, -60)
+    u_abs.location = (-580, -180)
     tree.links.new(u_center.outputs["Value"], u_abs.inputs[0])
 
     u_mask = tree.nodes.new("ShaderNodeMapRange")
     u_mask.interpolation_type = "SMOOTHSTEP"
     u_mask.clamp = True
     u_mask.inputs["From Min"].default_value = 0.0
-    u_mask.inputs["From Max"].default_value = 0.5
+    u_mask.inputs["From Max"].default_value = 0.48
     u_mask.inputs["To Min"].default_value = 1.0
     u_mask.inputs["To Max"].default_value = 0.0
-    u_mask.location = (-80, -60)
+    u_mask.location = (-400, -180)
     tree.links.new(u_abs.outputs["Value"], u_mask.inputs["Value"])
 
-    fac_mul = tree.nodes.new("ShaderNodeMath")
-    fac_mul.operation = "MULTIPLY"
-    fac_mul.use_clamp = True
-    fac_mul.location = (120, 40)
-    tree.links.new(v_fade.outputs["Result"], fac_mul.inputs[0])
-    tree.links.new(u_mask.outputs["Result"], fac_mul.inputs[1])
+    u_sharp = tree.nodes.new("ShaderNodeMath")
+    u_sharp.operation = "POWER"
+    u_sharp.use_clamp = True
+    u_sharp.inputs[1].default_value = 1.55
+    u_sharp.location = (-220, -180)
+    tree.links.new(u_mask.outputs["Result"], u_sharp.inputs[0])
 
-    # Glossy + subtle self-lit rim glint so raindrops read crisply even in moody dark scenes.
+    uv_mask = tree.nodes.new("ShaderNodeMath")
+    uv_mask.operation = "MULTIPLY"
+    uv_mask.use_clamp = True
+    uv_mask.location = (-40, 20)
+    tree.links.new(v_prof.outputs["Value"], uv_mask.inputs[0])
+    tree.links.new(u_sharp.outputs["Value"], uv_mask.inputs[1])
+
+    # Fresnel + subtle specular glint (water IOR 1.333) so streaks catch lamps/sky without opaque grey body.
+    lw = tree.nodes.new("ShaderNodeLayerWeight")
+    lw.inputs["Blend"].default_value = 0.35
+    lw.location = (-400, -400)
+
+    fresnel_gain = tree.nodes.new("ShaderNodeMapRange")
+    fresnel_gain.interpolation_type = "SMOOTHSTEP"
+    fresnel_gain.clamp = True
+    fresnel_gain.inputs["From Min"].default_value = 0.0
+    fresnel_gain.inputs["From Max"].default_value = 0.85
+    fresnel_gain.inputs["To Min"].default_value = 0.14
+    fresnel_gain.inputs["To Max"].default_value = 0.42
+    fresnel_gain.location = (-200, -400)
+    tree.links.new(lw.outputs["Fresnel"], fresnel_gain.inputs["Value"])
+
+    spec_alpha = tree.nodes.new("ShaderNodeMath")
+    spec_alpha.operation = "MULTIPLY"
+    spec_alpha.use_clamp = True
+    spec_alpha.location = (160, -40)
+    tree.links.new(uv_mask.outputs["Value"], spec_alpha.inputs[0])
+    tree.links.new(fresnel_gain.outputs["Result"], spec_alpha.inputs[1])
+
     col_node = tree.nodes.new("ShaderNodeRGB")
     col_node.name = _WEATHER_COLOR_NODE
     col_node.outputs[0].default_value = (float(color_rgb[0]), float(color_rgb[1]), float(color_rgb[2]), 1.0)
-    col_node.location = (-20, 320)
+    col_node.location = (0, 340)
 
+    # Pure crisp water specular reflection (zero diffuse grey pill!).
+    glossy = tree.nodes.new("ShaderNodeBsdfGlossy")
+    glossy.inputs["Roughness"].default_value = 0.025
+    glossy.location = (220, 260)
+    tree.links.new(col_node.outputs[0], glossy.inputs["Color"])
+
+    # Delicate additive rim glint so gossamer drops catch moonlight/streetlights cleanly in Cycles & EEVEE.
     em_node = tree.nodes.new("ShaderNodeValue")
     em_node.name = _WEATHER_EMISSION_NODE
-    em_node.outputs[0].default_value = 0.48 * max(0.3, float(intensity))
-    em_node.location = (-20, 140)
+    em_node.outputs[0].default_value = 0.28 * max(0.3, float(intensity))
+    em_node.location = (0, -240)
 
-    bsdf = tree.nodes.new("ShaderNodeBsdfPrincipled")
-    bsdf.inputs["Roughness"].default_value = 0.08
-    tree.links.new(col_node.outputs[0], bsdf.inputs["Base Color"])
-    if "Specular IOR Level" in bsdf.inputs:
-        bsdf.inputs["Specular IOR Level"].default_value = 0.95
-    if "Emission Strength" in bsdf.inputs:
-        tree.links.new(col_node.outputs[0], bsdf.inputs["Emission Color"])
-        tree.links.new(em_node.outputs[0], bsdf.inputs["Emission Strength"])
-    bsdf.location = (220, 260)
+    glint_str = tree.nodes.new("ShaderNodeMath")
+    glint_str.operation = "MULTIPLY"
+    glint_str.location = (220, -200)
+    tree.links.new(spec_alpha.outputs["Value"], glint_str.inputs[0])
+    tree.links.new(em_node.outputs[0], glint_str.inputs[1])
+
+    glint_em = tree.nodes.new("ShaderNodeEmission")
+    glint_em.location = (420, -140)
+    tree.links.new(col_node.outputs[0], glint_em.inputs["Color"])
+    tree.links.new(glint_str.outputs["Value"], glint_em.inputs["Strength"])
 
     transp = tree.nodes.new("ShaderNodeBsdfTransparent")
     transp.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
-    transp.location = (220, 420)
+    transp.location = (220, 440)
 
-    mix_sh = tree.nodes.new("ShaderNodeMixShader")
-    mix_sh.location = (520, 260)
-    tree.links.new(fac_mul.outputs["Value"], mix_sh.inputs["Fac"])
-    tree.links.new(transp.outputs["BSDF"], mix_sh.inputs[1])
-    tree.links.new(bsdf.outputs["BSDF"], mix_sh.inputs[2])
+    water_mix = tree.nodes.new("ShaderNodeMixShader")
+    water_mix.location = (460, 280)
+    tree.links.new(spec_alpha.outputs["Value"], water_mix.inputs["Fac"])
+    tree.links.new(transp.outputs["BSDF"], water_mix.inputs[1])
+    tree.links.new(glossy.outputs["BSDF"], water_mix.inputs[2])
+
+    add_glint = tree.nodes.new("ShaderNodeAddShader")
+    add_glint.location = (660, 240)
+    tree.links.new(water_mix.outputs["Shader"], add_glint.inputs[0])
+    tree.links.new(glint_em.outputs["Emission"], add_glint.inputs[1])
 
     lp = tree.nodes.new("ShaderNodeLightPath")
-    lp.location = (520, 460)
+    lp.location = (660, 460)
 
     shadow_gate = tree.nodes.new("ShaderNodeMixShader")
-    shadow_gate.location = (740, 280)
+    shadow_gate.location = (880, 280)
     tree.links.new(lp.outputs["Is Shadow Ray"], shadow_gate.inputs["Fac"])
-    tree.links.new(mix_sh.outputs["Shader"], shadow_gate.inputs[1])
+    tree.links.new(add_glint.outputs["Shader"], shadow_gate.inputs[1])
     tree.links.new(transp.outputs["BSDF"], shadow_gate.inputs[2])
 
     out = tree.nodes.new("ShaderNodeOutputMaterial")
-    out.location = (940, 280)
+    out.location = (1080, 280)
     tree.links.new(shadow_gate.outputs["Shader"], out.inputs["Surface"])
     return mat
 
 
 def _make_splash_material(name: str, owner: str, color_rgb: tuple[float, float, float]) -> bpy.types.Material:
-    """Translucent expanding ground splash ring material for Rain / Heavy Storm."""
+    """Delicate translucent concentric ground splash ring + fine mist spray for Rain / Heavy Storm."""
     mat = bpy.data.materials.new(_unique_name(name, bpy.data.materials))
     mat[WEATHER_OWNER_PROP] = owner
     mat[targets.ROLE_PROP] = WEATHER_ROLE
@@ -2628,85 +3621,115 @@ def _make_splash_material(name: str, owner: str, color_rgb: tuple[float, float, 
     tree.nodes.clear()
 
     coord = tree.nodes.new("ShaderNodeTexCoord")
-    coord.location = (-860, 100)
+    coord.location = (-960, 100)
     sub = tree.nodes.new("ShaderNodeVectorMath")
     sub.operation = "SUBTRACT"
     sub.inputs[1].default_value = (0.5, 0.5, 0.0)
-    sub.location = (-660, 100)
+    sub.location = (-760, 100)
     tree.links.new(coord.outputs["UV"], sub.inputs[0])
 
     rad = tree.nodes.new("ShaderNodeVectorMath")
     rad.operation = "LENGTH"
-    rad.location = (-480, 100)
+    rad.location = (-580, 100)
     tree.links.new(sub.outputs["Vector"], rad.inputs[0])
 
+    # Crisp thin ripple ring (0.28..0.44) + subtle misty inner rebound dot (0..0.14).
     rin = tree.nodes.new("ShaderNodeMapRange")
     rin.interpolation_type = "SMOOTHSTEP"
     rin.clamp = True
-    rin.inputs["From Min"].default_value = 0.24
-    rin.inputs["From Max"].default_value = 0.36
-    rin.location = (-280, 180)
+    rin.inputs["From Min"].default_value = 0.28
+    rin.inputs["From Max"].default_value = 0.37
+    rin.location = (-360, 220)
     tree.links.new(rad.outputs["Value"], rin.inputs["Value"])
 
     rout = tree.nodes.new("ShaderNodeMapRange")
     rout.interpolation_type = "SMOOTHSTEP"
     rout.clamp = True
-    rout.inputs["From Min"].default_value = 0.49
-    rout.inputs["From Max"].default_value = 0.38
-    rout.location = (-280, -40)
+    rout.inputs["From Min"].default_value = 0.48
+    rout.inputs["From Max"].default_value = 0.39
+    rout.location = (-360, 20)
     tree.links.new(rad.outputs["Value"], rout.inputs["Value"])
 
     ring = tree.nodes.new("ShaderNodeMath")
     ring.operation = "MULTIPLY"
-    ring.location = (-60, 60)
+    ring.location = (-140, 120)
     tree.links.new(rin.outputs["Result"], ring.inputs[0])
     tree.links.new(rout.outputs["Result"], ring.inputs[1])
 
+    mist_core = tree.nodes.new("ShaderNodeMapRange")
+    mist_core.interpolation_type = "SMOOTHSTEP"
+    mist_core.clamp = True
+    mist_core.inputs["From Min"].default_value = 0.0
+    mist_core.inputs["From Max"].default_value = 0.22
+    mist_core.inputs["To Min"].default_value = 0.35
+    mist_core.inputs["To Max"].default_value = 0.0
+    mist_core.location = (-360, -180)
+    tree.links.new(rad.outputs["Value"], mist_core.inputs["Value"])
+
+    comb = tree.nodes.new("ShaderNodeMath")
+    comb.operation = "MAXIMUM"
+    comb.location = (40, 40)
+    tree.links.new(ring.outputs["Value"], comb.inputs[0])
+    tree.links.new(mist_core.outputs["Result"], comb.inputs[1])
+
     atten = tree.nodes.new("ShaderNodeMath")
     atten.operation = "MULTIPLY"
-    atten.inputs[1].default_value = 0.45
-    atten.location = (120, 60)
-    tree.links.new(ring.outputs["Value"], atten.inputs[0])
+    atten.inputs[1].default_value = 0.22
+    atten.location = (220, 40)
+    tree.links.new(comb.outputs["Value"], atten.inputs[0])
 
     col_node = tree.nodes.new("ShaderNodeRGB")
     col_node.name = _WEATHER_COLOR_NODE
     col_node.outputs[0].default_value = (float(color_rgb[0]), float(color_rgb[1]), float(color_rgb[2]), 1.0)
-    col_node.location = (-20, 320)
+    col_node.location = (40, 320)
 
     em_node = tree.nodes.new("ShaderNodeValue")
     em_node.name = _WEATHER_EMISSION_NODE
-    em_node.outputs[0].default_value = 0.35
-    em_node.location = (-20, 140)
+    em_node.outputs[0].default_value = 0.24
+    em_node.location = (40, -140)
 
-    bsdf = tree.nodes.new("ShaderNodeBsdfPrincipled")
-    bsdf.inputs["Roughness"].default_value = 0.12
-    tree.links.new(col_node.outputs[0], bsdf.inputs["Base Color"])
-    if "Emission Strength" in bsdf.inputs:
-        tree.links.new(col_node.outputs[0], bsdf.inputs["Emission Color"])
-        tree.links.new(em_node.outputs[0], bsdf.inputs["Emission Strength"])
-    bsdf.location = (220, 260)
+    glossy = tree.nodes.new("ShaderNodeBsdfGlossy")
+    glossy.inputs["Roughness"].default_value = 0.06
+    glossy.location = (280, 260)
+    tree.links.new(col_node.outputs[0], glossy.inputs["Color"])
+
+    mist_str = tree.nodes.new("ShaderNodeMath")
+    mist_str.operation = "MULTIPLY"
+    mist_str.location = (280, -140)
+    tree.links.new(atten.outputs["Value"], mist_str.inputs[0])
+    tree.links.new(em_node.outputs[0], mist_str.inputs[1])
+
+    mist_em = tree.nodes.new("ShaderNodeEmission")
+    mist_em.location = (460, -100)
+    tree.links.new(col_node.outputs[0], mist_em.inputs["Color"])
+    tree.links.new(mist_str.outputs["Value"], mist_em.inputs["Strength"])
 
     transp = tree.nodes.new("ShaderNodeBsdfTransparent")
     transp.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
-    transp.location = (220, 420)
+    transp.location = (280, 420)
 
     mix_sh = tree.nodes.new("ShaderNodeMixShader")
     mix_sh.location = (520, 260)
     tree.links.new(atten.outputs["Value"], mix_sh.inputs["Fac"])
     tree.links.new(transp.outputs["BSDF"], mix_sh.inputs[1])
-    tree.links.new(bsdf.outputs["BSDF"], mix_sh.inputs[2])
+    tree.links.new(glossy.outputs["BSDF"], mix_sh.inputs[2])
+
+    add_sh = tree.nodes.new("ShaderNodeAddShader")
+    add_sh.location = (700, 240)
+    tree.links.new(mix_sh.outputs["Shader"], add_sh.inputs[0])
+    tree.links.new(mist_em.outputs["Emission"], add_sh.inputs[1])
 
     lp = tree.nodes.new("ShaderNodeLightPath")
-    lp.location = (520, 460)
+    lp.location = (700, 460)
 
     shadow_gate = tree.nodes.new("ShaderNodeMixShader")
-    shadow_gate.location = (740, 280)
+    shadow_gate.location = (900, 280)
     tree.links.new(lp.outputs["Is Shadow Ray"], shadow_gate.inputs["Fac"])
-    tree.links.new(mix_sh.outputs["Shader"], shadow_gate.inputs[1])
+    tree.links.new(add_sh.outputs["Shader"], shadow_gate.inputs[1])
     tree.links.new(transp.outputs["BSDF"], shadow_gate.inputs[2])
 
     out = tree.nodes.new("ShaderNodeOutputMaterial")
-    out.location = (940, 280)
+    out.location = (1100, 280)
     tree.links.new(shadow_gate.outputs["Shader"], out.inputs["Surface"])
     return mat
 
@@ -2975,24 +3998,157 @@ def _make_fog_volume_material(
 
 
 def _build_rain_streak_mesh(owner: str, size_mult: float, material: bpy.types.Material) -> bpy.types.Mesh:
-    """Two crossed thin elongated quads forming a 3D raindrop streak visible from every angle."""
-    hw = 0.0045 * size_mult
-    length = 0.44 * size_mult
+    """Ultra-slender tapered gossamer raindrop streak (radius ~0.0018..0.0028 m, length ~0.35..0.70 m)."""
+    hw = 0.0022 * size_mult
+    length = 0.52 * size_mult
+    z0 = -length * 0.5
+    z1 = -length * 0.16
+    z2 = length * 0.5
+    w_tip = hw * 0.55
+    w_belly = hw * 1.0
+    w_tail = hw * 0.36
+
     verts: list[tuple[float, float, float]] = []
     faces: list[tuple[int, int, int, int]] = []
     uvs: list[tuple[float, float]] = []
     mat_indices: list[int] = []
-    _append_crossed_ribbon(
+    for axis in (Vector((1.0, 0.0, 0.0)), Vector((0.0, 1.0, 0.0))):
+        # Lower droplet head segment (V: 0.0 -> 0.34).
+        _append_quad(
+            verts,
+            faces,
+            uvs,
+            mat_indices,
+            Vector((0.0, 0.0, z0)) - axis * w_tip,
+            Vector((0.0, 0.0, z0)) + axis * w_tip,
+            Vector((0.0, 0.0, z1)) + axis * w_belly,
+            Vector((0.0, 0.0, z1)) - axis * w_belly,
+            0,
+            quad_uvs=((0.0, 0.0), (1.0, 0.0), (1.0, 0.34), (0.0, 0.34)),
+        )
+        # Upper motion-stretched gossamer tail segment (V: 0.34 -> 1.0).
+        _append_quad(
+            verts,
+            faces,
+            uvs,
+            mat_indices,
+            Vector((0.0, 0.0, z1)) - axis * w_belly,
+            Vector((0.0, 0.0, z1)) + axis * w_belly,
+            Vector((0.0, 0.0, z2)) + axis * w_tail,
+            Vector((0.0, 0.0, z2)) - axis * w_tail,
+            0,
+            quad_uvs=((0.0, 0.34), (1.0, 0.34), (1.0, 1.0), (0.0, 1.0)),
+        )
+    return _finalize_mesh("CS2_Rain_Streak_Proto", WEATHER_OWNER_PROP, owner, verts, faces, uvs, mat_indices, [material])
+
+
+def _make_splash_mist_material(name: str, owner: str, color_rgb: tuple[float, float, float]) -> bpy.types.Material:
+    """Ultra-delicate rising fine mist puff right above raindrop impact (zero visible card cross!)."""
+    mat = bpy.data.materials.new(_unique_name(name, bpy.data.materials))
+    mat[WEATHER_OWNER_PROP] = owner
+    mat[targets.ROLE_PROP] = WEATHER_ROLE
+    if bpy.app.version < (5, 0, 0):
+        mat.use_nodes = True
+    mat.surface_render_method = "BLENDED"
+    mat.use_backface_culling = False
+    if hasattr(mat, "cycles") and hasattr(mat.cycles, "emission_sampling"):
+        mat.cycles.emission_sampling = "NONE"
+
+    tree = mat.node_tree
+    tree.nodes.clear()
+
+    coord = tree.nodes.new("ShaderNodeTexCoord")
+    coord.location = (-860, 100)
+    rmask = _build_radial_uv_mask(tree, coord.outputs["UV"], inner=0.04, outer=0.46, x_base=-640, y_base=60)
+
+    atten = tree.nodes.new("ShaderNodeMath")
+    atten.operation = "MULTIPLY"
+    atten.inputs[1].default_value = 0.14
+    atten.location = (-40, 60)
+    tree.links.new(rmask, atten.inputs[0])
+
+    col_node = tree.nodes.new("ShaderNodeRGB")
+    col_node.name = _WEATHER_COLOR_NODE
+    col_node.outputs[0].default_value = (float(color_rgb[0]), float(color_rgb[1]), float(color_rgb[2]), 1.0)
+    col_node.location = (-40, 260)
+
+    em_node = tree.nodes.new("ShaderNodeValue")
+    em_node.name = _WEATHER_EMISSION_NODE
+    em_node.outputs[0].default_value = 0.22
+    em_node.location = (-40, -100)
+
+    em_str = tree.nodes.new("ShaderNodeMath")
+    em_str.operation = "MULTIPLY"
+    em_str.location = (160, 0)
+    tree.links.new(atten.outputs["Value"], em_str.inputs[0])
+    tree.links.new(em_node.outputs[0], em_str.inputs[1])
+
+    em = tree.nodes.new("ShaderNodeEmission")
+    em.location = (340, 100)
+    tree.links.new(col_node.outputs[0], em.inputs["Color"])
+    tree.links.new(em_str.outputs["Value"], em.inputs["Strength"])
+
+    transp = tree.nodes.new("ShaderNodeBsdfTransparent")
+    transp.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+    transp.location = (340, 280)
+
+    add_sh = tree.nodes.new("ShaderNodeAddShader")
+    add_sh.location = (540, 180)
+    tree.links.new(transp.outputs["BSDF"], add_sh.inputs[0])
+    tree.links.new(em.outputs["Emission"], add_sh.inputs[1])
+
+    lp = tree.nodes.new("ShaderNodeLightPath")
+    lp.location = (540, 380)
+
+    shadow_gate = tree.nodes.new("ShaderNodeMixShader")
+    shadow_gate.location = (760, 220)
+    tree.links.new(lp.outputs["Is Shadow Ray"], shadow_gate.inputs["Fac"])
+    tree.links.new(add_sh.outputs["Shader"], shadow_gate.inputs[1])
+    tree.links.new(transp.outputs["BSDF"], shadow_gate.inputs[2])
+
+    out = tree.nodes.new("ShaderNodeOutputMaterial")
+    out.location = (960, 220)
+    tree.links.new(shadow_gate.outputs["Shader"], out.inputs["Surface"])
+    return mat
+
+
+def _build_splash_proto_mesh(
+    owner: str,
+    ring_mat: bpy.types.Material,
+    mist_mat: bpy.types.Material,
+) -> bpy.types.Mesh:
+    """Delicate ground splash ripple ring plus subtle low-lying mist sheen at Z = 0."""
+    verts: list[tuple[float, float, float]] = []
+    faces: list[tuple[int, int, int, int]] = []
+    uvs: list[tuple[float, float]] = []
+    mat_indices: list[int] = []
+    r = 0.072
+    # Horizontal concentric ground splash ring (mat 0).
+    _append_quad(
         verts,
         faces,
         uvs,
         mat_indices,
-        Vector((0.0, 0.0, -length * 0.5)),
-        Vector((0.0, 0.0, length * 0.5)),
-        hw,
+        Vector((-r, -r, 0.0)),
+        Vector((r, -r, 0.0)),
+        Vector((r, r, 0.0)),
+        Vector((-r, r, 0.0)),
         0,
     )
-    return _finalize_mesh("CS2_Rain_Streak_Proto", WEATHER_OWNER_PROP, owner, verts, faces, uvs, mat_indices, [material])
+    # Soft low-lying horizontal mist spray halo just above the impact (mat 1, zero vertical cross artifact!).
+    mist_r = 0.115
+    _append_quad(
+        verts,
+        faces,
+        uvs,
+        mat_indices,
+        Vector((-mist_r, -mist_r, 0.016)),
+        Vector((mist_r, -mist_r, 0.016)),
+        Vector((mist_r, mist_r, 0.016)),
+        Vector((-mist_r, mist_r, 0.016)),
+        1,
+    )
+    return _finalize_mesh("CS2_Rain_Splash_Proto", WEATHER_OWNER_PROP, owner, verts, faces, uvs, mat_indices, [ring_mat, mist_mat])
 
 
 def _build_flake_mesh(name: str, owner: str, radius: float, material: bpy.types.Material) -> bpy.types.Mesh:
@@ -3291,19 +4447,60 @@ def _build_weather_gn_tree(
     seed_scale.location = (520, -240)
     links.new(gin.outputs["Seed"], seed_scale.inputs[0])
 
-    rand_scale = nodes.new("FunctionNodeRandomValue")
-    rand_scale.data_type = "FLOAT"
-    rand_scale.inputs["Min"].default_value = 0.65
-    rand_scale.inputs["Max"].default_value = 1.45
-    rand_scale.location = (700, -240)
-    links.new(seed_scale.outputs["Value"], rand_scale.inputs["Seed"])
+    if spec.kind == "rain":
+        # Independent radius (0.82..1.26 -> 0.0018..0.0028 m) and length (0.68..1.34 -> 0.35..0.70 m) variation!
+        rand_xy = nodes.new("FunctionNodeRandomValue")
+        rand_xy.data_type = "FLOAT"
+        rand_xy.inputs["Min"].default_value = 0.82
+        rand_xy.inputs["Max"].default_value = 1.26
+        rand_xy.location = (700, -180)
+        links.new(seed_scale.outputs["Value"], rand_xy.inputs["Seed"])
 
-    scale_mul = nodes.new("ShaderNodeMath")
-    scale_mul.operation = "MULTIPLY"
-    scale_mul.location = (900, -240)
-    links.new(rand_scale.outputs["Value"], scale_mul.inputs[0])
-    links.new(gin.outputs["Particle Scale"], scale_mul.inputs[1])
-    links.new(scale_mul.outputs["Value"], inst.inputs["Scale"])
+        seed_len = nodes.new("ShaderNodeMath")
+        seed_len.operation = "ADD"
+        seed_len.inputs[1].default_value = 79.0
+        seed_len.location = (520, -340)
+        links.new(gin.outputs["Seed"], seed_len.inputs[0])
+
+        rand_z = nodes.new("FunctionNodeRandomValue")
+        rand_z.data_type = "FLOAT"
+        rand_z.inputs["Min"].default_value = 0.68
+        rand_z.inputs["Max"].default_value = 1.34
+        rand_z.location = (700, -340)
+        links.new(seed_len.outputs["Value"], rand_z.inputs["Seed"])
+
+        xy_mul = nodes.new("ShaderNodeMath")
+        xy_mul.operation = "MULTIPLY"
+        xy_mul.location = (880, -180)
+        links.new(rand_xy.outputs["Value"], xy_mul.inputs[0])
+        links.new(gin.outputs["Particle Scale"], xy_mul.inputs[1])
+
+        z_mul = nodes.new("ShaderNodeMath")
+        z_mul.operation = "MULTIPLY"
+        z_mul.location = (880, -320)
+        links.new(rand_z.outputs["Value"], z_mul.inputs[0])
+        links.new(gin.outputs["Particle Scale"], z_mul.inputs[1])
+
+        sc_vec = nodes.new("ShaderNodeCombineXYZ")
+        sc_vec.location = (1020, -240)
+        links.new(xy_mul.outputs["Value"], sc_vec.inputs["X"])
+        links.new(xy_mul.outputs["Value"], sc_vec.inputs["Y"])
+        links.new(z_mul.outputs["Value"], sc_vec.inputs["Z"])
+        links.new(sc_vec.outputs["Vector"], inst.inputs["Scale"])
+    else:
+        rand_scale = nodes.new("FunctionNodeRandomValue")
+        rand_scale.data_type = "FLOAT"
+        rand_scale.inputs["Min"].default_value = 0.65
+        rand_scale.inputs["Max"].default_value = 1.45
+        rand_scale.location = (700, -240)
+        links.new(seed_scale.outputs["Value"], rand_scale.inputs["Seed"])
+
+        scale_mul = nodes.new("ShaderNodeMath")
+        scale_mul.operation = "MULTIPLY"
+        scale_mul.location = (900, -240)
+        links.new(rand_scale.outputs["Value"], scale_mul.inputs[0])
+        links.new(gin.outputs["Particle Scale"], scale_mul.inputs[1])
+        links.new(scale_mul.outputs["Value"], inst.inputs["Scale"])
 
     # Rotation: rain tilts accurately along wind vector; snow/embers tumble in 3D!
     if spec.kind == "rain":
@@ -3495,6 +4692,17 @@ def _apply_auto_wetness(scene: bpy.types.Scene, state: wf_core.WeatherState) -> 
         return False
 
 
+def _apply_surface_weather_sync(scene: bpy.types.Scene | None, state: wf_core.WeatherState) -> int:
+    """Sync character/glove/weapon surface weather shaders (`cs2_char_rain` / `cs2_char_snow`) with active weather."""
+    if scene is None:
+        return 0
+    char_rain, char_snow = wf_core.weather_surface_targets(state)
+    if char_rain > 0.0 or char_snow > 0.0:
+        return weather_coat.apply_surface_weather(scene, rain=char_rain, snow=char_snow, inject=True)
+    weather_coat.clear_surface_weather(scene)
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Public Weather API & Global Teardown
 # ---------------------------------------------------------------------------
@@ -3580,6 +4788,12 @@ def remove_weather(scene: bpy.types.Scene | None = None) -> bool:
         except ReferenceError:
             pass
 
+    if scene is not None:
+        weather_coat.clear_surface_weather(scene)
+    else:
+        for sc in bpy.data.scenes:
+            weather_coat.clear_surface_weather(sc)
+
     vfx_pool.purge_unused_pool_datablocks()
     return had_any
 
@@ -3653,7 +4867,7 @@ def _try_fast_update_weather(
             en = mat.node_tree.nodes.get(_WEATHER_EMISSION_NODE)
             if en is not None:
                 if spec.kind == "rain":
-                    en.outputs[0].default_value = 0.48 * max(0.3, float(state.intensity))
+                    en.outputs[0].default_value = 0.28 * max(0.3, float(state.intensity))
                 elif spec.kind == "embers":
                     en.outputs[0].default_value = 14.0 * max(0.2, float(state.intensity))
 
@@ -3661,13 +4875,14 @@ def _try_fast_update_weather(
         _set_gn_inputs(sp_mod, _splash_gn_values(state))
         sp_emitter.update_tag()
         if sp_proto is not None and isinstance(sp_proto.data, bpy.types.Mesh) and sp_proto.data.materials:
-            smat = sp_proto.data.materials[0]
-            if smat is not None and smat.node_tree is not None:
-                cn = smat.node_tree.nodes.get(_WEATHER_COLOR_NODE)
-                if cn is not None:
-                    cn.outputs[0].default_value = (float(state.color[0]), float(state.color[1]), float(state.color[2]), 1.0)
+            for smat in sp_proto.data.materials:
+                if smat is not None and smat.node_tree is not None:
+                    cn = smat.node_tree.nodes.get(_WEATHER_COLOR_NODE)
+                    if cn is not None:
+                        cn.outputs[0].default_value = (float(state.color[0]), float(state.color[1]), float(state.color[2]), 1.0)
 
     _apply_auto_wetness(context.scene, state)
+    _apply_surface_weather_sync(context.scene, state)
     existing[WEATHER_STATE_PROP] = state.to_json()
     return True
 
@@ -3786,10 +5001,11 @@ def apply_weather(
     mod.node_group = ng
     _set_gn_inputs(mod, _weather_gn_values(spec, persisted))
 
-    # Optional rain ground splashes.
+    # Optional rain ground splashes & fine mist spray near Z = 0.
     if spec.kind == "rain" and persisted.splashes:
         sp_mat = _make_splash_material("CS2_Weather_Splash_Mat", owner, persisted.color)
-        sp_proto_mesh = _build_disc_mesh("CS2_Rain_Splash_Proto", WEATHER_OWNER_PROP, owner, 0.085, 0.0, sp_mat)
+        sp_mist_mat = _make_splash_mist_material("CS2_Weather_Splash_Mist_Mat", owner, persisted.color)
+        sp_proto_mesh = _build_splash_proto_mesh(owner, sp_mat, sp_mist_mat)
         sp_proto = bpy.data.objects.new(_unique_name("CS2 Rain Splash Proto", bpy.data.objects), sp_proto_mesh)
         col.objects.link(sp_proto)
         sp_proto.parent = root
@@ -3815,10 +5031,15 @@ def apply_weather(
         sp_mod.node_group = sp_ng
         _set_gn_inputs(sp_mod, _splash_gn_values(persisted))
 
-    # Optional auto-wetness hook for Live Maps.
+    # Optional auto-wetness hook for Live Maps + Character/Weapon surface weather shaders.
     _apply_auto_wetness(context.scene, persisted)
+    _apply_surface_weather_sync(context.scene, persisted)
 
     return root
+
+
+spawn_weather = apply_weather
+update_weather = apply_weather
 
 
 def remove_all_world_fx(scene: bpy.types.Scene | None = None) -> int:

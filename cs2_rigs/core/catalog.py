@@ -6,7 +6,7 @@ import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from . import clipdata, proc
+from . import clipdata, proc, vpk
 from .converter import Converter, PackageEntry
 
 AGENT_PREFIX = "agents/models/"
@@ -313,6 +313,8 @@ def clip_order(clip: str) -> tuple[int, str]:
 class GameMap:
     name: str  # "de_dust2"
     package: str  # the map's own .vpk
+    source: str = "official"  # "official" or "workshop"
+    workshop_id: str = ""
 
     @property
     def world_path(self) -> str:
@@ -325,6 +327,7 @@ class GameMap:
 
 
 _NOT_MAPS = ("graphics_settings", "lobby_mapveto")
+_WORKSHOP_SKIP_PARTS = ("skybox", "_sky", "prefab", "untitled", "testmap")
 
 
 def maps_in(maps_dir: Path) -> list[GameMap]:
@@ -333,3 +336,124 @@ def maps_in(maps_dir: Path) -> list[GameMap]:
         return []
     maps = [GameMap(p.stem, str(p)) for p in maps_dir.glob("*.vpk") if p.stem not in _NOT_MAPS]
     return sorted(maps, key=lambda m: (m.is_backdrop, m.name))
+
+
+def _is_workshop_helper_name(rel_path: str, name: str) -> bool:
+    low_path = rel_path.replace("\\", "/").lower()
+    low_name = name.lower()
+    if "/prefabs/" in low_path or low_path.startswith("maps/prefabs/"):
+        return True
+    if low_name.endswith("_sky") or "skybox" in low_name:
+        return True
+    if low_name.startswith(("untitled", "testmap")):
+        return True
+    return False
+
+
+def _extract_workshop_map_name(entries: list[PackageEntry], workshop_id: str) -> str | None:
+    """Infer the primary map name from a Workshop VPK's directory entries, or None if not a map."""
+    overview_names: set[str] = set()
+    candidates: list[tuple[int, int, str]] = []  # (priority, helper_flag, map_name)
+    has_map_entry = False
+
+    for entry in entries:
+        rel = entry.path.replace("\\", "/")
+        low = rel.lower()
+        if low.startswith("resource/overviews/") and low.endswith(".txt"):
+            stem = rel.rsplit("/", 1)[-1][:-4].lower()
+            if stem:
+                overview_names.add(stem)
+            continue
+
+        if low.endswith(".vwrld_c"):
+            has_map_entry = True
+            parts = rel.split("/")
+            name = ""
+            if len(parts) >= 3 and parts[0].lower() == "maps":
+                name = parts[-2]
+            elif len(parts) >= 2:
+                name = parts[-2]
+            if name and name.lower() != "maps":
+                candidates.append((0, 1 if _is_workshop_helper_name(rel, name) else 0, name))
+        elif low.startswith("maps/") and low.endswith(".vmap_c"):
+            has_map_entry = True
+            stem = rel.rsplit("/", 1)[-1][: -len(".vmap_c")]
+            if stem:
+                candidates.append((1, 1 if _is_workshop_helper_name(rel, stem) else 0, stem))
+        elif low.startswith("maps/") and low.endswith(".vpk"):
+            has_map_entry = True
+            stem = rel.rsplit("/", 1)[-1][: -len(".vpk")]
+            if stem:
+                candidates.append((2, 1 if _is_workshop_helper_name(rel, stem) else 0, stem))
+
+    if not has_map_entry:
+        return None
+    if not candidates:
+        return f"ws_{workshop_id}" if workshop_id else "ws_map"
+
+    # Prefer entries matching an authored overview file, then non-helper playable maps.
+    def rank(item: tuple[int, int, str]) -> tuple[int, int, int, str]:
+        prio, helper, name = item
+        has_ov = 0 if name.lower() in overview_names else 1
+        return (helper, has_ov, prio, name.lower())
+
+    candidates.sort(key=rank)
+    return candidates[0][2]
+
+
+def workshop_maps_from_dir(workshop_dir: Path) -> list[GameMap]:
+    """Scan Steam Workshop `content/730/<id>/` for CS2 maps using pure-Python VPK inspection."""
+    root = Path(workshop_dir)
+    if not root.is_dir():
+        return []
+
+    found: list[GameMap] = []
+    seen_names: set[str] = set()
+    try:
+        subdirs = sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: p.name)
+    except OSError:
+        return []
+
+    for subdir in subdirs:
+        workshop_id = subdir.name
+        try:
+            vpks = sorted(subdir.glob("*.vpk"), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        if not vpks:
+            continue
+
+        dir_vpks = [p for p in vpks if p.name.lower().endswith("_dir.vpk")]
+        candidates = dir_vpks if dir_vpks else vpks
+
+        chosen_name: str | None = None
+        chosen_pkg: Path | None = None
+        for pkg in candidates:
+            if not vpk.is_vpk(pkg):
+                continue
+            try:
+                entries = vpk.list_entries(pkg)
+            except (vpk.VpkError, OSError):
+                continue
+            name = _extract_workshop_map_name(entries, workshop_id)
+            if name:
+                chosen_name = name
+                chosen_pkg = pkg
+                break
+
+        if chosen_name is None or chosen_pkg is None:
+            continue
+        norm = chosen_name.lower()
+        if norm in seen_names:
+            continue
+        seen_names.add(norm)
+        found.append(
+            GameMap(
+                name=chosen_name,
+                package=str(chosen_pkg),
+                source="workshop",
+                workshop_id=workshop_id,
+            )
+        )
+
+    return sorted(found, key=lambda m: (m.is_backdrop, m.name.lower()))

@@ -515,3 +515,46 @@ def test_extract_with_props_false_keeps_fog_without_exporting_props(tmp_path):
     assert extras.animated_props == []
     assert converter.calls == []
     assert extras.as_dict()["animated_props"] == []
+
+
+def test_exposure_from_entities_prefers_master_post_processing_volume():
+    ents = [
+        {"classname": "post_processing_volume", "master": False, "minexposure": 0.5, "maxexposure": 0.5},
+        {
+            "classname": "post_processing_volume",
+            "master": True,
+            "minexposure": 0.8,
+            "maxexposure": 1.1,
+            "postprocessing": "lighting/postprocessing/de_inferno_prefab/de_inferno_prefab.vpost",
+        },
+    ]
+    exp = maplights.exposure_from_entities(ents)
+    assert exp is not None
+    assert exp["source"] == "post_processing_volume"
+    assert exp["min_exposure"] == pytest.approx(0.8)
+    assert exp["max_exposure"] == pytest.approx(1.1)
+    assert exp["ev"] == pytest.approx(math.log2(math.sqrt(0.8 * 1.1)), abs=1e-3)
+
+    # Fallback to env_tonemap_controller when no post_processing_volume exists.
+    tm_exp = maplights.exposure_from_entities(
+        [{"classname": "env_tonemap_controller", "minexposure": 0.7, "maxexposure": 1.0}]
+    )
+    assert tm_exp is not None and tm_exp["source"] == "env_tonemap_controller"
+
+
+def test_sky_diffuse_and_exposure_calibration_tames_bright_maps():
+    # Hot skies (de_inferno eff_mean=2.28, de_anubis eff_mean=5.91) get much lower diffuse fill
+    # than neutral skies (de_dust2 eff_mean=0.56) so EEVEE never floods interiors.
+    d_dust2 = maplights.calibrate_sky_diffuse_scale(0.562)
+    d_inferno = maplights.calibrate_sky_diffuse_scale(2.279)
+    d_anubis = maplights.calibrate_sky_diffuse_scale(5.909)
+    assert maplights.SKY_DIFFUSE_SCALE_MIN <= d_anubis < d_inferno < d_dust2 <= maplights.SKY_DIFFUSE_SCALE_MAX
+    assert d_inferno * 2.279 == pytest.approx(maplights.SKY_TARGET_DIFFUSE_LUMINANCE, abs=0.02)
+
+    ev_dust2 = maplights.calibrate_sky_exposure_ev(0.562, 2.5, {"ev": 0.0})
+    ev_inferno = maplights.calibrate_sky_exposure_ev(2.279, 3.0, {"ev": -0.09})
+    ev_anubis = maplights.calibrate_sky_exposure_ev(5.909, 6.35, {"ev": 0.16})
+    assert ev_dust2 == pytest.approx(0.0)
+    assert ev_inferno <= -0.05
+    assert ev_anubis < ev_inferno
+

@@ -251,98 +251,146 @@ def _smooth_weight(t: float, full: float, fade: float) -> float:
     return x * x * (3.0 - 2.0 * x)
 
 
-def _wrist_target_weights(arm_points, t_rim: float, t_arm_end: float) -> dict[str, float]:
-    """Average the bare forearm's bone weights at the cuff rim slice, keeping four bones."""
-    near = [point for point in arm_points if (t_rim - 0.02) <= point[0] <= (t_rim + 0.02)]
+def _mesh_islands(mesh: bpy.types.Mesh) -> list[np.ndarray]:
+    """Connected vertex components of `mesh` via edge adjacency."""
+    count = len(mesh.vertices)
+    if count == 0:
+        return []
+    parent = list(range(count))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    edge_count = len(mesh.edges)
+    if edge_count:
+        ev = np.empty(edge_count * 2, dtype=np.int32)
+        mesh.edges.foreach_get("vertices", ev)
+        for i in range(0, edge_count * 2, 2):
+            a = find(int(ev[i]))
+            b = find(int(ev[i + 1]))
+            if a != b:
+                parent[a] = b
+    groups: dict[int, list[int]] = {}
+    for i in range(count):
+        groups.setdefault(find(i), []).append(i)
+    return [np.asarray(verts, dtype=np.int32) for verts in groups.values()]
+
+
+def _vertex_bare_arm_mask(obj: bpy.types.Object) -> np.ndarray:
+    """Boolean mask of vertices belonging to any face using a `bare_arm` game material."""
+    mesh = obj.data
+    count = len(mesh.vertices)
+    mask = np.zeros(count, dtype=bool)
+    bare_slots = {
+        idx
+        for idx, slot in enumerate(obj.material_slots)
+        if slot.material is not None and "bare_arm" in paint._game_material(slot.material).lower()
+    }
+    if not bare_slots:
+        return mask
+    for poly in mesh.polygons:
+        if poly.material_index in bare_slots:
+            for vi in poly.vertices:
+                mask[vi] = True
+    return mask
+
+
+def _arm_weighted_mask(obj: bpy.types.Object, side: str, indices: np.ndarray) -> np.ndarray:
+    """Boolean mask over `indices` selecting vertices with >= 0.50 combined arm/hand bone weight on `side`."""
+    group_allowed = {
+        group.index
+        for group in obj.vertex_groups
+        if gloves_mod.is_arm_hand_bone(group.name, side)
+    }
+    out = np.zeros(len(indices), dtype=bool)
+    if not group_allowed:
+        return out
+    verts = obj.data.vertices
+    min_w = gloves_mod.ARM_WEIGHT_MIN
+    for pos, raw_idx in enumerate(indices):
+        total = 0.0
+        for g in verts[int(raw_idx)].groups:
+            if g.group in group_allowed:
+                total += g.weight
+        if total >= min_w:
+            out[pos] = True
+    return out
+
+
+def _wrist_target_weights(arm_points, t_rim: float, t_arm_end: float, side: str) -> dict[str, float]:
+    """Average the bare forearm's arm/hand bone weights at the cuff rim slice, strictly rejecting non-arm bones."""
+    near = [point for point in arm_points if (t_rim - 0.025) <= point[0] <= (t_rim + 0.025)]
     if len(near) < 3:
-        near = [point for point in arm_points if point[0] >= max(t_arm_end - 0.04, t_rim - 0.03)]
+        near = [point for point in arm_points if point[0] >= max(t_arm_end - 0.04, t_rim - 0.035)]
     sums: dict[str, float] = {}
     total = 0.0
     for t, _a, _b, weights in near:
         factor = math.exp(-(((t - t_rim) / 0.025) ** 2))
         if factor < 1e-6:
             continue
+        safe = gloves_mod.filter_cuff_weights(weights, side)
+        if not safe:
+            continue
         total += factor
-        for name, value in weights.items():
+        for name, value in safe.items():
             sums[name] = sums.get(name, 0.0) + value * factor
     if total <= 0.0:
         return {}
-    ranked = sorted(((name, value / total) for name, value in sums.items()), key=lambda item: -item[1])
-    chosen = {name: value for name, value in ranked[:4] if value > 0.004}
-    norm = sum(chosen.values())
-    if norm <= 0.0:
-        return {}
-    return {name: value / norm for name, value in chosen.items()}
-
-
-def _smoothstep(edge0: float, edge1: float, x: float) -> float:
-    if x <= edge0:
-        return 0.0
-    if x >= edge1:
-        return 1.0
-    u = (x - edge0) / (edge1 - edge0)
-    return u * u * (3.0 - 2.0 * u)
+    return gloves_mod.filter_cuff_weights({name: val / total for name, val in sums.items()}, side)
 
 
 def _apply_glove_tuck(
     armature: bpy.types.Object,
-    body_meshes: list[tuple[np.ndarray, bpy.types.Object]],
-    side_info: dict[str, tuple[np.ndarray, np.ndarray, float, np.ndarray, np.ndarray, float, tuple[float, float]]],
-    *,
-    tuck_ratio: float = 0.55,
+    tuck_targets: list[
+        tuple[
+            bpy.types.Object,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            tuple[float, float],
+        ]
+    ],
 ) -> int:
-    """Create a 100%-reversible `CS2Rig_Glove_Tuck` shape key on body meshes that extend inside the glove.
+    """Create a 100%-reversible `CS2Rig_Glove_Tuck` shape key ONLY where hidden bare-arm skin would poke through.
 
-    Smoothly tapers ONLY hidden interior arm-stub vertices (`t > t_rim + 0.015`,
-    ramping 0->1 by `t_rim + 0.055`, up to `t <= 1.25`) radially inward toward
-    the wrist/hand centerline while leaving visible forearm skin 100% untouched.
+    Never runs on sleeved agents, never touches watches/bracelets/accessories,
+    and never deforms visible forearm skin outside the glove collar.
     """
     _remove_glove_tuck(armature)
-    if not side_info:
+    if not tuck_targets:
         return 0
-    arm_world = armature.matrix_world
-    arm_inv = arm_world.inverted()
-    tucked_total = 0
+    arm_inv = armature.matrix_world.inverted()
+    edits_by_obj: dict[bpy.types.Object, dict[int, Vector]] = {}
 
-    for pts, obj in body_meshes:
-        obj_to_arm = arm_inv @ obj.matrix_world
-        arm_to_obj = obj_to_arm.inverted()
-        edits: dict[int, Vector] = {}
-        for side, (elbow_np, axis_np, length, u_np, v_np, t_rim, (u0, v0)) in side_info.items():
-            sign = 1.0 if side == "L" else -1.0
-            x_mask = pts[:, 0] * sign >= 0.05
-            if not x_mask.any():
+    for obj, v_indices, pts_arm, bt, bu, bv, u_np, v_np, gt, gu, gv, center in tuck_targets:
+        shifts = gloves_mod.interior_tuck_shifts(bt, bu, bv, gt, gu, gv, center=center)
+        moved = np.flatnonzero(shifts < -1e-6)
+        if len(moved) == 0:
+            continue
+        arm_to_obj = (arm_inv @ obj.matrix_world).inverted()
+        obj_edits = edits_by_obj.setdefault(obj, {})
+        u0, v0 = center
+        for pos in moved:
+            a_rel = float(bu[pos]) - u0
+            b_rel = float(bv[pos]) - v0
+            r0 = math.hypot(a_rel, b_rel)
+            if r0 <= 1e-6:
                 continue
-            sub_idx = np.flatnonzero(x_mask)
-            sub_pts = pts[sub_idx]
-            rel_b = sub_pts - elbow_np
-            proj_b = rel_b @ axis_np
-            t_b = proj_b / length
-            t_mask = (t_b > t_rim + 0.015) & (t_b <= 1.25)
-            if not t_mask.any():
-                continue
-            sub_idx = sub_idx[t_mask]
-            sub_pts = sub_pts[t_mask]
-            rel_b = rel_b[t_mask]
-            proj_b = proj_b[t_mask]
-            t_b = t_b[t_mask]
-            radial_b = rel_b - proj_b[:, None] * axis_np[None, :]
-            a_b = radial_b @ u_np - u0
-            b_b = radial_b @ v_np - v0
-            r_b = np.hypot(a_b, b_b)
-            r_mask = (r_b > 1e-5) & (r_b <= 0.095)
-            if not r_mask.any():
-                continue
-            for idx, co_arm, t_val, a_val, b_val in zip(
-                sub_idx[r_mask], sub_pts[r_mask], t_b[r_mask], a_b[r_mask], b_b[r_mask]
-            ):
-                ramp = _smoothstep(t_rim + 0.015, t_rim + 0.055, float(t_val))
-                if ramp <= 1e-5:
-                    continue
-                shift = -tuck_ratio * ramp
-                delta_arm = (u_np * float(a_val) + v_np * float(b_val)) * shift
-                new_arm = Vector(co_arm + delta_arm)
-                edits[int(idx)] = arm_to_obj @ new_arm
+            rad_dir = (u_np * a_rel + v_np * b_rel) / r0
+            new_arm = Vector(pts_arm[pos] + rad_dir * float(shifts[pos]))
+            obj_edits[int(v_indices[pos])] = arm_to_obj @ new_arm
+
+    tucked_total = 0
+    for obj, edits in edits_by_obj.items():
         if not edits:
             continue
         if obj.data.shape_keys is None:
@@ -359,22 +407,24 @@ def _apply_glove_tuck(
 
 
 def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dict:
-    """Fit loose glove cuffs inward onto bare wrists, harmonize rim weights, and tuck hidden arm stubs.
+    """Fit loose glove cuffs gently onto bare wrists while protecting sleeves, watches, and bracelets.
 
-    1. Bare-wrist cuff taper (inward ONLY, `max_scale = 1.0`): samples bare-wrist
-       skin vertices strictly at the cuff rim slice (`t_rim +/- 0.025`), rejects
-       thick jacket sleeves (`>= 4.5 cm`) and watch/bracelet outliers, fits a
-       smooth wrist contour around the local 2D wrist centroid `(u0, v0)`, and
-       applies a thickness-preserving radial delta so padded Moto/Specialist/Hand
-       Wraps cuffs never inflate or collapse. Runs on BOTH `L` and `R` hands.
-    2. Cuff-to-forearm weight harmonization: blends cuff rim bone weights
-       (`t <= t_rim + 0.05`, fading smoothly to `0` by `t_rim + 0.14`) onto the
-       adjacent bare forearm's bone weights on BOTH `L` and `R` hands so forearm
-       twist never opens a gap.
-    3. Reversible interior arm-stub tuck (`CS2Rig_Glove_Tuck` shape key): tapers
-       hidden body arm-stub vertices strictly inside the glove (`t > t_rim + 0.015`)
-       inward so bare-arm skin never pokes through Sport/Moto/Hand Wraps/Specialist
-       gloves in any rifle or pistol pose.
+    1. Strict arm/hand bone filtering: ONLY body vertices with >= 0.50 combined
+       weight on that side's lower-arm/hand/finger bones are ever sampled.
+       Pelvis, spine, leg, pouch, coat, and opposite-side vertices are rejected.
+    2. Connected-island classification: separates continuous bare-arm skin tubes
+       from thick jacket/shirt sleeves and localized watch/bracelet rings.
+       Sleeved sides are left 100% untouched (zero cuff modification, zero tuck);
+       watches and bracelets are never sampled, deformed, or tucked, and cuffs
+       overlapping a watch/bracelet are not shrunk into it.
+    3. Non-inverting inward cuff taper & arm-only weight harmonization: hugs
+       oversized cuffs smoothly onto slim bare wrists without ever crushing inner
+       walls inside the wrist contour, and strictly guards cuff rim bone weights
+       to that side's `arm_lower_*` / `hand_*` bones only.
+    4. Zero-pinch strictly-interior containment tuck (`CS2Rig_Glove_Tuck`): only
+       nudges bare-arm vertices strictly past the per-angle cuff lip that would
+       exceed the fitted glove's local wall, leaving 100% of visible forearm skin
+       completely untouched.
     """
     if importer.is_viewmodel_arms(armature) or glove.type != "MESH":
         return {}
@@ -388,8 +438,10 @@ def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dic
     glove_coords = _mesh_coords_in_space(mesh, glove_to_arm)
     if len(glove_coords) < 20:
         return {}
+
+    body_meta = [(pts, obj, _mesh_islands(obj.data), _vertex_bare_arm_mask(obj)) for pts, obj in body_meshes]
     result = {}
-    tuck_sides: dict[str, tuple[np.ndarray, np.ndarray, float, np.ndarray, np.ndarray, float, tuple[float, float]]] = {}
+    tuck_targets = []
     mesh_modified = False
 
     for side in ("L", "R"):
@@ -416,77 +468,119 @@ def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dic
             continue
         t_rim = float(np.min(t_g[g_indices]))
 
+        # Classify arm-weighted body islands on this side into bare_arm / accessory / sleeve.
+        has_sleeve = False
+        accessory_overlaps_cuff = False
+        bare_arm_entries = []  # (obj, bare_indices, pts_arm, t_vals, a_vals, b_vals)
         arm_points = []
-        for pts, obj in body_meshes:
-            x_mask = pts[:, 0] * sign >= 0.05
-            if not x_mask.any():
-                continue
-            sub_idx = np.flatnonzero(x_mask)
-            sub_pts = pts[sub_idx]
-            rel_b = sub_pts - elbow_np
-            proj_b = rel_b @ axis_np
-            t_b = proj_b / length
-            t_mask = (t_b >= 0.70) & (t_b <= 1.25)
-            if not t_mask.any():
-                continue
-            sub_idx = sub_idx[t_mask]
-            rel_b = rel_b[t_mask]
-            proj_b = proj_b[t_mask]
-            t_b = t_b[t_mask]
-            radial_b = rel_b - proj_b[:, None] * axis_np[None, :]
-            a_b = radial_b @ u_np
-            b_b = radial_b @ v_np
-            r_mask = np.hypot(a_b, b_b) <= 0.095
-            if not r_mask.any():
-                continue
-            for idx, t_val, a_val, b_val in zip(sub_idx[r_mask], t_b[r_mask], a_b[r_mask], b_b[r_mask]):
-                arm_points.append((float(t_val), float(a_val), float(b_val), _vertex_weights(obj, int(idx))))
-        if len(arm_points) < 6:
-            continue
-        t_arm_end = max(item[0] for item in arm_points)
 
-        # Sample strictly at the cuff rim slice [t_rim - 0.025, min(t_arm_end, t_rim + 0.025)].
+        for pts, obj, islands, bare_mat_mask in body_meta:
+            rel_all = pts - elbow_np
+            proj_all = rel_all @ axis_np
+            t_all = proj_all / length
+            rad_all = rel_all - proj_all[:, None] * axis_np[None, :]
+            a_all = rad_all @ u_np
+            b_all = rad_all @ v_np
+            r_all = np.hypot(a_all, b_all)
+
+            for isl in islands:
+                side_mask = pts[isl, 0] * sign >= 0.05
+                if not side_mask.any():
+                    continue
+                sidx = isl[side_mask]
+                wrist_zone = (t_all[sidx] >= 0.70) & (t_all[sidx] <= 1.25) & (r_all[sidx] <= 0.10)
+                if not wrist_zone.any():
+                    continue
+                widx = sidx[wrist_zone]
+                arm_ok = _arm_weighted_mask(obj, side, widx)
+                if not arm_ok.any():
+                    continue
+                arm_widx = widx[arm_ok]
+                # Require at least half of wrist-zone vertices on this island to be arm-weighted
+                # (prevents non-arm torso/hip islands that brush the wrist from ever entering).
+                if len(arm_widx) < max(3, len(widx) // 2):
+                    continue
+
+                # Compute proximal extent of this island on this side's arm (including arm_upper/lower).
+                prox_mask = _arm_weighted_mask(obj, side, sidx)
+                if prox_mask.any():
+                    t_arm_isl = t_all[sidx[prox_mask]]
+                else:
+                    t_arm_isl = t_all[arm_widx]
+                t_min_isl = float(np.min(t_arm_isl))
+                t_max_isl = float(np.max(t_arm_isl))
+                # If the island is a single continuous arm tube starting above the elbow, include non-hand forearm.
+                # Note: arm_lower_* covers t in [0, 1]; check all island vertices within 10 cm of forearm axis too.
+                tube_near = (r_all[sidx] <= 0.10) & (t_all[sidx] >= -0.5) & (t_all[sidx] <= 1.25)
+                if tube_near.any():
+                    t_min_isl = min(t_min_isl, float(np.min(t_all[sidx[tube_near]])))
+
+                rim_band = (t_all[arm_widx] >= 0.80) & (t_all[arm_widx] <= 1.00)
+                wrist_radii = r_all[arm_widx[rim_band]] if rim_band.any() else r_all[arm_widx]
+                is_bare_mat = bool(np.any(bare_mat_mask[arm_widx]))
+                kind = gloves_mod.classify_wrist_island(
+                    t_min_isl,
+                    t_max_isl,
+                    wrist_radii,
+                    is_bare_arm_mat=is_bare_mat,
+                )
+                if kind == "sleeve":
+                    has_sleeve = True
+                elif kind == "accessory":
+                    if t_max_isl >= t_rim - 0.015 and t_min_isl <= t_rim + 0.05:
+                        accessory_overlaps_cuff = True
+                else:
+                    bare_arm_entries.append(
+                        (obj, arm_widx, pts[arm_widx], t_all[arm_widx], a_all[arm_widx], b_all[arm_widx])
+                    )
+                    for idx, tv, av, bv in zip(arm_widx, t_all[arm_widx], a_all[arm_widx], b_all[arm_widx]):
+                        arm_points.append((float(tv), float(av), float(bv), _vertex_weights(obj, int(idx))))
+
+        if has_sleeve or len(arm_points) < 6:
+            continue  # sleeved agent (or no bare wrist on this side): leave cuff & body 100% untouched!
+
+        t_arm_end = max(item[0] for item in arm_points)
         rim_lo = t_rim - 0.025
         rim_hi = min(t_arm_end, t_rim + 0.025)
         wrist_slice = [item for item in arm_points if rim_lo <= item[0] <= rim_hi]
         filtered = gloves_mod.filter_bare_wrist_points([(t, a, b) for t, a, b, _w in wrist_slice])
         if filtered is None:
-            # Sparse 8-vertex arms may only have a partial ring in +/-0.025: widen slightly to +/-0.045.
             wide_lo = min(t_rim - 0.045, t_arm_end - 0.045)
             wide_hi = min(t_arm_end, t_rim + 0.045)
             wrist_slice = [item for item in arm_points if wide_lo <= item[0] <= wide_hi]
             filtered = gloves_mod.filter_bare_wrist_points([(t, a, b) for t, a, b, _w in wrist_slice])
-        center = filtered[1] if filtered is not None else (0.0, 0.0)
-        # Always register for interior arm-stub tucking if the arm extends inside the glove.
-        if t_arm_end > t_rim + 0.015:
-            tuck_sides[side] = (elbow_np, axis_np, length, u_np, v_np, t_rim, center)
-
         if filtered is None:
-            continue  # genuinely sleeved agent (thick jacket sleeve >= 4.5 cm): leave cuff untouched
+            continue
 
+        center = filtered[1]
         u0, v0 = center
-        # Keep only bare-wrist skin samples (exclude watch/bracelet outliers) for forearm weights too.
-        bare_arm_points = [
-            item
-            for item in arm_points
-            if math.hypot(item[1] - u0, item[2] - v0) <= gloves_mod.BARE_WRIST_MAX_RADIUS
-        ]
-        target_weights = _wrist_target_weights(bare_arm_points or arm_points, t_rim, t_arm_end)
 
-        prof_cutoff = t_rim + 0.035
-        prof_idx = g_indices[t_g[g_indices] <= prof_cutoff]
-        profile_points = np.column_stack((t_g[prof_idx], a_g[prof_idx], b_g[prof_idx]))
-        fit = gloves_mod.cuff_profile_fit(
-            [(t, a, b) for t, a, b, _w in wrist_slice],
-            profile_points,
-            max_scale=1.0,
-            stretch=1.0,
-        )
+        # When a watch/bracelet overlaps the cuff rim (e.g. Bloody Darryl R watch),
+        # keep the cuff at its natural rest size so it never pinches into the accessory.
+        fit = None
+        target_weights: dict[str, float] = {}
+        if not accessory_overlaps_cuff:
+            bare_arm_points = [
+                item
+                for item in arm_points
+                if math.hypot(item[1] - u0, item[2] - v0) <= gloves_mod.BARE_WRIST_MAX_RADIUS
+            ]
+            target_weights = _wrist_target_weights(bare_arm_points or arm_points, t_rim, t_arm_end, side)
+
+            prof_cutoff = t_rim + 0.035
+            prof_idx = g_indices[t_g[g_indices] <= prof_cutoff]
+            profile_points = np.column_stack((t_g[prof_idx], a_g[prof_idx], b_g[prof_idx]))
+            fit = gloves_mod.cuff_profile_fit(
+                [(t, a, b) for t, a, b, _w in wrist_slice],
+                profile_points,
+                max_scale=1.0,
+                stretch=1.0,
+            )
 
         t_full = t_rim + 0.03
         t_fade = min(1.10, t_rim + 0.16)
-        t_weight_full = t_rim + 0.05
-        t_weight_fade = t_rim + 0.14
+        t_weight_full = t_rim + 0.02
+        t_weight_fade = t_rim + 0.09
         groups: dict[str, bpy.types.VertexGroup] = {}
 
         def group_for(name: str) -> bpy.types.VertexGroup:
@@ -496,7 +590,11 @@ def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dic
                 groups[name] = group
             return group
 
-        for raw_index in g_indices:
+        # Track updated glove coordinates on this side so interior containment checks use the fitted cuff!
+        post_a_g = a_g[g_indices].copy()
+        post_b_g = b_g[g_indices].copy()
+
+        for local_pos, raw_index in enumerate(g_indices):
             index = int(raw_index)
             t = float(t_g[index])
             vertex = mesh.vertices[index]
@@ -507,15 +605,20 @@ def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dic
                 r0 = math.hypot(a_rel, b_rel)
                 if r0 >= gloves_mod.CUFF_INNER_MIN_RADIUS:
                     theta = math.atan2(b_rel, a_rel)
-                    geometry = _smooth_weight(t, t_full, t_fade)
-                    delta = fit.delta_at(theta) * geometry
-                    if delta < -1e-9:
-                        r_new = max(gloves_mod.CUFF_INNER_MIN_RADIUS, r0 + delta)
-                        shift = r_new - r0
-                        rad_dir = (u_np * a_rel + v_np * b_rel) / r0
-                        co_new = Vector(glove_coords[index] + rad_dir * shift)
-                        vertex.co = arm_to_glove @ co_new
-                        mesh_modified = True
+                    target_r = fit.target_radius(theta)
+                    if r0 > target_r:
+                        geometry = _smooth_weight(t, t_full, t_fade)
+                        delta = fit.delta_at(theta) * geometry
+                        if delta < -1e-9:
+                            r_new = max(target_r, r0 + delta)
+                            shift = r_new - r0
+                            rad_dir = (u_np * a_rel + v_np * b_rel) / r0
+                            co_new = Vector(glove_coords[index] + rad_dir * shift)
+                            vertex.co = arm_to_glove @ co_new
+                            scale_uv = r_new / r0
+                            post_a_g[local_pos] = cu + a_rel * scale_uv
+                            post_b_g[local_pos] = cv + b_rel * scale_uv
+                            mesh_modified = True
             weight = _smooth_weight(t, t_weight_full, t_weight_fade) if target_weights else 0.0
             if weight > 1e-4:
                 old_weights = {
@@ -523,14 +626,7 @@ def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dic
                     for group in vertex.groups
                     if group.weight > 1e-5
                 }
-                combined = {}
-                for name in set(old_weights) | set(target_weights):
-                    value = old_weights.get(name, 0.0) * (1.0 - weight) + target_weights.get(name, 0.0) * weight
-                    if value > 0.001:
-                        combined[name] = value
-                ranked = sorted(combined.items(), key=lambda item: -item[1])[:4]
-                total = sum(value for _name, value in ranked)
-                new_weights = {name: value / total for name, value in ranked} if total > 0.0 else {}
+                new_weights = gloves_mod.blend_cuff_weights(old_weights, target_weights, weight, side)
                 for name in old_weights:
                     if name not in new_weights:
                         group = glove.vertex_groups.get(name)
@@ -542,9 +638,14 @@ def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dic
         if fit is not None:
             result[side] = fit.scale
 
+        # Register ONLY bare-arm skin islands for strictly-interior containment tucking against the fitted glove.
+        gt_side = t_g[g_indices]
+        for obj, bare_idx, bare_pts, bt, ba, bb in bare_arm_entries:
+            tuck_targets.append((obj, bare_idx, bare_pts, bt, ba, bb, u_np, v_np, gt_side, post_a_g, post_b_g, center))
+
     if mesh_modified:
         mesh.update()
-    tucked = _apply_glove_tuck(armature, body_meshes, tuck_sides)
+    tucked = _apply_glove_tuck(armature, tuck_targets)
     if tucked:
         result["tucked_verts"] = tucked
     return result

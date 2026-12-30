@@ -19,6 +19,7 @@ import re
 import struct
 import tempfile
 import urllib.parse
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +30,8 @@ from .converter import Converter
 
 DEFINDEX_VERSION = 1
 PRESET_VERSION = 1
+SHARE_CODE_PREFIX = "CS2L1:"
+SHARE_CODE_MAX_BYTES = 65536  # 64 KB decompressed cap (anti-zip-bomb guard)
 MAX_STICKERS = 5
 MAX_ANCHOR_SLOT = 7  # StickerMarkup indices on legacy/5+ slot models reach 7 (3-bit G2 slot)
 GEN_COMMANDS = ("gen", "g", "s", "gengl", "gl")
@@ -1813,3 +1816,105 @@ class PresetStore:
         tmp = proc.temp_name(self.path)
         tmp.write_text(json.dumps(data, indent=2), encoding="utf-8", newline="\n")
         proc.replace_file(tmp, self.path)
+
+
+# --------------------------------------------------------------------------- #
+# Shareable Community Loadout Codes (CS2L1:)
+# --------------------------------------------------------------------------- #
+
+_SHARE_B64_RE = re.compile(r"^[A-Za-z0-9_-]+\Z")
+
+
+def is_share_code(text: str) -> bool:
+    """True when `text` looks like a CS2 Rigs shareable loadout code (`CS2L1:...`)."""
+    if not isinstance(text, str):
+        return False
+    body = _clean(text)
+    if not body.startswith(SHARE_CODE_PREFIX):
+        return False
+    payload = re.sub(r"\s+", "", body[len(SHARE_CODE_PREFIX) :]).rstrip("=")
+    return bool(payload)
+
+
+def encode_share_code(preset: LoadoutPreset) -> str:
+    """Encode a full LoadoutPreset as a compact, shareable `CS2L1:...` code."""
+    if not isinstance(preset, LoadoutPreset):
+        raise LoadoutError("Expected a LoadoutPreset to encode.")
+    payload = {
+        "v": PRESET_VERSION,
+        "name": preset.name,
+        "data": preset.to_dict(),
+    }
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    if len(raw) > SHARE_CODE_MAX_BYTES:
+        raise LoadoutError(
+            f"Loadout preset is too large to encode as a share code ({len(raw)} bytes; limit is {SHARE_CODE_MAX_BYTES})."
+        )
+    compressed = zlib.compress(raw, level=9)
+    encoded = base64.urlsafe_b64encode(compressed).decode("ascii").rstrip("=")
+    return f"{SHARE_CODE_PREFIX}{encoded}"
+
+
+def decode_share_code(text: str) -> LoadoutPreset:
+    """Decode a `CS2L1:...` shareable loadout code back into a validated LoadoutPreset.
+
+    Tolerates surrounding whitespace, quotes, or line breaks, enforces a strict
+    64 KB decompressed size cap against zip bombs, and raises LoadoutError on any
+    malformed or corrupt input.
+    """
+    if not isinstance(text, str):
+        raise LoadoutError("Share code must be text.")
+    body = _clean(text)
+    if not body:
+        raise LoadoutError("Paste a CS2L1: loadout share code first.")
+    if not body.startswith(SHARE_CODE_PREFIX):
+        raise LoadoutError(f"Unsupported loadout share code prefix; expected '{SHARE_CODE_PREFIX}'.")
+
+    b64_part = re.sub(r"\s+", "", body[len(SHARE_CODE_PREFIX) :]).rstrip("=")
+    if not b64_part or not _SHARE_B64_RE.match(b64_part):
+        raise LoadoutError("Loadout share code contains invalid characters.")
+    if len(b64_part) > SHARE_CODE_MAX_BYTES * 2:
+        raise LoadoutError("Loadout share code is too large.")
+
+    padded = b64_part + "=" * (-len(b64_part) % 4)
+    try:
+        compressed = base64.urlsafe_b64decode(padded.encode("ascii"))
+    except Exception:
+        raise LoadoutError("Loadout share code could not be base64-decoded.") from None
+
+    try:
+        decompressor = zlib.decompressobj()
+        raw = decompressor.decompress(compressed, SHARE_CODE_MAX_BYTES + 1)
+        if len(raw) > SHARE_CODE_MAX_BYTES or decompressor.unconsumed_tail:
+            raise LoadoutError("Loadout share code exceeds the 64 KB safety limit.")
+        tail = decompressor.flush(SHARE_CODE_MAX_BYTES + 1 - len(raw))
+        raw += tail
+        if len(raw) > SHARE_CODE_MAX_BYTES or not decompressor.eof or decompressor.unconsumed_tail:
+            raise LoadoutError("Loadout share code is incomplete or exceeds the 64 KB safety limit.")
+    except LoadoutError:
+        raise
+    except zlib.error:
+        raise LoadoutError("Loadout share code is corrupted or truncated.") from None
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise LoadoutError("Loadout share code did not decode to valid JSON.") from None
+
+    if not isinstance(parsed, dict):
+        raise LoadoutError("Loadout share code payload must be a JSON object.")
+
+    version = parsed.get("v", PRESET_VERSION)
+    if version != PRESET_VERSION:
+        raise LoadoutError(f"Unsupported loadout share code version {version!r}.")
+
+    data = parsed.get("data") if isinstance(parsed.get("data"), dict) else parsed
+    raw_name = parsed.get("name")
+    name = str(raw_name).strip() if isinstance(raw_name, str) and raw_name.strip() else "Shared Loadout"
+
+    try:
+        return LoadoutPreset.from_dict(name, data)
+    except LoadoutError:
+        raise
+    except (TypeError, ValueError, KeyError) as exc:
+        raise LoadoutError(f"Loadout share code has invalid fields: {exc}") from None

@@ -13,7 +13,7 @@ from pathlib import Path
 import bpy
 
 from .core import log as log_mod
-from .core import maplib, maplightmaps, maplights, mapshaders, proc
+from .core import maplib, maplightmaps, maplights, mapshaders, proc, vpk
 from .core.catalog import GameMap
 from .core.maplive import ENV_ONLY_PROP
 from .core.converter import failure_message
@@ -21,6 +21,7 @@ from .map_build import (
     MAP_NAME_PROP,
     PROBE_INDEX_PROP,
     PROBE_WORLDS_PROP,
+    SKY_EXPOSURE_EV_PROP,
     SKY_WORLD_PROP,
     WORLD_KIND_PROP,
 )
@@ -128,16 +129,43 @@ def _remove_old_exports(folder: Path) -> None:
             old.unlink(missing_ok=True)
 
 
-def _write_extras(session: Session, game_map: GameMap, export_dir: Path, res_8k: bool = False) -> Path | None:
+def _resolve_map_package(game_map: GameMap, work_dir: Path) -> Path:
+    """Resolve a map's VPK package, unpacking nested `maps/<name>.vpk` from Workshop addons if needed."""
+    pkg = Path(game_map.package)
+    if game_map.source != "workshop" or not pkg.is_file():
+        return pkg
+    nested = f"maps/{game_map.name}.vpk"
+    try:
+        if vpk.is_vpk(pkg):
+            entries = vpk.list_entries(pkg, path_filter="maps/")
+            if any(e.path.replace("\\", "/").lower() == nested.lower() for e in entries):
+                out_pkg = Path(work_dir) / f"{game_map.name}.vpk"
+                out_pkg.parent.mkdir(parents=True, exist_ok=True)
+                out_pkg.write_bytes(vpk.read_bytes(pkg, nested))
+                return out_pkg
+    except (vpk.VpkError, OSError):
+        pass
+    return pkg
+
+
+def _write_extras(
+    session: Session,
+    game_map: GameMap,
+    export_dir: Path,
+    res_8k: bool = False,
+    *,
+    resolved_package: Path | None = None,
+) -> Path | None:
     """Read the map's sky, lights and baked lightmap next to the geometry, for map_build.py.
 
     A map without an entity lump, or whose sky or lightmap cannot be exported,
     still builds: it just keeps the glTF sun, the fallback sky and no lightmaps.
     """
+    pkg = resolved_package if resolved_package is not None else Path(game_map.package)
     try:
         extras = maplights.extract(
             session.converter,
-            Path(game_map.package),
+            pkg,
             Path(session.install.main_package),
             game_map.name,
             export_dir / "sky",
@@ -179,12 +207,13 @@ def build_library(
     shutil.rmtree(export_dir, ignore_errors=True)
     partial = folder / f"{game_map.name}.{os.getpid()}.new.blend"
     partial.unlink(missing_ok=True)
+    resolved_pkg = _resolve_map_package(game_map, export_dir)
     try:
-        glb = session.converter.export(Path(game_map.package), game_map.world_path, export_dir)
+        glb = session.converter.export(resolved_pkg, game_map.world_path, export_dir)
     except Exception:
         shutil.rmtree(export_dir, ignore_errors=True)
         raise
-    extras_path = _write_extras(session, game_map, export_dir, res_8k=res_8k)
+    extras_path = _write_extras(session, game_map, export_dir, res_8k=res_8k, resolved_package=resolved_pkg)
     command = [blender, "--background", "--factory-startup", "--python", str(BUILD_SCRIPT), "--", str(glb), str(partial), game_map.name]
     if extras_path is not None:
         command.append(str(extras_path))
@@ -767,6 +796,26 @@ def _is_factory_default_world(world: bpy.types.World) -> bool:
     return abs(col[0] - 0.050876) < 0.01 and abs(col[1] - 0.050876) < 0.01 and abs(col[2] - 0.050876) < 0.01
 
 
+def _apply_sky_exposure(
+    scene: bpy.types.Scene,
+    world: bpy.types.World | None,
+    collection: bpy.types.Collection | None,
+) -> None:
+    """Apply the map's calibrated exposure EV offset when the scene uses default/auto exposure."""
+    ev = 0.0
+    if world is not None and SKY_EXPOSURE_EV_PROP in world.keys():
+        ev = float(world[SKY_EXPOSURE_EV_PROP])
+    elif collection is not None and SKY_EXPOSURE_EV_PROP in collection.keys():
+        ev = float(collection[SKY_EXPOSURE_EV_PROP])
+    current = float(scene.view_settings.exposure)
+    if abs(current) < 1e-4 or bool(scene.get("cs2rig_auto_exposure")):
+        scene.view_settings.exposure = ev
+        if abs(ev) >= 1e-4:
+            scene["cs2rig_auto_exposure"] = True
+        elif "cs2rig_auto_exposure" in scene.keys():
+            del scene["cs2rig_auto_exposure"]
+
+
 def add_sky(
     scene: bpy.types.Scene,
     name: str = "",
@@ -791,6 +840,7 @@ def add_sky(
         world = _plain_world()
     scene.world = world
     if use_map and collection is not None and name and world is not None and world.get(MAP_NAME_PROP) == name:
+        _apply_sky_exposure(scene, world, collection)
         from . import maplive as maplive_mod
 
         maplive_mod.initialize(scene, name, collection)
@@ -814,6 +864,7 @@ def apply_map_sky(
     if world is None:
         return False
     scene.world = world
+    _apply_sky_exposure(scene, world, collection)
     show_map_lights(collection, True)
     maplive_mod.initialize(scene, name, collection)
     return True

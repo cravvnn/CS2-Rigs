@@ -15,10 +15,13 @@ SHADER_STATS_PROP = "cs2rig_shader_stats"
 SNOW_GLINT_GROUP_NAME = "CS2_Map_SnowGlint"
 GLASS_GROUP_NAME = "CS2_Map_Glass"
 WATER_GROUP_NAME = "CS2_Map_Water"
+LAYER_BLEND_GROUP_NAME = "CS2_Map_LayerBlend"
 TINT_NODE_NAME = "CS2_Map_Tint"
 NORMALS_CLEANED_PROP = "cs2rig_normals_cleaned"
+BLEND_ATTR_NAME = "_TEXCOORD_4"
 
-_MAX_VMAT_CANDIDATES = 192
+_MAX_VMAT_CANDIDATES = 256
+_MAX_BLEND_TEXTURES = 64
 _BATCH_ARG_LIMIT = 3600
 
 _NUMBER = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
@@ -97,6 +100,12 @@ _GLASS_EXCLUDES = frozenset(
         "_van",
         "bus_",
         "train",
+        "trike",
+        "apartment_window",
+        "windows_glass",
+        "windowkit",
+        "parallax",
+        "shutter",
     )
 )
 
@@ -231,7 +240,7 @@ class MapMaterialShader:
 
     name: str
     shader: str
-    kind: str  # "snow" | "glass" | "water" | "tint" | "standard"
+    kind: str  # "snow" | "glass" | "water" | "tint" | "blend" | "opaque_window" | "standard"
     snow_glint: float = 0.0
     glass_tint: tuple[float, float, float] = (0.94, 0.97, 0.99)
     glass_transmission: float = 0.90
@@ -245,9 +254,16 @@ class MapMaterialShader:
     color_tint: tuple[float, float, float] | None = None
     uv2_detail_blend: float = 0.0
     uv2_detail_scale: tuple[float, float] = (4.0, 4.0)
+    blend_color2: str = ""
+    blend_normal2: str = ""
+    blend_color2_file: str = ""
+    blend_normal2_file: str = ""
+    blend_scale2: tuple[float, float] = (1.0, 1.0)
+    blend_tint2: tuple[float, float, float] | None = None
+    emissive_clamp: float | None = None
 
     def as_dict(self) -> dict:
-        return {
+        data = {
             "name": self.name,
             "shader": self.shader,
             "kind": self.kind,
@@ -265,6 +281,21 @@ class MapMaterialShader:
             "uv2_detail_blend": float(self.uv2_detail_blend),
             "uv2_detail_scale": [float(v) for v in self.uv2_detail_scale],
         }
+        if self.blend_color2:
+            data["blend_color2"] = self.blend_color2
+        if self.blend_normal2:
+            data["blend_normal2"] = self.blend_normal2
+        if self.blend_color2_file:
+            data["blend_color2_file"] = self.blend_color2_file
+        if self.blend_normal2_file:
+            data["blend_normal2_file"] = self.blend_normal2_file
+        if self.blend_scale2 != (1.0, 1.0):
+            data["blend_scale2"] = [float(v) for v in self.blend_scale2]
+        if self.blend_tint2 is not None:
+            data["blend_tint2"] = [float(c) for c in self.blend_tint2]
+        if self.emissive_clamp is not None:
+            data["emissive_clamp"] = float(self.emissive_clamp)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> MapMaterialShader | None:
@@ -272,13 +303,19 @@ class MapMaterialShader:
             return None
         name = str(data.get("name") or "").strip()
         kind = str(data.get("kind") or "").strip().lower()
-        if not name or kind not in ("snow", "glass", "water", "tint", "standard"):
+        if not name or kind not in ("snow", "glass", "water", "tint", "blend", "opaque_window", "standard"):
             return None
         shader = str(data.get("shader") or "inferred")
         raw_tint = data.get("color_tint")
         color_tint = _rgb_tuple(raw_tint, None) if raw_tint is not None else None
         raw_scale = data.get("uv2_detail_scale")
         scale = _vec2_tuple(raw_scale, (4.0, 4.0))
+        raw_bscale = data.get("blend_scale2")
+        blend_scale2 = _vec2_tuple(raw_bscale, (1.0, 1.0)) if raw_bscale is not None else (1.0, 1.0)
+        raw_btint = data.get("blend_tint2")
+        blend_tint2 = _rgb_tuple(raw_btint, None) if raw_btint is not None else None
+        raw_em = data.get("emissive_clamp")
+        emissive_clamp = _clamp(float(raw_em), 0.0, 10.0) if raw_em is not None else None
         return cls(
             name=name,
             shader=shader,
@@ -296,6 +333,13 @@ class MapMaterialShader:
             color_tint=color_tint,
             uv2_detail_blend=_clamp(float(data.get("uv2_detail_blend", 0.0)), 0.0, 1.0),
             uv2_detail_scale=scale,
+            blend_color2=str(data.get("blend_color2") or ""),
+            blend_normal2=str(data.get("blend_normal2") or ""),
+            blend_color2_file=str(data.get("blend_color2_file") or ""),
+            blend_normal2_file=str(data.get("blend_normal2_file") or ""),
+            blend_scale2=blend_scale2,
+            blend_tint2=blend_tint2,
+            emissive_clamp=emissive_clamp,
         )
 
 
@@ -367,13 +411,26 @@ def _data_block(text: str) -> str:
     return body[start:] if start >= 0 else body
 
 
-def _extract_kv3_params(text: str) -> tuple[str, dict[str, int], dict[str, float], dict[str, list[float]]]:
-    """Extract shader name and int/float/vector parameter dicts from a compiled VMAT dump."""
+def _clean_resource_path(raw) -> str:
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip().removeprefix("resource_name:").removeprefix("resource:").strip().strip('"')
+    text = text.replace("\\", "/")
+    if not text or "/default/default_" in text.lower():
+        return ""
+    return text
+
+
+def _extract_kv3_params(
+    text: str,
+) -> tuple[str, dict[str, int], dict[str, float], dict[str, list[float]], dict[str, str]]:
+    """Extract shader name and int/float/vector/texture parameter dicts from a compiled VMAT dump."""
     body = _data_block(text)
     shader = ""
     int_params: dict[str, int] = {}
     float_params: dict[str, float] = {}
     vec_params: dict[str, list[float]] = {}
+    tex_params: dict[str, str] = {}
 
     try:
         parsed = finish.parse_kv3(body)
@@ -408,7 +465,13 @@ def _extract_kv3_params(text: str) -> tuple[str, dict[str, int], dict[str, float
                 nums = _floats(raw_v)
                 if nums:
                     vec_params[entry["m_name"]] = nums
-        return shader, int_params, float_params, vec_params
+        for entry in parsed.get("m_textureParams") or ():
+            if isinstance(entry, dict) and isinstance(entry.get("m_name"), str):
+                raw_p = entry.get("m_pValue", entry.get("m_value"))
+                cleaned = _clean_resource_path(raw_p)
+                if cleaned:
+                    tex_params[entry["m_name"]] = cleaned
+        return shader, int_params, float_params, vec_params, tex_params
 
     # Fallback regex extraction for partial or exotic KV3 blocks.
     m_shader = _SHADER_NAME_RE.search(body)
@@ -430,7 +493,7 @@ def _extract_kv3_params(text: str) -> tuple[str, dict[str, int], dict[str, float
             nums = _floats(raw)
             if nums:
                 vec_params[key] = nums
-    return shader, int_params, float_params, vec_params
+    return shader, int_params, float_params, vec_params, tex_params
 
 
 def _is_nonwhite_tint(rgb: tuple[float, float, float] | None) -> bool:
@@ -480,7 +543,7 @@ def parse_vmat_shader(name: str, vmat_text: str) -> MapMaterialShader | None:
     """Parse a compiled CS2 VMAT DATA block into a MapMaterialShader, or None if standard."""
     if not vmat_text or not name:
         return None
-    shader, int_params, float_params, vec_params = _extract_kv3_params(vmat_text)
+    shader, int_params, float_params, vec_params, tex_params = _extract_kv3_params(vmat_text)
     shader_low = shader.lower()
     stem = normalize_material_name(name)
     color_tint, uv2_blend, uv2_scale = _extract_tint_and_uv2(int_params, float_params, vec_params)
@@ -507,6 +570,12 @@ def parse_vmat_shader(name: str, vmat_text: str) -> MapMaterialShader | None:
             transmission = float(vec_params["g_flTranslucencyRemap"][1])
         elif "g_flTranslucencyRemap" in float_params:
             transmission = float_params["g_flTranslucencyRemap"]
+        # When CS2 authors a translucency remap up to 1.0 (e.g. inferno_glass_01 has
+        # GlassMaskTransmission=0.342 with g_flTranslucencyRemap=[0.3, 1.0]), keep clear
+        # architectural transmission so windows never turn opaque white.
+        remap = vec_params.get("g_flTranslucencyRemap") or vec_params.get("g_vTranslucencyRemap")
+        if remap and len(remap) >= 2 and float(remap[1]) >= 0.85 and transmission < 0.72:
+            transmission = 0.82
         roughness = float_params.get("g_flRoughness", float_params.get("GlassRoughness", 0.04))
         ior = float_params.get("g_flIOR", float_params.get("g_flIndexOfRefraction", 1.52))
         no_shadow = bool(int_params.get("F_DO_NOT_CAST_SHADOWS", 1))
@@ -520,6 +589,33 @@ def parse_vmat_shader(name: str, vmat_text: str) -> MapMaterialShader | None:
             glass_ior=_clamp(ior, 1.05, 2.0),
             glass_no_shadow=no_shadow,
             color_tint=color_tint,
+        )
+
+    # 1b. Parallax / opaque painted fake-interior windows (NOT transparent csgo_glass.vfx!)
+    if "parallax" in shader_low and shader_low.endswith(".vfx"):
+        em_level = max(
+            float_params.get("g_flLayer1EmissiveLevel", 0.0),
+            float_params.get("g_flLayer2EmissiveLevel", 0.0),
+        )
+        return MapMaterialShader(
+            name=stem,
+            shader=shader,
+            kind="opaque_window",
+            color_tint=color_tint,
+            emissive_clamp=0.35 if em_level > 0.5 else None,
+        )
+    if (
+        ("window" in stem or "glass" in stem)
+        and "stained" not in stem
+        and int_params.get("F_SELF_ILLUM", 0) == 1
+        and float_params.get("g_flSelfIllumBrightness", 0.0) >= 1.5
+    ):
+        return MapMaterialShader(
+            name=stem,
+            shader=shader or "csgo_complex.vfx",
+            kind="opaque_window",
+            color_tint=color_tint,
+            emissive_clamp=0.35,
         )
 
     # 2. Water (`csgo_water_fancy.vfx`, `csgo_water.vfx`, etc.)
@@ -563,7 +659,34 @@ def parse_vmat_shader(name: str, vmat_text: str) -> MapMaterialShader | None:
             uv2_detail_scale=uv2_scale,
         )
 
-    # 4. Non-white ColorTint or UV2 detail modulation
+    # 4. Multi-layer vertex-blended walls/ground (`csgo_environment_blend.vfx`)
+    if shader_low == "csgo_environment_blend.vfx" or (shader_low.endswith(".vfx") and "environment_blend" in shader_low):
+        color2 = tex_params.get("g_tColor2") or tex_params.get("g_tColorB") or ""
+        normal2 = tex_params.get("g_tNormal2") or tex_params.get("g_tNormalB") or ""
+        if color2:
+            scale2 = _vec2_tuple(
+                vec_params.get("g_vTexCoordScale2") or vec_params.get("g_vTexCoordScaleB"),
+                (1.0, 1.0),
+            )
+            tint2_raw = _rgb_tuple(
+                vec_params.get("g_vTextureColorTint2") or vec_params.get("g_vColorTint2"),
+                None,
+            )
+            tint2 = tint2_raw if _is_nonwhite_tint(tint2_raw) else None
+            return MapMaterialShader(
+                name=stem,
+                shader=shader or "csgo_environment_blend.vfx",
+                kind="blend",
+                color_tint=color_tint,
+                uv2_detail_blend=uv2_blend,
+                uv2_detail_scale=uv2_scale,
+                blend_color2=color2,
+                blend_normal2=normal2,
+                blend_scale2=scale2,
+                blend_tint2=tint2,
+            )
+
+    # 5. Non-white ColorTint or UV2 detail modulation
     if color_tint is not None or uv2_blend > 0.01:
         return MapMaterialShader(
             name=stem,
@@ -634,7 +757,7 @@ def _map_folder_hints(map_package: Path | None) -> tuple[str, ...]:
 
 def _path_matches_map(low_path: str, hints: tuple[str, ...]) -> bool:
     for hint in hints:
-        if f"/{hint}/" in low_path or f"materials/{hint}" in low_path:
+        if f"/{hint}/" in low_path or f"materials/{hint}" in low_path or f"models/{hint}" in low_path:
             return True
     return False
 
@@ -647,6 +770,7 @@ def _select_candidate_vmats(
 ) -> list[str]:
     hints = (map_hints,) if isinstance(map_hints, str) and map_hints else (tuple(map_hints) if not isinstance(map_hints, str) else ())
     tier1_map_special: list[str] = []
+    tier1b_map_blend_or_window: list[str] = []
     tier2_global_special: list[str] = []
     tier3_map_general: list[str] = []
     seen: set[str] = set()
@@ -668,11 +792,15 @@ def _select_candidate_vmats(
             continue
         in_map = _path_matches_map(low, hints) if hints else False
         is_special = classify_material_name(stem) is not None
-        if not in_map and not is_special:
+        is_blend_or_win = ("blend" in stem or "window" in stem) and in_map
+        is_shared_window = "window_opaque_" in stem or "windows_glass_" in stem
+        if not in_map and not is_special and not is_shared_window:
             continue
         seen.add(stem)
         if in_map and is_special:
             tier1_map_special.append(rel)
+        elif is_blend_or_win or is_shared_window:
+            tier1b_map_blend_or_window.append(rel)
         elif is_special:
             tier2_global_special.append(rel)
         else:
@@ -680,7 +808,11 @@ def _select_candidate_vmats(
     ordered = list(tier1_map_special[:limit])
     remaining = limit - len(ordered)
     if remaining > 0:
-        map_gen_cap = min(len(tier3_map_general), max(64, remaining // 2))
+        blend_cap = min(len(tier1b_map_blend_or_window), max(96, remaining // 2))
+        ordered.extend(tier1b_map_blend_or_window[:blend_cap])
+        remaining = limit - len(ordered)
+    if remaining > 0:
+        map_gen_cap = min(len(tier3_map_general), max(48, remaining // 2))
         ordered.extend(tier3_map_general[:map_gen_cap])
         remaining = limit - len(ordered)
         if remaining > 0:
@@ -742,11 +874,107 @@ def _dump_vmat_batch(converter: Converter, package: Path, paths: list[str]) -> l
     return results
 
 
+def _export_blend_textures(
+    converter: Converter,
+    packages: list[Path],
+    shaders: dict[str, dict],
+    blend_dir: Path,
+    *,
+    budget: int = _MAX_BLEND_TEXTURES,
+) -> None:
+    """Batch-export Layer 2 albedo & normal PNGs for `csgo_environment_blend.vfx` materials."""
+    if not shaders or not packages or budget <= 0:
+        return
+    # Collect unique Layer 2 textures: prioritize color maps first, then normal maps.
+    color_paths: list[str] = []
+    normal_paths: list[str] = []
+    seen: set[str] = set()
+    for spec_dict in shaders.values():
+        if spec_dict.get("kind") != "blend":
+            continue
+        c2 = str(spec_dict.get("blend_color2") or "").strip()
+        if c2:
+            compiled = c2 if c2.endswith("_c") else c2 + "_c"
+            if compiled not in seen:
+                seen.add(compiled)
+                color_paths.append(compiled)
+    for spec_dict in shaders.values():
+        if spec_dict.get("kind") != "blend":
+            continue
+        n2 = str(spec_dict.get("blend_normal2") or "").strip()
+        if n2:
+            compiled = n2 if n2.endswith("_c") else n2 + "_c"
+            if compiled not in seen:
+                seen.add(compiled)
+                normal_paths.append(compiled)
+
+    wanted = (color_paths + normal_paths)[:budget]
+    if not wanted:
+        return
+
+    exported: dict[str, Path] = {}
+    remaining = list(wanted)
+    out_root = Path(blend_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    for pkg in packages:
+        if not remaining:
+            break
+        try:
+            vtex_entries = {
+                e.path.replace("\\", "/").lower()
+                for e in vpk.list_entries(pkg, extensions="vtex_c")
+            }
+        except (vpk.VpkError, OSError):
+            continue
+        in_pkg = [p for p in remaining if p.lower() in vtex_entries]
+        if not in_pkg:
+            continue
+        if hasattr(converter, "export_textures_batch"):
+            try:
+                batch = converter.export_textures_batch(
+                    pkg,
+                    in_pkg,
+                    lambda _p: out_root,
+                    lambda _p: ".png",
+                    raw=False,
+                )
+                exported.update(batch)
+            except Exception:
+                pass
+        else:
+            for rel in in_pkg:
+                try:
+                    exported[rel] = converter.export_texture(pkg, rel, out_root, suffix=".png")
+                except Exception:
+                    continue
+        remaining = [p for p in remaining if p not in exported]
+
+    if not exported:
+        return
+
+    for spec_dict in shaders.values():
+        if spec_dict.get("kind") != "blend":
+            continue
+        c2 = str(spec_dict.get("blend_color2") or "").strip()
+        if c2:
+            key = c2 if c2.endswith("_c") else c2 + "_c"
+            if key in exported and Path(exported[key]).is_file():
+                spec_dict["blend_color2_file"] = str(exported[key])
+        n2 = str(spec_dict.get("blend_normal2") or "").strip()
+        if n2:
+            key = n2 if n2.endswith("_c") else n2 + "_c"
+            if key in exported and Path(exported[key]).is_file():
+                spec_dict["blend_normal2_file"] = str(exported[key])
+
+
 def extract_map_shaders(
     converter: Converter,
     main_package: Path,
     map_package: Path | None,
     material_names: Iterable[str] | None = None,
+    *,
+    blend_dir: Path | None = None,
 ) -> dict[str, dict]:
     """Scan VPKs for map-relevant VMATs and return `{stem_lower: spec.as_dict()}`."""
     wanted_stems: set[str] | None = None
@@ -766,7 +994,7 @@ def extract_map_shaders(
             packages.append(main_p)
 
     shaders: dict[str, dict] = {}
-    budget = _MAX_VMAT_CANDIDATES if wanted_stems is None else max(_MAX_VMAT_CANDIDATES, min(256, len(wanted_stems)))
+    budget = _MAX_VMAT_CANDIDATES if wanted_stems is None else max(_MAX_VMAT_CANDIDATES, min(320, len(wanted_stems)))
 
     for pkg in packages:
         if len(shaders) >= budget:
@@ -786,4 +1014,8 @@ def extract_map_shaders(
             spec = parse_vmat_shader(stem, block)
             if spec is not None:
                 shaders[stem] = spec.as_dict()
+
+    if blend_dir is not None and shaders:
+        _export_blend_textures(converter, packages, shaders, Path(blend_dir))
+
     return shaders

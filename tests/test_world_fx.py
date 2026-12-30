@@ -17,12 +17,10 @@ def test_core_world_fx_has_zero_bpy_imports():
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                assert not alias.name.startswith("bpy"), f"Forbidden import: {alias.name}"
-                assert not alias.name.startswith("mathutils"), f"Forbidden import: {alias.name}"
+                assert not alias.name.startswith(("bpy", "bmesh", "mathutils", "numpy")), f"Forbidden import: {alias.name}"
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
-            assert not mod.startswith("bpy"), f"Forbidden from-import: {mod}"
-            assert not mod.startswith("mathutils"), f"Forbidden from-import: {mod}"
+            assert not mod.startswith(("bpy", "bmesh", "mathutils", "numpy")), f"Forbidden from-import: {mod}"
 
 
 def test_utility_and_weather_catalogues_complete():
@@ -63,10 +61,12 @@ def test_utility_state_json_roundtrip_and_clamping():
         team_tint=wf.TEAM_TINT_CT,
         light_on=False,
         dissipate=True,
+        reactive_agents=False,
         seed=77,
     )
     restored = wf.UtilityFxState.from_json(st.to_json())
     assert restored == st
+    assert wf.default_utility_state("smoke_grenade").reactive_agents is True
 
     # Corrupt / out-of-range inputs clamp cleanly to valid defaults.
     clamped = wf.UtilityFxState.from_json(
@@ -117,10 +117,12 @@ def test_weather_state_json_roundtrip_and_clamping():
         anisotropy=0.5,
         splashes=True,
         auto_wetness=True,
+        affect_characters=False,
         seed=42,
     )
     restored = wf.WeatherState.from_json(st.to_json())
     assert restored == st
+    assert wf.default_weather_state("rain").affect_characters is True
 
     clamped = wf.WeatherState.from_json(
         {
@@ -258,6 +260,34 @@ def test_weather_math_helpers():
 
     st_snow = wf.default_weather_state("snow")
     assert wf.weather_wetness_for_state(st_snow) is None
+
+
+def test_weather_surface_targets_and_reactive_smoke_selection():
+    # Rain & heavy_storm drive char_rain; snow & blizzard drive char_snow; fog/embers -> (0, 0).
+    r_rain, s_rain = wf.weather_surface_targets(wf.default_weather_state("rain"))
+    r_storm, s_storm = wf.weather_surface_targets(wf.default_weather_state("heavy_storm"))
+    r_snow, s_snow = wf.weather_surface_targets(wf.default_weather_state("snow"))
+    r_blizz, s_blizz = wf.weather_surface_targets(wf.default_weather_state("blizzard"))
+    assert 0.5 < r_rain < r_storm <= 1.0 and s_rain == 0.0 and s_storm == 0.0
+    assert 0.5 < s_snow < s_blizz <= 1.0 and r_snow == 0.0 and r_blizz == 0.0
+    assert wf.weather_surface_targets(wf.default_weather_state("fog_volume")) == (0.0, 0.0)
+    assert wf.weather_surface_targets(wf.default_weather_state("embers")) == (0.0, 0.0)
+    assert wf.weather_surface_targets(wf.default_weather_state("rain", affect_characters=False)) == (0.0, 0.0)
+    assert wf.weather_surface_targets(wf.default_weather_state("snow", affect_characters=False)) == (0.0, 0.0)
+
+    # Reactive smoke agent selector: filters far agents, sorts by horizontal distance, caps at 4.
+    candidates = [
+        ("far_agent", (25.0, 0.0, 1.0), 0.9),
+        ("ag_mid", (2.1, 0.5, 1.0), 0.95),
+        ("ag_near", (0.3, -0.2, 1.0), 0.90),
+        ("ag_3", (-1.5, 1.2, 1.0), 0.85),
+        ("ag_4", (1.2, -1.8, 1.0), 0.92),
+        ("ag_5", (3.0, 2.5, 1.0), 0.90),
+    ]
+    picked = wf.select_smoke_reactive_agents((0.0, 0.0, 0.0), 3.4, candidates)
+    assert len(picked) == wf.MAX_SMOKE_REACTIVE_AGENTS == 4
+    assert picked[0][0] == "ag_near"
+    assert all(item[0] != "far_agent" for item in picked)
 
 
 def test_core_cache_vfx_assets_blend_pure_python(tmp_path):

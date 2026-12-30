@@ -29,6 +29,10 @@ class GameInstall:
     def maps_dir(self) -> Path:
         return self.content_dir / "maps"
 
+    @property
+    def workshop_dir(self) -> Path:
+        return self.root.parent.parent / "workshop" / "content" / CS2_APP_ID
+
     def version(self) -> str:
         """Game version used to key the cache, e.g. '1.41.9.6-2000942'."""
         info = read_steam_inf(self.content_dir / "steam.inf")

@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 import bpy
+import numpy as np
 from mathutils import Matrix, Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -23,10 +24,70 @@ from cs2_rigs.core import gloves as gloves_mod  # noqa: E402
 args = sys.argv[sys.argv.index("--") + 1:]
 out_dir = Path(args[0])
 wear = float(args[1]) if len(args) > 1 else 0.15
-agent_keys = args[2].split(",") if len(args) > 2 else ["ctm_sas/ctm_sas", "tm_balkan/tm_balkan_variantf"]
-kit_names = args[3].split(",") if len(args) > 3 else ["sporty_blue_pink", "slick_snakeskin_white", "glove_sport_flames_orange"]
+agent_keys = args[2].split(",") if len(args) > 2 else [
+    "ctm_sas/ctm_sas_variantg",
+    "tm_professional/tm_professional_varh",
+    "tm_professional/tm_professional_varf",
+]
+kit_names = args[3].split(",") if len(args) > 3 else ["sporty_slingshot", "slick_snakeskin_white", "glove_sport_flames_orange"]
 out_dir.mkdir(parents=True, exist_ok=True)
 SIZE = 512
+
+SLEEVED_FACTIONS = {"ctm_fbi", "ctm_gendarmerie", "ctm_sas", "ctm_swat", "tm_balkan"}
+SLEEVED_EXTRA = {"tm_professional/tm_professional_vari", "tm_professional/tm_professional_varj"}
+NATIVE_HAND_ATTACH_BONES = {"attachHand_L", "attachHand_R", "weapon_hand_L", "weapon_hand_R"}
+
+
+def verify_cuff_invariants(armature, glove_obj, agent_key: str) -> None:
+    """Assert bone-weight hygiene, sleeve protection, and watch/bracelet preservation."""
+    for v in glove_obj.data.vertices:
+        for g in v.groups:
+            if g.weight <= 1e-4:
+                continue
+            bn = glove_obj.vertex_groups[g.group].name
+            ok = (
+                gloves_mod.is_arm_hand_bone(bn, "L")
+                or gloves_mod.is_arm_hand_bone(bn, "R")
+                or bn in NATIVE_HAND_ATTACH_BONES
+            )
+            assert ok, f"{agent_key}: non-arm bone {bn!r} (w={g.weight:.3f}) written onto glove vertex {v.index}"
+    faction = agent_key.split("/")[0]
+    if faction in SLEEVED_FACTIONS or agent_key in SLEEVED_EXTRA:
+        for obj in armature.children_recursive:
+            if obj.type == "MESH" and obj.data and obj.data.shape_keys:
+                assert gloves.GLOVE_TUCK_KEY not in obj.data.shape_keys.key_blocks, (
+                    f"{agent_key}: sleeved agent mesh {obj.name} unexpectedly received {gloves.GLOVE_TUCK_KEY}"
+                )
+    elif agent_key.startswith("tm_professional/tm_professional_varf"):
+        body = next((o for o in armature.children_recursive if o.type == "MESH" and "thirdperson_body" in o.name), None)
+        if body is not None and body.data.shape_keys and gloves.GLOVE_TUCK_KEY in body.data.shape_keys.key_blocks:
+            basis = body.data.shape_keys.key_blocks["Basis"]
+            tuck = body.data.shape_keys.key_blocks[gloves.GLOVE_TUCK_KEY]
+            arm_inv = armature.matrix_world.inverted()
+            pts = gloves._mesh_coords_in_space(body.data, arm_inv @ body.matrix_world)
+            islands = gloves._mesh_islands(body.data)
+            for side in ("L", "R"):
+                frame = gloves._arm_frame(armature, side)
+                if frame is None:
+                    continue
+                elbow, axis, length, _u, _v = frame
+                elbow_np = np.asarray(elbow, dtype=np.float64)
+                axis_np = np.asarray(axis, dtype=np.float64)
+                sign = 1.0 if side == "L" else -1.0
+                for isl in islands:
+                    sm = pts[isl, 0] * sign >= 0.05
+                    if not sm.any():
+                        continue
+                    sidx = isl[sm]
+                    rel = pts[sidx] - elbow_np
+                    proj = rel @ axis_np
+                    t_vals = proj / length
+                    r_vals = np.linalg.norm(rel - proj[:, None] * axis_np[None, :], axis=1)
+                    if not ((t_vals >= 0.70) & (t_vals <= 1.25) & (r_vals <= 0.10)).any():
+                        continue
+                    if float(t_vals.min()) > gloves_mod.BARE_ARM_ISLAND_T_MIN:
+                        max_d = max((tuck.data[int(vi)].co - basis.data[int(vi)].co).length for vi in sidx)
+                        assert max_d < 1e-7, f"{agent_key} [{side}]: watch/bracelet deformed by {max_d * 1000:.3f} mm"
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 cs2_rigs.register()
@@ -108,6 +169,7 @@ for agent_key in agent_keys:
         shown = [o for o in gloves._glove_meshes(armature) if not o.hide_render]
         print(f"GLOVES applied {gloves_mod.label(kit)} ({name}) on {label} in {time.time() - started:.1f} s")
         assert len(shown) == 1 and stock.hide_render and gloves.worn_gloves(armature) == name
+        verify_cuff_invariants(armature, shown[0], agent_key)
         for other in armature.children_recursive:
             if other.type == "MESH" and other not in shown:
                 other.hide_render = True
@@ -116,6 +178,9 @@ for agent_key in agent_keys:
     assert bpy.ops.cs2rig.remove_gloves() == {"FINISHED"}
     assert not gloves.worn_gloves(armature) and not stock.hide_render and not stock.hide_get()
     assert not [o for o in bpy.data.objects if gloves.GLOVE_PROP in o.keys()]
+    for obj in armature.children_recursive:
+        if obj.type == "MESH" and obj.data and obj.data.shape_keys:
+            assert gloves.GLOVE_TUCK_KEY not in obj.data.shape_keys.key_blocks, f"{agent_key}: tuck key left behind"
     print(f"GLOVES removed on {label}")
     finished.append(armature)
 print("GLOVES OK")

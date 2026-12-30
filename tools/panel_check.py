@@ -407,7 +407,7 @@ LABELS = {
     cs2_rigs.CS2RIG_OT_remove_sticker: "Remove Sticker",
     cs2_rigs.CS2RIG_OT_clear_stickers: "Clear All",
     cs2_rigs.CS2RIG_OT_reset_sticker_transform: "Reset Placement",
-    cs2_rigs.CS2RIG_OT_apply_gen_code: "Apply !gen",
+    cs2_rigs.CS2RIG_OT_apply_gen_code: "Apply Link / !gen",
     cs2_rigs.CS2RIG_OT_copy_gen_code: "Copy !gen",
     cs2_rigs.CS2RIG_OT_save_preset: "Save",
     cs2_rigs.CS2RIG_OT_load_preset: "Load",
@@ -478,7 +478,7 @@ PROPERTY_NAMES = {
     "cs2rig_sticker_offset_y": "Offset Y",
     "cs2rig_sticker_scale": "Scale",
     "cs2rig_sticker_rotation": "Rotation",
-    "cs2rig_gen_code": "!gen Code",
+    "cs2rig_gen_code": "Inspect Link / !gen",
     "cs2rig_preset": "Preset",
     "cs2rig_preset_name": "Preset Name",
     "cs2rig_charm": "Charm",
@@ -1319,6 +1319,7 @@ expected_tab_sections = {
     ui_layout.TAB_WORLD: ["Map", "Props"],
 }
 quick_browser_ops = {
+    "cs2rig.browse_assets",
     "cs2rig.browse_clips",
     "cs2rig.browse_combat_vfx",
     "cs2rig.browse_world_props",
@@ -1395,7 +1396,17 @@ finally:
 registered_wm_props = sorted(
     name for name in bpy.types.WindowManager.bl_rna.properties.keys() if name.startswith("cs2rig_")
 )
-assert {"cs2rig_ui_tab", "cs2rig_ui_all", "cs2rig_ui_tools", "cs2rig_lamp_scale"} <= set(registered_wm_props)
+assert {
+    "cs2rig_ui_tab",
+    "cs2rig_ui_all",
+    "cs2rig_ui_tools",
+    "cs2rig_lamp_scale",
+    "cs2rig_map_source",
+    "cs2rig_util_reactive_agents",
+    "cs2rig_weather_affect_chars",
+    "cs2rig_char_rain",
+    "cs2rig_char_snow",
+} <= set(registered_wm_props)
 cs2_rigs.unregister()
 leaked_wm_props = sorted(
     name for name in bpy.types.WindowManager.bl_rna.properties.keys() if name.startswith("cs2rig_")

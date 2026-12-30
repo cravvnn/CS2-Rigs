@@ -35,6 +35,9 @@ else:
 
 MAP_NAME_PROP = "cs2rig_map"
 SKY_WORLD_PROP = "cs2rig_sky_world"
+SKY_EXPOSURE_EV_PROP = "cs2rig_sky_exposure_ev"
+SKY_DIFFUSE_SCALE_PROP = "cs2rig_sky_diffuse_scale"
+SKY_INDIRECT_NODE_NAME = "CS2 Sky Indirect Scale"
 PROBE_WORLDS_PROP = "cs2rig_probe_worlds"
 WORLD_KIND_PROP = "cs2rig_world_kind"
 PROBE_INDEX_PROP = "cs2rig_probe_index"
@@ -49,6 +52,8 @@ SHADER_STATS_PROP = mapshaders.SHADER_STATS_PROP
 SNOW_GLINT_GROUP_NAME = mapshaders.SNOW_GLINT_GROUP_NAME
 GLASS_GROUP_NAME = mapshaders.GLASS_GROUP_NAME
 WATER_GROUP_NAME = mapshaders.WATER_GROUP_NAME
+LAYER_BLEND_GROUP_NAME = mapshaders.LAYER_BLEND_GROUP_NAME
+BLEND_ATTR_NAME = mapshaders.BLEND_ATTR_NAME
 TINT_NODE_NAME = mapshaders.TINT_NODE_NAME
 NORMALS_CLEANED_PROP = mapshaders.NORMALS_CLEANED_PROP
 MAP_SHADER_KIND_PROP = "cs2rig_shader_kind"
@@ -345,12 +350,23 @@ def build(glb: Path, out: Path, name: str, extras_path: Path | None = None) -> d
     for obj in groups[OVERLAYS].objects if OVERLAYS in groups else ():
         obj.visible_shadow = False
 
+    sun_energy = 0.0
     if extras is not None and extras.get("lights"):
         counts[LIGHTS] = _add_lights(group_for(LIGHTS), extras["lights"])
+        sun_energy = max(
+            (float(light.get("energy") or 0.0) for light in extras["lights"] if light.get("kind") == "sun"),
+            default=0.0,
+        )
 
-    world = _add_sky_world(extras.get("sky") if extras is not None else None, name)
+    world = _add_sky_world(
+        extras.get("sky") if extras is not None else None,
+        name,
+        sun_energy=sun_energy,
+        exposure_info=extras.get("exposure") if extras is not None else None,
+    )
     if world is not None:
         top[SKY_WORLD_PROP] = world.name
+        top[SKY_EXPOSURE_EV_PROP] = float(world.get(SKY_EXPOSURE_EV_PROP, 0.0))
     probe_worlds = _add_probe_worlds(extras.get("probes") if extras is not None else None, name)
     if probe_worlds:
         top[PROBE_WORLDS_PROP] = json.dumps(probe_worlds, separators=(",", ":"))
@@ -1756,12 +1772,95 @@ def _load_equirect(path: Path, image_name: str) -> bpy.types.Image | None:
     return image
 
 
+def _sky_exr_mean_luminance(image: bpy.types.Image) -> float:
+    """Fast strided Rec.709 mean luminance of a loaded HDR sky image."""
+    try:
+        width, height = int(image.size[0]), int(image.size[1])
+        if width <= 0 or height <= 0:
+            return 1.0
+        buf = np.empty(width * height * 4, dtype=np.float32)
+        image.pixels.foreach_get(buf)
+        step = max(1, (width * height) // 65536)
+        rgb = buf.reshape(-1, 4)[::step, :3]
+        lum = 0.2126 * rgb[:, 0] + 0.7152 * rgb[:, 1] + 0.0722 * rgb[:, 2]
+        valid = lum[np.isfinite(lum) & (lum >= 0.0)]
+        if valid.size == 0:
+            return 1.0
+        return float(valid.mean())
+    except Exception:
+        return 1.0
+
+
+def _inject_sky_indirect_split(
+    world: bpy.types.World,
+    diffuse_scale: float,
+    glossy_scale: float,
+) -> bool:
+    """Split Camera vs Glossy vs Diffuse sky intensity so EEVEE never washes out shadows/interiors.
+
+    Keeps the single Background node and its Strength socket intact so `maplive.py`,
+    `CS2 Lightmap Sky Base`, and `CS2 Lightmap Sky Strength` stay 100% compatible.
+    """
+    tree = world.node_tree
+    if tree is None:
+        return False
+    if tree.nodes.get(SKY_INDIRECT_NODE_NAME) is not None:
+        return False
+    background = next((n for n in tree.nodes if n.type == "BACKGROUND"), None)
+    if background is None:
+        return False
+    color_in = background.inputs.get("Color")
+    if color_in is None or not color_in.is_linked:
+        return False
+
+    nodes = tree.nodes
+    links = tree.links
+    upstream = color_in.links[0].from_socket
+    links.remove(color_in.links[0])
+
+    light_path = nodes.new("ShaderNodeLightPath")
+    light_path.name = "CS2 Sky Light Path"
+    light_path.location = (background.location.x - 620.0, background.location.y - 260.0)
+
+    indirect_mix = nodes.new("ShaderNodeMix")
+    indirect_mix.name = "CS2 Sky Indirect Mix"
+    indirect_mix.data_type = "FLOAT"
+    indirect_mix.clamp_factor = True
+    indirect_mix.location = (background.location.x - 420.0, background.location.y - 260.0)
+    links.new(_output(light_path, "Is Glossy Ray"), _mix_socket(indirect_mix.inputs, "Factor_Float"))
+    _mix_socket(indirect_mix.inputs, "A_Float").default_value = float(diffuse_scale)
+    _mix_socket(indirect_mix.inputs, "B_Float").default_value = float(glossy_scale)
+
+    ray_scale = nodes.new("ShaderNodeMix")
+    ray_scale.name = "CS2 Sky Ray Scale"
+    ray_scale.data_type = "FLOAT"
+    ray_scale.clamp_factor = True
+    ray_scale.location = (background.location.x - 240.0, background.location.y - 220.0)
+    links.new(_output(light_path, "Is Camera Ray"), _mix_socket(ray_scale.inputs, "Factor_Float"))
+    links.new(_mix_socket(indirect_mix.outputs, "Result_Float"), _mix_socket(ray_scale.inputs, "A_Float"))
+    _mix_socket(ray_scale.inputs, "B_Float").default_value = 1.0
+
+    scale_node = nodes.new("ShaderNodeVectorMath")
+    scale_node.name = SKY_INDIRECT_NODE_NAME
+    scale_node.label = SKY_INDIRECT_NODE_NAME
+    scale_node.operation = "SCALE"
+    scale_node.location = (background.location.x - 120.0, background.location.y)
+    links.new(upstream, scale_node.inputs[0])
+    links.new(_mix_socket(ray_scale.outputs, "Result_Float"), scale_node.inputs["Scale"])
+    links.new(scale_node.outputs["Vector"], color_in)
+    world[SKY_DIFFUSE_SCALE_PROP] = float(diffuse_scale)
+    return True
+
+
 def _environment_world(
     world: bpy.types.World,
     image: bpy.types.Image,
     rotation: float,
     strength: float,
     tint: tuple[float, float, float] | None = None,
+    *,
+    diffuse_scale: float | None = None,
+    glossy_scale: float | None = None,
 ) -> None:
     """Point a world at an equirectangular image, turned to Blender's u = 0.5 at +X."""
     nodes = world.node_tree.nodes
@@ -1792,14 +1891,31 @@ def _environment_world(
         links.new(environment.outputs["Color"], background.inputs["Color"])
     links.new(background.outputs["Background"], output.inputs["Surface"])
 
+    if diffuse_scale is not None and diffuse_scale < 0.999:
+        g_scale = float(glossy_scale) if glossy_scale is not None else max(float(diffuse_scale), 0.65)
+        _inject_sky_indirect_split(world, float(diffuse_scale), g_scale)
 
-def _add_sky_world(sky: dict | None, name: str) -> bpy.types.World | None:
+
+def _add_sky_world(
+    sky: dict | None,
+    name: str,
+    *,
+    sun_energy: float = 0.0,
+    exposure_info: dict | None = None,
+) -> bpy.types.World | None:
     """Build and pack the map's real sky, or return None when it has none."""
     if not sky or not sky.get("file"):
         return None
     image = _load_equirect(Path(str(sky["file"])), f"CS2 Sky {name}")
     if image is None:
         return None
+
+    strength = float(sky.get("strength") or 1.0)
+    mean_lum = _sky_exr_mean_luminance(image)
+    eff_mean = mean_lum * max(0.01, strength)
+    diffuse_scale = maplights.calibrate_sky_diffuse_scale(eff_mean)
+    glossy_scale = max(diffuse_scale, maplights.calibrate_sky_glossy_scale(eff_mean))
+    exposure_ev = maplights.calibrate_sky_exposure_ev(eff_mean, sun_energy, exposure_info)
 
     world = bpy.data.worlds.new(f"CS2 Sky {name}")
     world.use_fake_user = True  # the library must keep it without a scene using it
@@ -1808,13 +1924,17 @@ def _add_sky_world(sky: dict | None, name: str) -> bpy.types.World | None:
     world["cs2rig_sky_material"] = str(sky.get("material") or "")
     world["cs2rig_sky_texture"] = str(sky.get("texture") or "")
     world["cs2rig_sky_rotation"] = float(sky.get("rotation") or 0.0)
-    world["cs2rig_sky_strength"] = float(sky.get("strength") or 0.0)
+    world["cs2rig_sky_strength"] = strength
+    world[SKY_EXPOSURE_EV_PROP] = float(exposure_ev)
+    world[SKY_DIFFUSE_SCALE_PROP] = float(diffuse_scale)
     _environment_world(
         world,
         image,
         float(sky.get("rotation") or 0.0),
-        float(sky.get("strength") or 1.0),
+        strength,
         tuple(sky.get("tint") or (1.0, 1.0, 1.0))[:3],
+        diffuse_scale=diffuse_scale,
+        glossy_scale=glossy_scale,
     )
     return world
 
@@ -2157,13 +2277,20 @@ def _make_glass_group() -> bpy.types.ShaderNodeTree:
     links.new(group_in.outputs["Roughness"], glossy_body.inputs["Roughness"])
     links.new(group_in.outputs["Normal"], glossy_body.inputs["Normal"])
 
-    # Mix reflection over transmission; lower Transmission boosts subtle frosted reflection
-    refl_boost = _math(nodes, links, "SUBTRACT", 1.0, group_in.outputs["Transmission"], name="Glass Opacity Boost")
-    refl_fac = _math(nodes, links, "MAXIMUM", fresnel.outputs["Fac"], refl_boost, name="Glass Refl Fac")
+    # Physical dielectric Fresnel reflection (IOR ~ 1.52 -> ~4% head-on, rising at grazing angles)
+    # with only a subtle frosted reflection lift so architectural glass stays crystal clear, never solid white.
+    opacity = _math(nodes, links, "SUBTRACT", 1.0, group_in.outputs["Transmission"], name="Glass Opacity")
+    refl_boost = _math(nodes, links, "MULTIPLY", opacity, 0.12, name="Glass Opacity Boost")
+    refl_raw = _math(nodes, links, "ADD", fresnel.outputs["Fac"], refl_boost, name="Glass Refl Raw")
+    refl_clamp = nodes.new("ShaderNodeClamp")
+    refl_clamp.name = "Glass Refl Fac"
+    refl_clamp.inputs["Min"].default_value = 0.04
+    refl_clamp.inputs["Max"].default_value = 0.92
+    links.new(refl_raw, refl_clamp.inputs["Value"])
     glass_bsdf = nodes.new("ShaderNodeMixShader")
     glass_bsdf.name = "Glass Fresnel Mix"
     glass_bsdf.location = (180, 160)
-    links.new(refl_fac, glass_bsdf.inputs["Fac"])
+    links.new(refl_clamp.outputs["Result"], glass_bsdf.inputs["Fac"])
     links.new(transp_body.outputs["BSDF"], glass_bsdf.inputs[1])
     links.new(glossy_body.outputs["BSDF"], glass_bsdf.inputs[2])
 
@@ -2807,8 +2934,273 @@ def _secondary_uv_by_material(top: bpy.types.Collection) -> dict[bpy.types.Mater
     return found
 
 
+def _make_layer_blend_group() -> bpy.types.ShaderNodeTree:
+    """Build the shared CS2_Map_LayerBlend group driven by `_TEXCOORD_4` (VertexPaintBlendParams).
+
+    NEVER reads `_COLOR_0` (foliage/cloth wind weights). When `_TEXCOORD_4` is absent
+    on a mesh, Blender evaluates it to (0, 0, 0, 0) -> exact Layer 1 identity.
+    """
+    existing = bpy.data.node_groups.get(LAYER_BLEND_GROUP_NAME)
+    if existing is not None:
+        return existing
+    group = bpy.data.node_groups.new(LAYER_BLEND_GROUP_NAME, "ShaderNodeTree")
+    group.use_fake_user = True
+    interface = group.interface
+    in_sockets = (
+        ("Base Color 1", "NodeSocketColor", (0.5, 0.5, 0.5, 1.0)),
+        ("Base Color 2", "NodeSocketColor", (0.5, 0.5, 0.5, 1.0)),
+        ("Normal 1", "NodeSocketVector", (0.0, 0.0, 1.0)),
+        ("Normal 2", "NodeSocketVector", (0.0, 0.0, 1.0)),
+        ("Has Normal 2", "NodeSocketFloat", 0.0),
+    )
+    for name, kind, default in in_sockets:
+        sock = interface.new_socket(name=name, in_out="INPUT", socket_type=kind)
+        try:
+            sock.default_value = default
+        except (AttributeError, TypeError, ValueError):
+            pass
+    interface.new_socket(name="Base Color", in_out="OUTPUT", socket_type="NodeSocketColor")
+    interface.new_socket(name="Normal", in_out="OUTPUT", socket_type="NodeSocketVector")
+
+    nodes = group.nodes
+    links = group.links
+    group_in = nodes.new("NodeGroupInput")
+    group_in.name = "Blend Inputs"
+    group_in.location = (-780, 0)
+    group_out = nodes.new("NodeGroupOutput")
+    group_out.name = "Blend Outputs"
+    group_out.location = (560, 0)
+
+    attr = nodes.new("ShaderNodeAttribute")
+    attr.name = "Blend Weight Attribute"
+    attr.attribute_type = "GEOMETRY"
+    attr.attribute_name = BLEND_ATTR_NAME
+    attr.location = (-780, 320)
+
+    sep = nodes.new("ShaderNodeSeparateColor")
+    sep.name = "Blend Weight Split"
+    sep.location = (-560, 320)
+    links.new(attr.outputs["Color"], sep.inputs["Color"])
+
+    # Gentle smoothstep for natural masonry/plaster/soil transitions without hard jagged seams.
+    weight_map = nodes.new("ShaderNodeMapRange")
+    weight_map.name = "Blend Weight Curve"
+    weight_map.interpolation_type = "SMOOTHSTEP"
+    weight_map.clamp = True
+    weight_map.location = (-340, 320)
+    weight_map.inputs["From Min"].default_value = 0.05
+    weight_map.inputs["From Max"].default_value = 0.95
+    weight_map.inputs["To Min"].default_value = 0.0
+    weight_map.inputs["To Max"].default_value = 1.0
+    links.new(sep.outputs["Red"], weight_map.inputs["Value"])
+    w2 = weight_map.outputs["Result"]
+
+    col_mix = nodes.new("ShaderNodeMix")
+    col_mix.name = "Blend Base Color"
+    col_mix.data_type = "RGBA"
+    col_mix.clamp_factor = True
+    col_mix.location = (180, 140)
+    links.new(w2, _mix_socket(col_mix.inputs, "Factor_Float"))
+    links.new(group_in.outputs["Base Color 1"], _mix_socket(col_mix.inputs, "A_Color"))
+    links.new(group_in.outputs["Base Color 2"], _mix_socket(col_mix.inputs, "B_Color"))
+    links.new(_mix_socket(col_mix.outputs, "Result_Color"), group_out.inputs["Base Color"])
+
+    norm_fac = _math(nodes, links, "MULTIPLY", w2, group_in.outputs["Has Normal 2"], name="Blend Normal Weight")
+    norm_mix = nodes.new("ShaderNodeMix")
+    norm_mix.name = "Blend Normal"
+    norm_mix.data_type = "VECTOR"
+    norm_mix.clamp_factor = True
+    norm_mix.location = (180, -140)
+    links.new(norm_fac, _mix_socket(norm_mix.inputs, "Factor_Float"))
+    links.new(group_in.outputs["Normal 1"], _mix_socket(norm_mix.inputs, "A_Vector"))
+    links.new(group_in.outputs["Normal 2"], _mix_socket(norm_mix.inputs, "B_Vector"))
+    links.new(_mix_socket(norm_mix.outputs, "Result_Vector"), group_out.inputs["Normal"])
+    return group
+
+
+def _load_packed_blend_image(
+    file_path: str,
+    *,
+    is_normal: bool,
+    image_cache: dict[str, bpy.types.Image],
+) -> bpy.types.Image | None:
+    if not file_path:
+        return None
+    key = f"{file_path}|{'N' if is_normal else 'C'}"
+    cached = image_cache.get(key)
+    if cached is not None:
+        return cached
+    p = Path(file_path)
+    if not p.is_file():
+        return None
+    try:
+        img = bpy.data.images.load(str(p), check_existing=False)
+    except RuntimeError:
+        return None
+    try:
+        img.colorspace_settings.name = "Non-Color" if is_normal else "sRGB"
+    except TypeError:
+        pass
+    try:
+        img.pack()
+    except Exception:
+        pass
+    image_cache[key] = img
+    return img
+
+
+def _apply_blend_shader(
+    material: bpy.types.Material,
+    spec: mapshaders.MapMaterialShader,
+    group: bpy.types.ShaderNodeTree,
+    image_cache: dict[str, bpy.types.Image],
+) -> bool:
+    """Wire Layer 2 albedo & optional normal into a `csgo_environment_blend.vfx` material."""
+    if not spec.blend_color2_file:
+        return False
+    tree = _ensure_material_nodes(material)
+    if tree is None:
+        return False
+    if any(n.type == "GROUP" and n.node_tree == group for n in tree.nodes):
+        material[MAP_SHADER_KIND_PROP] = "blend"
+        return False
+
+    img_col2 = _load_packed_blend_image(spec.blend_color2_file, is_normal=False, image_cache=image_cache)
+    if img_col2 is None:
+        return False
+
+    target_node = next(
+        (n for n in tree.nodes if n.type == "GROUP" and n.node_tree is not None and n.node_tree.name == WETNESS_GROUP_NAME),
+        None,
+    )
+    if target_node is None:
+        target_node = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if target_node is None:
+        return False
+
+    base_in = target_node.inputs.get("Base Color")
+    if base_in is None:
+        return False
+    norm_in = target_node.inputs.get("Normal")
+
+    links = tree.links
+    node = tree.nodes.new("ShaderNodeGroup")
+    node.name = LAYER_BLEND_GROUP_NAME
+    node.label = LAYER_BLEND_GROUP_NAME
+    node.node_tree = group
+    node.location = (target_node.location.x - 280.0, target_node.location.y + 40.0)
+
+    # Layer 1 Base Color
+    if base_in.is_linked:
+        link = base_in.links[0]
+        upstream = link.from_socket
+        links.remove(link)
+        links.new(upstream, node.inputs["Base Color 1"])
+    else:
+        vals = tuple(base_in.default_value)
+        node.inputs["Base Color 1"].default_value = (*vals[:3], 1.0)
+    links.new(node.outputs["Base Color"], base_in)
+
+    # Layer 2 UV (scaled by g_vTexCoordScale2)
+    uv_coord = tree.nodes.new("ShaderNodeTexCoord")
+    uv_coord.name = "CS2_Blend_UV"
+    uv_coord.location = (node.location.x - 740.0, node.location.y - 260.0)
+    uv_out = uv_coord.outputs["UV"]
+    sx, sy = spec.blend_scale2
+    if abs(sx - 1.0) > 1e-3 or abs(sy - 1.0) > 1e-3:
+        mapping = tree.nodes.new("ShaderNodeMapping")
+        mapping.name = "CS2_Blend_UV2_Scale"
+        mapping.inputs["Scale"].default_value = (float(sx), float(sy), 1.0)
+        mapping.location = (node.location.x - 560.0, node.location.y - 260.0)
+        links.new(uv_out, mapping.inputs["Vector"])
+        uv_out = mapping.outputs["Vector"]
+
+    tex_c2 = tree.nodes.new("ShaderNodeTexImage")
+    tex_c2.name = "CS2_Blend_Color2"
+    tex_c2.image = img_col2
+    tex_c2.location = (node.location.x - 380.0, node.location.y - 200.0)
+    links.new(uv_out, tex_c2.inputs["Vector"])
+    c2_out = tex_c2.outputs["Color"]
+    if spec.blend_tint2 is not None:
+        tint2 = tree.nodes.new("ShaderNodeVectorMath")
+        tint2.name = "CS2_Blend_Tint2"
+        tint2.operation = "MULTIPLY"
+        tint2.inputs[1].default_value = tuple(spec.blend_tint2)
+        tint2.location = (node.location.x - 160.0, node.location.y - 200.0)
+        links.new(c2_out, tint2.inputs[0])
+        c2_out = tint2.outputs["Vector"]
+    links.new(c2_out, node.inputs["Base Color 2"])
+
+    # Layer 1 & Layer 2 Normals
+    img_n2 = _load_packed_blend_image(spec.blend_normal2_file, is_normal=True, image_cache=image_cache) if spec.blend_normal2_file else None
+    if norm_in is not None:
+        if norm_in.is_linked:
+            nlink = norm_in.links[0]
+            n_up = nlink.from_socket
+            links.remove(nlink)
+            links.new(n_up, node.inputs["Normal 1"])
+        else:
+            geom = tree.nodes.new("ShaderNodeNewGeometry")
+            geom.name = "CS2_Blend_BaseNormal"
+            geom.location = (node.location.x - 220.0, node.location.y - 360.0)
+            links.new(geom.outputs["Normal"], node.inputs["Normal 1"])
+        if img_n2 is not None:
+            tex_n2 = tree.nodes.new("ShaderNodeTexImage")
+            tex_n2.name = "CS2_Blend_Normal2_Tex"
+            tex_n2.image = img_n2
+            tex_n2.location = (node.location.x - 420.0, node.location.y - 460.0)
+            links.new(uv_out, tex_n2.inputs["Vector"])
+            nmap2 = tree.nodes.new("ShaderNodeNormalMap")
+            nmap2.name = "CS2_Blend_Normal2"
+            nmap2.location = (node.location.x - 200.0, node.location.y - 460.0)
+            links.new(tex_n2.outputs["Color"], nmap2.inputs["Color"])
+            links.new(nmap2.outputs["Normal"], node.inputs["Normal 2"])
+            node.inputs["Has Normal 2"].default_value = 1.0
+        else:
+            node.inputs["Has Normal 2"].default_value = 0.0
+        links.new(node.outputs["Normal"], norm_in)
+
+    material[MAP_SHADER_KIND_PROP] = "blend"
+    return True
+
+
+def _apply_opaque_window_shader(
+    material: bpy.types.Material,
+    spec: mapshaders.MapMaterialShader,
+) -> bool:
+    """Keep parallax/opaque painted windows opaque and rich (never transparent white holes)."""
+    if material.get(MAP_SHADER_KIND_PROP) == "opaque_window":
+        return False
+    tree = _ensure_material_nodes(material)
+    if tree is None:
+        return False
+    principled = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if principled is None:
+        return False
+
+    # Add realistic architectural glass clearcoat sheen over the painted interior texture.
+    coat = principled.inputs.get("Coat Weight")
+    if coat is not None and not coat.is_linked and float(coat.default_value) < 0.65:
+        coat.default_value = 0.65
+    coat_rough = principled.inputs.get("Coat Roughness")
+    if coat_rough is not None and not coat_rough.is_linked:
+        coat_rough.default_value = 0.06
+    rough = principled.inputs.get("Roughness")
+    if rough is not None and not rough.is_linked and float(rough.default_value) > 0.35:
+        rough.default_value = 0.25
+
+    # Prevent over-bright self-illum masks from blowing opaque windows into solid white quads.
+    if spec.emissive_clamp is not None:
+        em = principled.inputs.get("Emission Strength")
+        if em is not None and not em.is_linked and float(em.default_value) > spec.emissive_clamp:
+            em.default_value = float(spec.emissive_clamp)
+
+    material[MAP_SHADER_KIND_PROP] = "opaque_window"
+    return True
+
+
 def _apply_map_shaders(top: bpy.types.Collection, extras: dict | None = None) -> dict[str, int]:
-    """Upgrade eligible CS2 map materials with snow glint, refractive glass, water and tint/UV2."""
+    """Upgrade eligible CS2 map materials with snow glint, refractive glass, water, blends, windows & tint/UV2."""
     raw_specs = extras.get("shaders") if isinstance(extras, dict) else None
     spec_map: dict[str, mapshaders.MapMaterialShader] = {}
     if isinstance(raw_specs, dict):
@@ -2817,10 +3209,14 @@ def _apply_map_shaders(top: bpy.types.Collection, extras: dict | None = None) ->
             if spec is not None:
                 spec_map[mapshaders.normalize_material_name(key)] = spec
 
-    stats = {"snow": 0, "glass": 0, "water": 0, "tint": 0}
+    stats: dict[str, int] = {"snow": 0, "glass": 0, "water": 0, "tint": 0}
+    blend_count = 0
+    opaque_window_count = 0
     snow_group = None
     glass_group = None
     water_group = None
+    blend_group = None
+    blend_image_cache: dict[str, bpy.types.Image] = {}
     uv2_lookup = _secondary_uv_by_material(top)
 
     materials: dict[bpy.types.Material, None] = {}
@@ -2837,7 +3233,9 @@ def _apply_map_shaders(top: bpy.types.Collection, extras: dict | None = None) ->
 
     for material in materials:
         stem = mapshaders.normalize_material_name(material.name)
-        spec = spec_map.get(stem) or mapshaders.classify_material_name(material.name)
+        spec = spec_map.get(stem)
+        if spec is None:
+            spec = mapshaders.classify_material_name(material.name)
         if spec is None:
             continue
         try:
@@ -2846,6 +3244,9 @@ def _apply_map_shaders(top: bpy.types.Collection, extras: dict | None = None) ->
                     glass_group = _make_glass_group()
                 if _apply_glass_shader(material, spec, glass_group):
                     stats["glass"] += 1
+            elif spec.kind == "opaque_window":
+                if _apply_opaque_window_shader(material, spec):
+                    opaque_window_count += 1
             elif spec.kind == "water":
                 if water_group is None:
                     water_group = _make_water_group()
@@ -2859,11 +3260,25 @@ def _apply_map_shaders(top: bpy.types.Collection, extras: dict | None = None) ->
                 if spec.color_tint is not None or spec.uv2_detail_blend > 0.01:
                     if _apply_map_tint_and_uv2(material, spec, uv2_lookup.get(material)):
                         stats["tint"] += 1
+            elif spec.kind == "blend":
+                if spec.blend_color2_file:
+                    if blend_group is None:
+                        blend_group = _make_layer_blend_group()
+                    if _apply_blend_shader(material, spec, blend_group, blend_image_cache):
+                        blend_count += 1
+                if spec.color_tint is not None or spec.uv2_detail_blend > 0.01:
+                    if _apply_map_tint_and_uv2(material, spec, uv2_lookup.get(material)):
+                        stats["tint"] += 1
             elif spec.kind == "tint":
                 if _apply_map_tint_and_uv2(material, spec, uv2_lookup.get(material)):
                     stats["tint"] += 1
         except Exception as exc:
             print("MAP shader material skipped:", material.name, exc)
+
+    if blend_count > 0:
+        stats["blend"] = blend_count
+    if opaque_window_count > 0:
+        stats["opaque_window"] = opaque_window_count
 
     top[SHADERS_READY_PROP] = True
     top[SHADER_STATS_PROP] = json.dumps(stats, separators=(",", ":"))
@@ -2896,6 +3311,26 @@ def upgrade(existing: Path, out: Path, name: str, extras_path: Path) -> dict[str
     _flush_memory()
     stats = _apply_lightmaps(top, extras, name)
     _flush_memory()
+    for world in bpy.data.worlds:
+        if world.get(MAP_NAME_PROP) == name and world.get(WORLD_KIND_PROP, "sky") == "sky":
+            env = next((n for n in world.node_tree.nodes if n.type == "TEX_ENVIRONMENT" and n.image), None) if world.node_tree else None
+            if env is not None:
+                strength = float(world.get("cs2rig_sky_strength") or 1.0)
+                eff_mean = _sky_exr_mean_luminance(env.image) * max(0.01, strength)
+                d_scale = maplights.calibrate_sky_diffuse_scale(eff_mean)
+                g_scale = max(d_scale, maplights.calibrate_sky_glossy_scale(eff_mean))
+                _inject_sky_indirect_split(world, d_scale, g_scale)
+                sun_energy = max(
+                    (
+                        float(o.data.energy)
+                        for o in top.all_objects
+                        if o.type == "LIGHT" and o.data is not None and o.data.type == "SUN"
+                    ),
+                    default=0.0,
+                )
+                ev = maplights.calibrate_sky_exposure_ev(eff_mean, sun_energy, extras.get("exposure"))
+                world[SKY_EXPOSURE_EV_PROP] = float(ev)
+                top[SKY_EXPOSURE_EV_PROP] = float(ev)
     try:
         shader_stats = _apply_map_shaders(top, extras)
         print("MAP shaders during upgrade:", shader_stats)

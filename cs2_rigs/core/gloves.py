@@ -1507,12 +1507,226 @@ MIN_CUFF_SCALE = 0.74
 MAX_CUFF_SCALE = 1.0  # strict: taper loose cuffs inward only; never inflate past rest shape
 MAX_CUFF_STRETCH = 1.0  # never expand a cuff wider than its rest shape
 CUFF_CLEARANCE = 0.0025  # metres (~2.5 mm) of gap kept outside the wrist's radial contour
-BARE_WRIST_MAX_RADIUS = 0.045  # metres: bare wrist skin threshold (sleeves/watches sit above this)
+BARE_WRIST_MAX_RADIUS = 0.044  # metres: bare wrist skin threshold (sleeves sit at or above 4.4 cm)
+ARM_WEIGHT_MIN = 0.50  # minimum combined arm/hand bone weight for a body vertex to count as arm geometry
+BARE_ARM_ISLAND_T_MIN = 0.55  # forearm skin tubes extend proximally below t=0.55; watches/bracelets sit above
+SLEEVE_MAX_T_BARE = 1.12  # sleeves extending far past the wrist (e.g. SWAT R t=1.23) are never bare arms
+TUCK_COLLAR_MARGIN_T = 0.035  # axial margin strictly past local per-angle cuff lip (~9 mm inside the glove)
+TUCK_RAMP_SPAN_T = 0.050  # smooth axial ramp width inside the glove interior cavity
+TUCK_WALL_CLEARANCE = 0.004  # keep interior bare-arm stub at least 4 mm inside the fitted glove wall
+TUCK_MIN_RADIUS_RATIO = 0.72  # never collapse any tucked interior vertex below 72% of its rest radius
 CUFF_INNER_MIN_RADIUS = 0.015  # metres: ignore tiny inner-hand/thumb-loop vertices (e.g. Hand Wraps)
 CUFF_ARM_ORDER = 4  # Fourier harmonics of the smooth wrist contour
 CUFF_SHAPE_ORDER = 4  # Fourier harmonics of the cuff's smooth inner contour
 CUFF_PROFILE_SAMPLES = 360
 CUFF_INNER_SECTORS = 24
+
+
+def is_arm_hand_bone(bone_name: str, side: str) -> bool:
+    """True when `bone_name` belongs strictly to `side`'s lower-arm, hand, or finger chain."""
+    if side not in ("L", "R") or not bone_name:
+        return False
+    if bone_name == f"hand_{side}" or bone_name == f"arm_lower_{side}" or bone_name.startswith(f"arm_lower_{side}_"):
+        return True
+    return bone_name.startswith("finger_") and bone_name.endswith(f"_{side}")
+
+
+def is_cuff_harmonize_bone(bone_name: str, side: str) -> bool:
+    """True when `bone_name` is allowed to be written onto a glove cuff rim vertex on `side`."""
+    if side not in ("L", "R") or not bone_name:
+        return False
+    return bone_name == f"hand_{side}" or bone_name == f"arm_lower_{side}" or bone_name.startswith(f"arm_lower_{side}_")
+
+
+def arm_hand_weight(weights: dict[str, float], side: str) -> float:
+    """Combined vertex weight on `side`'s lower-arm, hand, and finger bones."""
+    return sum(float(w) for name, w in weights.items() if w > 0.0 and is_arm_hand_bone(name, side))
+
+
+def filter_cuff_weights(
+    weights: dict[str, float],
+    side: str,
+    *,
+    max_bones: int = 4,
+    min_weight: float = 0.004,
+) -> dict[str, float]:
+    """Keep ONLY `side`'s forearm/hand bone weights (`arm_lower_*`, `hand_*`) and re-normalize to 1.0."""
+    allowed = [(name, float(val)) for name, val in weights.items() if val > 0.0 and is_cuff_harmonize_bone(name, side)]
+    if not allowed:
+        return {}
+    total_raw = sum(val for _name, val in allowed)
+    if total_raw <= 0.0:
+        return {}
+    ranked = sorted(((name, val / total_raw) for name, val in allowed), key=lambda item: -item[1])
+    chosen = {name: val for name, val in ranked[:max_bones] if val > min_weight}
+    norm = sum(chosen.values())
+    if norm <= 0.0:
+        return {}
+    return {name: val / norm for name, val in chosen.items()}
+
+
+def blend_cuff_weights(
+    old_weights: dict[str, float],
+    target_weights: dict[str, float],
+    blend: float,
+    side: str,
+    *,
+    max_bones: int = 4,
+    min_weight: float = 0.001,
+) -> dict[str, float]:
+    """Blend a glove cuff vertex's weights toward `target_weights`, strictly rejecting non-arm bones."""
+    t = max(0.0, min(1.0, float(blend)))
+    safe_old = {name: float(val) for name, val in old_weights.items() if val > 1e-5 and is_arm_hand_bone(name, side)}
+    old_norm = sum(safe_old.values())
+    if old_norm > 0.0:
+        safe_old = {name: val / old_norm for name, val in safe_old.items()}
+    safe_target = filter_cuff_weights(target_weights, side, max_bones=max_bones)
+    if not safe_target:
+        return safe_old
+    combined = {}
+    for name in set(safe_old) | set(safe_target):
+        val = safe_old.get(name, 0.0) * (1.0 - t) + safe_target.get(name, 0.0) * t
+        if val > min_weight:
+            combined[name] = val
+    ranked = sorted(combined.items(), key=lambda item: -item[1])[:max_bones]
+    total = sum(val for _name, val in ranked)
+    if total <= 0.0:
+        return safe_old
+    return {name: val / total for name, val in ranked}
+
+
+def classify_wrist_island(
+    t_min: float,
+    t_max: float,
+    wrist_radii,
+    *,
+    is_bare_arm_mat: bool = False,
+    max_bare_radius: float = BARE_WRIST_MAX_RADIUS,
+) -> str:
+    """Classify an arm-weighted mesh island near the wrist as `'bare_arm'`, `'accessory'`, or `'sleeve'`.
+
+    - Bare forearms are continuous forearm tubes (`t_min <= 0.55`) with slim wrist
+      cross-sections (`median_r < 4.4 cm`) that terminate near the wrist (`t_max < 1.12`).
+    - Watches, bracelets, and bangles are localized rings/props (`t_min > 0.55`)
+      that do not extend back up the forearm toward the elbow.
+    - Jacket/shirt sleeves are either thick tubes (`median_r >= 4.4 cm`), long
+      sleeves reaching past the hand (`t_max >= 1.12`), or thick separate cuff
+      islands (`t_min > 0.55`, `median_r >= 4.4 cm`, `t_max >= 1.02`).
+    """
+    radii = np.asarray(wrist_radii, dtype=np.float64)
+    radii = radii[np.isfinite(radii)]
+    if len(radii) == 0:
+        return "accessory"
+    med_r = float(np.median(radii))
+    if is_bare_arm_mat and med_r < max_bare_radius and t_max < SLEEVE_MAX_T_BARE:
+        return "bare_arm"
+    if t_min > BARE_ARM_ISLAND_T_MIN:
+        if med_r >= max_bare_radius and t_max >= 1.02:
+            return "sleeve"
+        return "accessory"
+    if med_r >= max_bare_radius or t_max >= SLEEVE_MAX_T_BARE:
+        return "sleeve"
+    return "bare_arm"
+
+
+def interior_tuck_shifts(
+    body_t: np.ndarray,
+    body_u: np.ndarray,
+    body_v: np.ndarray,
+    glove_t: np.ndarray,
+    glove_u: np.ndarray,
+    glove_v: np.ndarray,
+    *,
+    center: tuple[float, float] = (0.0, 0.0),
+    collar_margin_t: float = TUCK_COLLAR_MARGIN_T,
+    ramp_span_t: float = TUCK_RAMP_SPAN_T,
+    wall_clearance: float = TUCK_WALL_CLEARANCE,
+    min_radius_ratio: float = TUCK_MIN_RADIUS_RATIO,
+    n_sectors: int = CUFF_INNER_SECTORS,
+) -> np.ndarray:
+    """Per-vertex radial inward shifts (metres, <= 0) for strictly hidden bare-arm stub vertices.
+
+    Computes the glove's actual per-angle collar opening `t_rim_local(theta)` so
+    visible forearm skin outside or at the glove opening is 100% untouched (zero
+    pencil-wrist pinching). Only bare-arm vertices strictly inside the glove
+    cavity (`t > t_rim_local(theta) + collar_margin_t`) whose radial distance
+    exceeds the fitted glove's local wall minus `wall_clearance` are gently
+    nudged inward, and never below `min_radius_ratio` of their rest radius.
+    """
+    bt = np.asarray(body_t, dtype=np.float64)
+    bu = np.asarray(body_u, dtype=np.float64) - float(center[0])
+    bv = np.asarray(body_v, dtype=np.float64) - float(center[1])
+    shifts = np.zeros(len(bt), dtype=np.float64)
+    if len(bt) == 0:
+        return shifts
+
+    gt = np.asarray(glove_t, dtype=np.float64)
+    gu = np.asarray(glove_u, dtype=np.float64) - float(center[0])
+    gv = np.asarray(glove_v, dtype=np.float64) - float(center[1])
+    gr = np.hypot(gu, gv)
+    valid_g = np.isfinite(gt) & np.isfinite(gr) & (gr >= CUFF_INNER_MIN_RADIUS)
+    if int(np.sum(valid_g)) < 8:
+        return shifts
+    gt, gu, gv, gr = gt[valid_g], gu[valid_g], gv[valid_g], gr[valid_g]
+    g_theta = np.arctan2(gv, gu)
+
+    # Per-angle local collar opening t_rim_local(theta).
+    sector_edges = np.linspace(-math.pi, math.pi, n_sectors + 1)
+    sector_centres = 0.5 * (sector_edges[:-1] + sector_edges[1:])
+    g_sec = np.clip(np.floor((g_theta + math.pi) / (2.0 * math.pi) * n_sectors).astype(np.int32), 0, n_sectors - 1)
+    sector_t_rim = np.full(n_sectors, np.nan, dtype=np.float64)
+    for s in range(n_sectors):
+        vals = gt[g_sec == s]
+        if len(vals) > 0:
+            sector_t_rim[s] = float(np.percentile(vals, 5))
+    valid_sec = np.isfinite(sector_t_rim)
+    if int(np.sum(valid_sec)) < 4:
+        return shifts
+    if not np.all(valid_sec):
+        va = sector_centres[valid_sec]
+        vt = sector_t_rim[valid_sec]
+        ext_a = np.concatenate((va - 2.0 * math.pi, va, va + 2.0 * math.pi))
+        ext_t = np.concatenate((vt, vt, vt))
+        sector_t_rim = np.interp(sector_centres, ext_a, ext_t)
+
+    # Periodic interpolation table for smooth per-vertex t_rim_local(theta).
+    ext_centres = np.concatenate((sector_centres - 2.0 * math.pi, sector_centres, sector_centres + 2.0 * math.pi))
+    ext_rims = np.concatenate((sector_t_rim, sector_t_rim, sector_t_rim))
+
+    br = np.hypot(bu, bv)
+    b_theta = np.arctan2(bv, bu)
+    local_rim = np.interp(b_theta, ext_centres, ext_rims)
+    t_start = local_rim + float(collar_margin_t)
+
+    cand = np.flatnonzero(np.isfinite(bt) & np.isfinite(br) & (br > 1e-5) & (bt > t_start) & (bt <= 1.25))
+    if len(cand) == 0:
+        return shifts
+
+    ang_window = math.pi / 6.0  # +/- 30 degrees around vertex angle
+    t_window = 0.035
+    for idx in cand:
+        ti = float(bt[idx])
+        ri = float(br[idx])
+        th = float(b_theta[idx])
+        ang_diff = np.abs(np.arctan2(np.sin(g_theta - th), np.cos(g_theta - th)))
+        near = (np.abs(gt - ti) <= t_window) & (ang_diff <= ang_window)
+        if not near.any():
+            continue
+        r_wall = float(np.percentile(gr[near], 80))
+        r_limit = r_wall - float(wall_clearance)
+        if ri <= r_limit:
+            continue  # already safely inside the fitted glove wall
+        ts = float(t_start[idx])
+        te = ts + float(ramp_span_t)
+        if ti >= te:
+            ramp = 1.0
+        else:
+            u = (ti - ts) / max(te - ts, 1e-6)
+            ramp = u * u * (3.0 - 2.0 * u)
+        r_goal = max(ri * float(min_radius_ratio), r_limit)
+        if r_goal < ri:
+            shifts[idx] = (r_goal - ri) * ramp
+    return shifts
 
 
 @dataclass(frozen=True)

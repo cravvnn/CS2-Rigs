@@ -77,6 +77,10 @@ LUMENS_PER_WATT = 683.0  # the efficacy Source2Viewer uses for glTF lights
 LIGHT_GAIN = 25.0
 SKY_QUARTER_TURN = 0.25  # fraction of the image width between CS2's and Blender's u = 0
 SKY_BASE_ROTATION = -360.0 * SKY_QUARTER_TURN  # degrees about Z for Blender's Mapping node
+SKY_TARGET_DIFFUSE_LUMINANCE = 0.30  # target linear indirect sky fill so EEVEE never washes out interiors
+SKY_DIFFUSE_SCALE_MIN = 0.04
+SKY_DIFFUSE_SCALE_MAX = 0.45
+SKY_GLOSSY_SCALE_MAX = 0.85
 DEFAULT_TINT = (255.0, 255.0, 255.0)
 DEFAULT_ANGULAR_DIAMETER = 0.53  # degrees, the sun seen from Earth
 
@@ -119,6 +123,8 @@ class Sky:
     rotation: float  # Mapping node Z rotation, degrees
     yaw: float  # env_sky's own yaw, degrees
     exposure_bias: float  # g_flBrightnessExposureBias
+    exposure_ev: float = 0.0  # scene exposure calibration EV offset from post-process/luminance
+    diffuse_scale: float = 0.25  # indirect/diffuse sky multiplier (prevents EEVEE world washout)
 
 
 @dataclass(frozen=True)
@@ -165,9 +171,10 @@ class Extras:
     animated_props: list[dict] | None = None
     lightmaps: dict | None = None
     shaders: dict[str, dict] | None = None
+    exposure: dict | None = None
 
     def as_dict(self) -> dict:
-        return {
+        data = {
             "version": MANIFEST_VERSION,
             "sky": asdict(self.sky) if self.sky is not None else None,
             "lights": [asdict(light) for light in self.lights],
@@ -180,6 +187,9 @@ class Extras:
             "lightmaps": self.lightmaps,
             "shaders": dict(self.shaders) if self.shaders else None,
         }
+        if self.exposure is not None:
+            data["exposure"] = dict(self.exposure)
+        return data
 
 
 def parse_entities(text: str) -> list[dict]:
@@ -246,7 +256,15 @@ def material_sky(text: str) -> tuple[str, float] | None:
     return texture, _number(values.get("g_flBrightnessExposureBias"), 0.0)
 
 
-def make_sky(source: dict, texture: str, file: str, exposure_bias: float) -> Sky:
+def make_sky(
+    source: dict,
+    texture: str,
+    file: str,
+    exposure_bias: float,
+    *,
+    exposure_ev: float = 0.0,
+    diffuse_scale: float = 0.25,
+) -> Sky:
     """Calibrate an `env_sky` and its material for Blender."""
     strength = source["brightness"] * (2.0 ** exposure_bias) * source["skyintensity"]
     return Sky(
@@ -258,7 +276,104 @@ def make_sky(source: dict, texture: str, file: str, exposure_bias: float) -> Sky
         rotation=sky_rotation(source["yaw"]),
         yaw=source["yaw"],
         exposure_bias=exposure_bias,
+        exposure_ev=float(exposure_ev),
+        diffuse_scale=max(SKY_DIFFUSE_SCALE_MIN, min(SKY_DIFFUSE_SCALE_MAX, float(diffuse_scale))),
     )
+
+
+def exposure_from_entities(entities: list[dict]) -> dict | None:
+    """Extract post-processing / tonemap exposure calibration from the entity lump."""
+    volumes = [
+        entity
+        for entity in entities
+        if entity.get("classname") == "post_processing_volume" and _enabled(entity)
+    ]
+    chosen = next((v for v in volumes if v.get("master") in (True, 1, "1")), None)
+    if chosen is None and volumes:
+        chosen = volumes[0]
+
+    if chosen is not None:
+        min_exp = _number(chosen.get("minexposure"), 0.0)
+        max_exp = _number(chosen.get("maxexposure"), 0.0)
+        if min_exp > 0.0 and max_exp > 0.0:
+            lo, hi = (min(min_exp, max_exp), max(min_exp, max_exp))
+            # Geometric mean of the authored auto-exposure range in CS2.
+            mid = math.sqrt(lo * hi)
+            ev = max(-1.5, min(0.5, math.log2(max(0.125, mid))))
+            return {
+                "source": "post_processing_volume",
+                "min_exposure": lo,
+                "max_exposure": hi,
+                "postprocessing": _text(chosen.get("postprocessing")),
+                "ev": round(ev, 4),
+            }
+
+    tonemaps = [
+        entity
+        for entity in entities
+        if entity.get("classname") == "env_tonemap_controller" and _enabled(entity)
+    ]
+    if tonemaps:
+        tm = tonemaps[0]
+        min_exp = _number(tm.get("minexposure"), 0.0)
+        max_exp = _number(tm.get("maxexposure"), 0.0)
+        if min_exp > 0.0 and max_exp > 0.0:
+            lo, hi = (min(min_exp, max_exp), max(min_exp, max_exp))
+            mid = math.sqrt(lo * hi)
+            ev = max(-1.5, min(0.5, math.log2(max(0.125, mid))))
+            return {
+                "source": "env_tonemap_controller",
+                "min_exposure": lo,
+                "max_exposure": hi,
+                "ev": round(ev, 4),
+            }
+    return None
+
+
+def calibrate_sky_diffuse_scale(
+    effective_mean_luminance: float,
+    *,
+    target: float = SKY_TARGET_DIFFUSE_LUMINANCE,
+) -> float:
+    """Indirect diffuse sky multiplier that keeps EEVEE and Cycles shadows rich without washout.
+
+    EEVEE evaluates the World shader's diffuse irradiance without geometric occlusion,
+    so hot CS2 HDR skies (e.g. de_inferno eff_mean=2.28, de_anubis eff_mean=5.91)
+    otherwise flood shaded alleys and closed interiors into milky white.
+    """
+    lum = max(0.05, float(effective_mean_luminance))
+    scale = float(target) / lum
+    return max(SKY_DIFFUSE_SCALE_MIN, min(SKY_DIFFUSE_SCALE_MAX, scale))
+
+
+def calibrate_sky_glossy_scale(effective_mean_luminance: float) -> float:
+    """Reflection-ray sky multiplier: preserves crisp specular reflections without blowing out."""
+    lum = max(0.05, float(effective_mean_luminance))
+    scale = 0.65 / max(lum, 0.75)
+    return max(0.18, min(SKY_GLOSSY_SCALE_MAX, scale))
+
+
+def calibrate_sky_exposure_ev(
+    effective_mean_luminance: float,
+    sun_energy: float = 0.0,
+    exposure_info: dict | None = None,
+) -> float:
+    """Recommended scene exposure EV offset for balanced AgX contrast on bright CS2 maps.
+
+    Neutral maps (de_dust2: eff_mean=0.56, sun=2.5; de_mirage: eff_mean=0.72, sun=3.0)
+    stay near 0.0 EV; bright maps (de_inferno: pp_ev=-0.09, eff_mean=2.28; de_anubis:
+    eff_mean=5.91, sun=6.35) receive a calibrated negative EV trim so sunlit plaster
+    and skies stay rich instead of clipped.
+    """
+    ev = 0.0
+    if isinstance(exposure_info, dict) and "ev" in exposure_info:
+        ev += max(-0.4, min(0.2, float(exposure_info["ev"])))
+    if sun_energy > 3.5:
+        ev -= min(0.85, 0.55 * math.log2(sun_energy / 3.5))
+    if effective_mean_luminance > 2.8:
+        ev -= min(0.45, 0.25 * math.log2(effective_mean_luminance / 2.8))
+    ev = max(-1.25, min(0.25, ev))
+    return 0.0 if abs(ev) < 0.04 else round(ev, 3)
 
 
 def sky_rotation(yaw: float) -> float:
@@ -516,6 +631,16 @@ def extract(
             if exported is not None:
                 sky = make_sky(source, texture, exported, exposure_bias)
     lights = lights_from_entities(entities)
+    exposure = exposure_from_entities(entities)
+    if sky is not None and exposure is not None:
+        sun_energy = max((light.energy for light in lights if light.kind == "sun"), default=0.0)
+        sky = make_sky(
+            source,
+            sky.texture,
+            sky.file,
+            sky.exposure_bias,
+            exposure_ev=calibrate_sky_exposure_ev(sky.strength, sun_energy, exposure),
+        )
     light_entities = sum(1 for entity in entities if entity.get("classname") in LIGHT_CLASSES)
     probes = _probes(converter, Path(map_package), map_name, entities, probe_dir)
     fog = maplive.fog_from_entities(entities)
@@ -545,6 +670,7 @@ def extract(
                 converter,
                 Path(main_package),
                 Path(map_package) if map_package is not None else None,
+                blend_dir=Path(texture_dir).parent / "blend_textures",
             )
             if extracted_shaders:
                 shader_data = extracted_shaders
@@ -560,6 +686,7 @@ def extract(
         animated_props=animated_props,
         lightmaps=lightmap_data,
         shaders=shader_data,
+        exposure=exposure,
     )
 
 

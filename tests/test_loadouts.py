@@ -1273,3 +1273,119 @@ def test_thirteen_token_sticker_slab_rejects_unknown_wrapped_sticker():
         lo.parse_gen_code(raw, TABLE, stickers={3533})
     ok = lo.parse_gen_code("!gen 16 0 0 0.05 0 0 0 0 0 0 0 0 0 0 37 0 3533", TABLE, stickers={3533})
     assert ok.charm is not None and ok.charm.id == 37 and ok.charm.wrapped_sticker == 3533
+
+
+# --- Shareable Community Loadout Codes (CS2L1:) -----------------------------
+
+
+def _rich_preset() -> lo.LoadoutPreset:
+    return lo.LoadoutPreset(
+        name="Major Grand Final",
+        agent="ctm_diver/ctm_diver_varianta",
+        weapon="ak47",
+        finish="gs_ak47_bloodsport",
+        wear=0.075,
+        seed=661,
+        glove_kit="sporty_purple",
+        glove_wear=0.14,
+        glove_seed=12,
+        stickers=(
+            lo.PresetSticker(kit="std_crown_foil", wear=0.05, offset=(-0.12, 0.04), scale=12.5, rotation=15.0),
+            None,
+            lo.PresetSticker(kit="kat2014_ibuypower_holo", wear=0.0),
+            None,
+            lo.PresetSticker(kit="std_crown_foil", wear=0.25),
+        ),
+        charm=lo.PresetCharm(name="kc_db_8ball", offset=(0.5, -0.25, 1.0), scale=1.15, pattern=777, wrapped_sticker=3533),
+        stattrak=42069,
+        nametag="ACE MAKER",
+        holstered=(
+            lo.PresetHolstered(
+                key="deagle",
+                slot="pistol",
+                finish="aa_flames",
+                wear=0.01,
+                seed=99,
+                stickers=(lo.PresetSticker(kit="std_crown_foil", wear=0.0),),
+                charm=lo.PresetCharm(name="kc_db_200iq", pattern=42),
+                stattrak=999,
+                nametag="JUAN",
+                location=(0.01, -0.02, 0.03),
+                rotation=(0.1, 0.2, 0.3),
+            ),
+            lo.PresetHolstered(key="knife_karambit", slot="knife", finish="am_marble_fade", wear=0.008, seed=412),
+        ),
+        patches=(
+            lo.PresetPatch(slot=0, name="patch_hydra", material="ctm_diver_body"),
+            lo.PresetPatch(slot=2, name="patch_gold", material="ctm_diver_vest"),
+        ),
+    )
+
+
+def test_share_code_full_roundtrip_and_format():
+    preset = _rich_preset()
+    code = lo.encode_share_code(preset)
+    assert code.startswith(lo.SHARE_CODE_PREFIX)
+    assert "=" not in code
+    assert "\n" not in code
+    assert lo.is_share_code(code)
+    assert lo.is_share_code(f"  \n  {code} \r\n ")
+    assert lo.is_share_code(f'"{code}"')
+    assert not lo.is_share_code("!gen 7 639 42 0.15")
+    assert not lo.is_share_code("CS2L1:")
+    assert not lo.is_share_code("CS2L2:AAAA")
+    assert not lo.is_share_code("")
+
+    decoded = lo.decode_share_code(code)
+    assert decoded == preset
+
+    # Tolerates surrounding whitespace, quotes, and wrapped line breaks (e.g. Discord paste).
+    wrapped = f"  \n  {code[:24]}\n{code[24:64]}  {code[64:]}  \n"
+    assert lo.decode_share_code(wrapped) == preset
+
+
+def test_share_code_rejects_zip_bomb_above_64kb():
+    import base64
+    import zlib
+
+    # 200 KB of highly compressible zeros compresses to < 300 bytes (classic zip bomb).
+    huge = b'{"v":1,"name":"Bomb","data":{"agent":"' + (b"a" * (200 * 1024)) + b'"}}'
+    compressed = zlib.compress(huge, level=9)
+    assert len(compressed) < 1024
+    bomb = lo.SHARE_CODE_PREFIX + base64.urlsafe_b64encode(compressed).decode("ascii").rstrip("=")
+    with pytest.raises(lo.LoadoutError, match="64 KB"):
+        lo.decode_share_code(bomb)
+
+
+@pytest.mark.parametrize(
+    "bad_code",
+    [
+        "",
+        "   ",
+        "CS2L1:",
+        "CS2L2:eJwFwQEBAAAA",
+        "!gen 7 639 42 0.15",
+        "CS2L1:!!!not-base64!!!",
+        "CS2L1:AAAAAAAAAAAA",  # valid base64, invalid zlib stream
+    ],
+)
+def test_share_code_rejects_malformed_inputs(bad_code: str):
+    with pytest.raises(lo.LoadoutError):
+        lo.decode_share_code(bad_code)
+
+
+def test_share_code_rejects_bad_json_and_wrong_version():
+    import base64
+    import zlib
+
+    def pack(raw: bytes) -> str:
+        return lo.SHARE_CODE_PREFIX + base64.urlsafe_b64encode(zlib.compress(raw, level=9)).decode("ascii").rstrip("=")
+
+    with pytest.raises(lo.LoadoutError, match="JSON"):
+        lo.decode_share_code(pack(b"{not valid json"))
+    with pytest.raises(lo.LoadoutError, match="JSON object"):
+        lo.decode_share_code(pack(b"[1,2,3]"))
+    with pytest.raises(lo.LoadoutError, match="version"):
+        lo.decode_share_code(pack(b'{"v":99,"name":"Future","data":{}}'))
+    with pytest.raises(lo.LoadoutError, match="wear"):
+        lo.decode_share_code(pack(b'{"v":1,"name":"Bad","data":{"wear":5.0}}'))

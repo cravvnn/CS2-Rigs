@@ -616,7 +616,7 @@ def test_cuff_profile_fit_never_inflates_and_preserves_double_wall_thickness():
 
 
 def test_filter_bare_wrist_points_rejects_thick_sleeves_and_keeps_watch_wrists():
-    # Thick jacket sleeve (median r = 5.2 cm >= 4.5 cm) -> rejected.
+    # Thick jacket sleeve (median r = 5.2 cm >= 4.4 cm) -> rejected.
     sleeve = ellipse_points(24, 0.052, 0.048, 0.90)
     assert gloves.filter_bare_wrist_points(sleeve) is None
     # Bare wrist (2.8 cm) with 3 watch vertices at 5.0 cm -> accepted and watch rejected!
@@ -626,3 +626,82 @@ def test_filter_bare_wrist_points_rejects_thick_sleeves_and_keeps_watch_wrists()
     clean, _ctr = out
     assert len(clean) == 24
     assert float(np.max(np.hypot(clean[:, 1], clean[:, 2]))) < 0.035
+
+
+def test_arm_hand_bone_filters_reject_pelvis_spine_leg_and_opposite_side():
+    for bone in ("arm_lower_L", "arm_lower_L_TWIST", "arm_lower_L_TWIST1", "hand_L"):
+        assert gloves.is_arm_hand_bone(bone, "L")
+        assert gloves.is_cuff_harmonize_bone(bone, "L")
+        assert not gloves.is_arm_hand_bone(bone, "R")
+        assert not gloves.is_cuff_harmonize_bone(bone, "R")
+    assert gloves.is_arm_hand_bone("finger_index_0_L", "L")
+    assert not gloves.is_cuff_harmonize_bone("finger_index_0_L", "L")
+    for foreign in ("pelvis", "spine_0", "spine_2", "leg_upper_L", "arm_upper_L", "clavicle_L", "weapon_hand_L", ""):
+        assert not gloves.is_arm_hand_bone(foreign, "L")
+        assert not gloves.is_cuff_harmonize_bone(foreign, "L")
+
+    hip_vert = {"pelvis": 0.65, "leg_upper_L": 0.30, "arm_lower_L": 0.05}
+    assert gloves.arm_hand_weight(hip_vert, "L") < gloves.ARM_WEIGHT_MIN
+    arm_vert = {"arm_lower_L": 0.40, "arm_lower_L_TWIST1": 0.35, "hand_L": 0.25}
+    assert gloves.arm_hand_weight(arm_vert, "L") == pytest.approx(1.0)
+
+
+def test_cuff_weight_guards_never_emit_non_arm_bones():
+    contaminated = {"pelvis": 0.60, "leg_upper_L": 0.25, "spine_1": 0.05, "arm_lower_L_TWIST1": 0.08, "hand_L": 0.02}
+    cleaned = gloves.filter_cuff_weights(contaminated, "L")
+    assert set(cleaned) == {"arm_lower_L_TWIST1", "hand_L"}
+    assert sum(cleaned.values()) == pytest.approx(1.0)
+    assert cleaned["arm_lower_L_TWIST1"] == pytest.approx(0.8)
+
+    assert gloves.filter_cuff_weights({"pelvis": 0.7, "leg_upper_L": 0.3}, "L") == {}
+
+    blended = gloves.blend_cuff_weights(
+        {"arm_lower_L_TWIST1": 0.9, "pelvis": 0.1},
+        {"arm_lower_L": 0.5, "hand_L": 0.2, "leg_upper_L": 0.3},
+        0.5,
+        "L",
+    )
+    assert all(gloves.is_arm_hand_bone(b, "L") for b in blended)
+    assert "pelvis" not in blended and "leg_upper_L" not in blended
+    assert sum(blended.values()) == pytest.approx(1.0)
+
+
+def test_classify_wrist_island_separates_bare_arms_accessories_and_sleeves():
+    # Continuous bare forearm skin tube (e.g. Little Kev, Crasswater, Darryl's skin)
+    assert gloves.classify_wrist_island(0.02, 1.04, [0.031, 0.034, 0.036]) == "bare_arm"
+    assert gloves.classify_wrist_island(-0.38, 1.04, [0.034, 0.035], is_bare_arm_mat=True) == "bare_arm"
+    # Watch & bracelet localized rings (Bloody Darryl R watch & L bracelets)
+    assert gloves.classify_wrist_island(0.76, 0.97, [0.050, 0.052, 0.056]) == "accessory"
+    assert gloves.classify_wrist_island(0.80, 0.89, [0.037, 0.040, 0.044]) == "accessory"
+    # Sleeves: thick jacket sleeve (D Squadron, SAS, Number K), long SWAT R sleeve, Balkan rolled cuff
+    assert gloves.classify_wrist_island(-0.96, 1.16, [0.058, 0.063, 0.070]) == "sleeve"
+    assert gloves.classify_wrist_island(-1.11, 1.23, [0.044, 0.045, 0.046]) == "sleeve"
+    assert gloves.classify_wrist_island(0.72, 1.04, [0.054, 0.056, 0.060]) == "sleeve"
+
+
+def test_interior_tuck_shifts_never_pinch_visible_forearm_or_safe_interior():
+    # Slanted cuff: rim at t=0.86 on one side (+u) and t=0.92 on the opposite side (-u), radius 0.038 m.
+    angles = np.linspace(-math.pi, math.pi, 48, endpoint=False)
+    glove_t, glove_u, glove_v = [], [], []
+    for a in angles:
+        t0 = 0.89 - 0.03 * math.cos(a)
+        for dt in np.linspace(0.0, 0.16, 9):
+            glove_t.append(t0 + dt)
+            glove_u.append(0.038 * math.cos(a))
+            glove_v.append(0.038 * math.sin(a))
+
+    # Visible bare forearm (t <= local_rim + margin) at r=0.037 -> MUST get 0.0 shift (no pencil wrist!).
+    # Safe deep interior (t=1.02, r=0.030 <= 0.038 - 0.004) -> MUST get 0.0 shift!
+    # Protruding deep interior (t=1.02, r=0.037 > 0.034) -> gently tucked inside r_wall - clearance, >= 0.72*r!
+    body_t = np.array([0.85, 0.89, 0.92, 0.95, 1.02, 1.02], dtype=np.float64)
+    body_u = np.array([0.037, 0.037, -0.037, -0.037, 0.030, 0.037], dtype=np.float64)
+    body_v = np.zeros(6, dtype=np.float64)
+
+    shifts = gloves.interior_tuck_shifts(body_t, body_u, body_v, glove_t, glove_u, glove_v)
+    assert shifts[0] == 0.0  # outside cuff (+u, rim=0.86)
+    assert shifts[1] == 0.0  # within collar margin (+u, 0.89 < 0.86 + 0.035)
+    assert shifts[2] == 0.0  # at slanted rim (-u, rim=0.92)
+    assert shifts[3] == 0.0  # within slanted collar margin (-u, 0.95 < 0.92 + 0.035)
+    assert shifts[4] == 0.0  # deep interior already well inside glove wall
+    assert shifts[5] < -0.001  # protruding deep interior gently nudged inside
+    assert 0.037 + shifts[5] >= 0.037 * gloves.TUCK_MIN_RADIUS_RATIO - 1e-6
