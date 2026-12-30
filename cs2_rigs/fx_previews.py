@@ -245,9 +245,7 @@ class FxBatchJob:
 
     @property
     def progress(self) -> str:
-        done = sum(1 for k, v in self._items if has_strip(self._preview_dir, k, v))
-        self.done = done
-        return f"Building previews {done}/{self.total}..."
+        return f"Building previews {self.done}/{self.total}..."
 
     def cancel(self) -> None:
         self._cancel = True
@@ -345,6 +343,16 @@ def start_batch_build(
         binary = blender_bin or bpy.app.binary_path
         _batch_job = FxBatchJob(binary, Path(preview_dir), targets)
         return _batch_job
+
+
+def cancel_worker() -> None:
+    """Stop only the lazy on-demand preview worker (leaving any explicit batch build running)."""
+    global _worker
+    with _lock:
+        worker = _worker
+        _worker = None
+    if worker is not None:
+        worker.cancel()
 
 
 def batch_job() -> FxBatchJob | None:

@@ -134,7 +134,7 @@ class VfxBrowser:
             return None
 
         while len(self._strip_images) >= _STRIP_CACHE_MAX:
-            oldest_key, _ = self._strip_images.popitem(last=False)
+            oldest_key = next(iter(self._strip_images))
             self._drop_strip_image(oldest_key)
 
         try:
@@ -550,6 +550,7 @@ def close_browser() -> None:
     _open.clear()
     if browser is not None:
         browser.cleanup_previews()
+    fx_previews.cancel_worker()
     if handler is not None:
         try:
             bpy.types.SpaceView3D.draw_handler_remove(handler, "WINDOW")
@@ -598,6 +599,11 @@ def _apply_item(context: bpy.types.Context, browser: VfxBrowser, item: vb.VfxIte
                     start_frame=context.scene.frame_current,
                 )
             root = world_fx.spawn_utility_fx(context, sess, state)
+            if context.mode == "OBJECT" and root.name in context.view_layer.objects:
+                for obj in list(context.selected_objects):
+                    obj.select_set(False)
+                root.select_set(True)
+                context.view_layer.objects.active = root
             browser.message = f"Spawned {item.label}: {root.name}"
             if pkg is not None and hasattr(pkg, "_sync_world_fx_controls"):
                 pkg._sync_world_fx_controls(context, root=root)

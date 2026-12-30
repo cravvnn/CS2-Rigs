@@ -291,7 +291,7 @@ class PropBrowser:
             return None
 
         while len(self._thumb_images) >= _THUMB_CACHE_MAX:
-            oldest_key, _ = self._thumb_images.popitem(last=False)
+            oldest_key = next(iter(self._thumb_images))
             self._drop_thumb_image(oldest_key)
 
         try:
@@ -799,7 +799,7 @@ class CS2RIG_OT_browse_world_props(bpy.types.Operator):
             step = 3 * lay.row * (-1 if event.type == "WHEELUPMOUSE" else 1)
             if event.type == "TRACKPADPAN":
                 step = event.mouse_prev_y - event.mouse_y
-            if kind == "tree":
+            if kind in {"tree", "tree_bar"}:
                 browser.tree_scroll = pb.clamp_scroll(browser.tree_scroll + step, len(browser.tree), lay.row, lay.tree)
             else:
                 browser.list_scroll = pb.clamp_scroll(browser.list_scroll + step, len(browser.visible), lay.row, lay.list)

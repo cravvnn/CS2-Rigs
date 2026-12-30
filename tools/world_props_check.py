@@ -325,9 +325,10 @@ def main() -> None:
     assert len(bpy.data.materials) == 0, f"Leaked materials: {[m.name for m in bpy.data.materials]}"
     leaked_imgs = [i.name for i in bpy.data.images if i.type != "RENDER_RESULT"]
     assert len(leaked_imgs) == 0, f"Leaked images: {leaked_imgs}"
+    assert len(bpy.data.node_groups) == 0, f"Leaked node_groups: {[g.name for g in bpy.data.node_groups]}"
     assert len(bpy.data.actions) == 0, f"Leaked actions: {[a.name for a in bpy.data.actions]}"
     assert world_props.WORLD_PROP_COLLECTION not in bpy.data.collections, "Empty CS2 Props collection leaked"
-    print("ORPHAN CHECK: 0 leaked objects/meshes/armatures/materials/images/actions/collections!", flush=True)
+    print("ORPHAN CHECK: 0 leaked objects/meshes/armatures/materials/images/node_groups/actions/collections!", flush=True)
 
     # 4. Run prop_preview_build.py on the 4 diverse props via headless Blender subprocess
     build_script = Path(prop_browser.__file__).with_name("prop_preview_build.py")

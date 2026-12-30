@@ -98,7 +98,7 @@ def _harden_world_prop_materials(objects: list[bpy.types.Object], new_images: se
             if mat is None or id(mat) in seen_mats:
                 continue
             seen_mats.add(id(mat))
-            if not mat.use_nodes or mat.node_tree is None:
+            if mat.node_tree is None:
                 continue
             shader = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
             if shader is not None:
@@ -223,6 +223,7 @@ def import_world_prop(
         armatures_before = set(bpy.data.armatures)
         materials_before = set(bpy.data.materials)
         images_before = set(bpy.data.images)
+        node_groups_before = set(bpy.data.node_groups)
 
         objects = importer._import_glb(context, glb)
         if not objects:
@@ -265,6 +266,7 @@ def import_world_prop(
         new_armatures = {a for a in bpy.data.armatures if a not in armatures_before}
         new_materials = {m for m in bpy.data.materials if m not in materials_before}
         new_images = {i for i in bpy.data.images if i not in images_before}
+        new_node_groups = {g for g in bpy.data.node_groups if g not in node_groups_before}
 
         _harden_world_prop_materials(objects, new_images)
 
@@ -299,7 +301,7 @@ def import_world_prop(
         for obj in objects:
             if obj is not root:
                 obj[WORLD_PROP_OWNER_PROP] = owner
-        for db in (*new_meshes, *new_armatures, *new_materials, *new_images):
+        for db in (*new_meshes, *new_armatures, *new_materials, *new_images, *new_node_groups):
             db[WORLD_PROP_OWNER_PROP] = owner
 
         return root
@@ -322,14 +324,25 @@ def import_world_prop(
             context.view_layer.objects.active = root
 
 
-def _collect_material_images(mat: bpy.types.Material) -> set[bpy.types.Image]:
+def _collect_material_deps(mat: bpy.types.Material) -> tuple[set[bpy.types.Image], set[bpy.types.NodeTree]]:
     imgs: set[bpy.types.Image] = set()
-    if mat is None or not mat.use_nodes or mat.node_tree is None:
-        return imgs
-    for node in mat.node_tree.nodes:
-        if node.type == "TEX_IMAGE" and node.image is not None:
-            imgs.add(node.image)
-    return imgs
+    groups: set[bpy.types.NodeTree] = set()
+    if mat is None or mat.node_tree is None:
+        return imgs, groups
+    stack = [mat.node_tree]
+    visited: set[int] = set()
+    while stack:
+        tree = stack.pop()
+        if tree is None or id(tree) in visited:
+            continue
+        visited.add(id(tree))
+        for node in tree.nodes:
+            if node.type == "TEX_IMAGE" and node.image is not None:
+                imgs.add(node.image)
+            elif node.type == "GROUP" and getattr(node, "node_tree", None) is not None:
+                groups.add(node.node_tree)
+                stack.append(node.node_tree)
+    return imgs, groups
 
 
 def remove_world_prop(target: bpy.types.Object | None) -> bool:
@@ -353,6 +366,7 @@ def remove_world_prop(target: bpy.types.Object | None) -> bool:
     armatures: set[bpy.types.Armature] = set()
     materials: set[bpy.types.Material] = set()
     images: set[bpy.types.Image] = set()
+    node_groups: set[bpy.types.NodeTree] = set()
     actions: set[bpy.types.Action] = set()
 
     for obj in group:
@@ -363,11 +377,15 @@ def remove_world_prop(target: bpy.types.Object | None) -> bool:
             for slot in obj.material_slots:
                 if slot.material is not None:
                     materials.add(slot.material)
-                    images.update(_collect_material_images(slot.material))
+                    m_imgs, m_groups = _collect_material_deps(slot.material)
+                    images.update(m_imgs)
+                    node_groups.update(m_groups)
             for mat in obj.data.materials:
                 if mat is not None:
                     materials.add(mat)
-                    images.update(_collect_material_images(mat))
+                    m_imgs, m_groups = _collect_material_deps(mat)
+                    images.update(m_imgs)
+                    node_groups.update(m_groups)
         elif obj.type == "ARMATURE" and obj.data is not None:
             armatures.add(obj.data)
 
@@ -386,11 +404,21 @@ def remove_world_prop(target: bpy.types.Object | None) -> bool:
     for img in images:
         if img.users == 0:
             bpy.data.images.remove(img)
+    for ng in node_groups:
+        if ng.use_fake_user and ng.users == 1 and (ng.get(WORLD_PROP_OWNER_PROP) == owner or ng.name.startswith("glTF Material Output")):
+            ng.use_fake_user = False
+        if ng.users == 0:
+            bpy.data.node_groups.remove(ng)
     for act in actions:
         if act.users == 0:
             bpy.data.actions.remove(act)
 
     if owner and not owner_shared:
+        for ng in [item for item in bpy.data.node_groups if item.get(WORLD_PROP_OWNER_PROP) == owner]:
+            if ng.use_fake_user and ng.users == 1:
+                ng.use_fake_user = False
+            if ng.users == 0:
+                bpy.data.node_groups.remove(ng)
         for coll in (
             bpy.data.meshes,
             bpy.data.armatures,

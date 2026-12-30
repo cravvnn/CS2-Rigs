@@ -109,13 +109,40 @@ def _owner(root: bpy.types.Object) -> str:
                 return (child_n, col_match, no_dup_suffix)
 
             keeper = max(candidates, key=_ownership_score)
+            scene_root = None
+            if owned_cols:
+                for sc in bpy.data.scenes:
+                    if owned_cols[0].name in sc.collection.children:
+                        scene_root = sc.collection
+                        break
+            if scene_root is None and bpy.context.scene is not None:
+                scene_root = bpy.context.scene.collection
+
             for other in candidates:
                 if other is keeper:
                     continue
                 fresh = uuid.uuid4().hex
                 other[targets.INSTANCE_PROP] = fresh
-                if _vfx_child_count(other, old) > 0:
-                    _retag_vfx_children(other, old, fresh)
+                other_vfx = [
+                    child
+                    for child in other.children_recursive
+                    if child.get(targets.ROLE_PROP) == VFX_ROLE and child.get(VFX_OWNER_PROP) == old
+                ]
+                if other_vfx:
+                    for child in other_vfx:
+                        child[VFX_OWNER_PROP] = fresh
+                    # Move separated duplicate's VFX children into a dedicated collection so removing the original never unlinks them.
+                    dup_col = bpy.data.collections.new(_unique_name(f"{other.name} Combat FX", bpy.data.collections))
+                    dup_col[VFX_OWNER_PROP] = fresh
+                    dup_col[targets.ROLE_PROP] = VFX_ROLE
+                    if scene_root is not None:
+                        scene_root.children.link(dup_col)
+                    for child in other_vfx:
+                        for old_c in list(child.users_collection):
+                            if old_c in owned_cols:
+                                old_c.objects.unlink(child)
+                        if child.name not in dup_col.objects:
+                            dup_col.objects.link(child)
                 elif VFX_STATE_PROP in other.keys():
                     # Duplicate without its own FX objects should not falsely claim the original's FX.
                     del other[VFX_STATE_PROP]
@@ -1686,10 +1713,10 @@ def remove_fx(target: bpy.types.Object | None) -> bool:
     for obj in objects:
         bpy.data.objects.remove(obj, do_unlink=True)
 
-    # Remove owned collections (only when owned by `owner` and not a scene root).
+    # Remove owned collections (only when owned by `owner`, empty, and not a scene root).
     scene_roots = {sc.collection for sc in bpy.data.scenes}
     for col in collections:
-        if col not in scene_roots:
+        if col not in scene_roots and not col.objects and not col.children:
             try:
                 bpy.data.collections.remove(col)
             except ReferenceError:

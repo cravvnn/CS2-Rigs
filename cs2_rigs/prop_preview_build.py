@@ -93,7 +93,7 @@ def _harden_materials(objects: list[bpy.types.Object]) -> None:
             if mat is None or id(mat) in seen:
                 continue
             seen.add(id(mat))
-            if not mat.use_nodes or mat.node_tree is None:
+            if mat.node_tree is None:
                 continue
             shader = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
             if shader is None:

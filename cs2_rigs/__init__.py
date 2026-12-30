@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+from dataclasses import replace as dc_replace
 import functools
 import platform
 import shutil
@@ -971,8 +972,32 @@ def _sync_world_fx_controls(context, root: bpy.types.Object | None = None) -> No
         _syncing_world_fx = False
 
 
+def _on_util_fx_field_changed(self, context, field_name: str, value) -> None:
+    """Update ONLY `field_name` on the selected Utility FX root so stale sliders never clobber other fields."""
+    if _syncing_world_fx or context is None:
+        return
+    root = world_fx.utility_fx_root(getattr(context, "active_object", None))
+    if root is None:
+        return
+    existing = world_fx.utility_fx_state(root)
+    if existing is not None:
+        state = dc_replace(existing, **{field_name: value})
+    else:
+        state = _util_state_from_wm(self)
+    try:
+        sess = session.get()
+    except RuntimeError:
+        sess = None
+    try:
+        world_fx.update_utility_fx(context, sess, root, state)
+        _sync_world_fx_controls(context, root=root)
+    except Exception as exc:
+        log_mod.logger.exception("updating utility FX settings failed")
+        self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update Utility FX."
+
+
 def _on_util_fx_setting_changed(self, context) -> None:
-    """Rebuild the selected Utility FX root live when any N-panel slider changes."""
+    """Fallback rebuild callback when no single field name is specified."""
     if _syncing_world_fx or context is None:
         return
     root = world_fx.utility_fx_root(getattr(context, "active_object", None))
@@ -989,6 +1014,31 @@ def _on_util_fx_setting_changed(self, context) -> None:
     except Exception as exc:
         log_mod.logger.exception("updating utility FX settings failed")
         self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update Utility FX."
+
+
+_MSGBUS_OWNER = object()
+
+
+def _on_active_object_changed() -> None:
+    """Sync Utility FX & Combat VFX controls whenever the active object changes in the viewport."""
+    context = bpy.context
+    if context is None or getattr(context, "window_manager", None) is None:
+        return
+    active = getattr(context, "active_object", None)
+    if active is not None and world_fx.utility_fx_root(active) is not None:
+        _sync_world_fx_controls(context)
+    if active is not None and importer.weapon_root(active) is not None:
+        _sync_vfx_controls(context)
+
+
+def _subscribe_selection_msgbus() -> None:
+    bpy.msgbus.clear_by_owner(_MSGBUS_OWNER)
+    bpy.msgbus.subscribe_rna(
+        key=(bpy.types.LayerObjects, "active"),
+        owner=_MSGBUS_OWNER,
+        args=(),
+        notify=_on_active_object_changed,
+    )
 
 
 def _weather_state_from_wm(wm, *, base: wf_core.WeatherState | None = None) -> wf_core.WeatherState:
@@ -1067,6 +1117,7 @@ def _on_weather_setting_changed(self, context) -> None:
     state = _weather_state_from_wm(self, base=existing)
     try:
         world_fx.apply_weather(context, state)
+        _sync_live_controls(context)
     except Exception as exc:
         log_mod.logger.exception("updating weather settings failed")
         self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update Weather."
@@ -1555,6 +1606,7 @@ def _sync_to_scene(context: bpy.types.Context) -> None:
 def _on_file_loaded(*_args) -> None:
     """After a file opens, relink maps and fill the lists from the cache when it is already there."""
     global _glove_job, _finish_job
+    _subscribe_selection_msgbus()
     _patch_slot_cache.clear()
     _patch_slot_items.clear()
     _invalidate_thumbnail_count()
@@ -4795,6 +4847,7 @@ class CS2RIG_OT_apply_weather(bpy.types.Operator):
         state = _weather_state_from_wm(wm, base=existing)
         world_fx.apply_weather(context, state)
         _sync_weather_controls(context)
+        _sync_live_controls(context)
         spec = wf_core.WEATHER_SPECS[state.weather_type]
         self.report({"INFO"}, f"Applied {spec.label}.")
         return {"FINISHED"}
@@ -6328,6 +6381,7 @@ def register():
         bpy.app.handlers.load_pre.append(_forget_live_crop)
     if _on_file_loaded not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_file_loaded)
+    _subscribe_selection_msgbus()
     _start_log()
     updater.start_check(_addon_version())
     session.start_converter_download(can_switch=_no_active_jobs, on_ready=_on_converter_ready)
@@ -7204,21 +7258,21 @@ def register():
         description="Freeze Frame for stills/thumbnails, or Animated for keyframed bloom/detonation",
         items=_util_fx_mode_items,
         default=wf_core.MODE_FREEZE,
-        update=_on_util_fx_setting_changed,
+        update=lambda self, ctx: _on_util_fx_field_changed(self, ctx, "mode", str(self.cs2rig_util_fx_mode)),
     )
     wm.cs2rig_util_smoke_style = EnumProperty(
         name="Smoke Style",
         description="Volumetric Dome (fast Cycles & EEVEE) or CS2 Sprite Cloud (authentic billboard cluster)",
         items=_util_smoke_style_items,
         default=wf_core.SMOKE_STYLE_VOLUMETRIC,
-        update=_on_util_fx_setting_changed,
+        update=lambda self, ctx: _on_util_fx_field_changed(self, ctx, "smoke_style", str(self.cs2rig_util_smoke_style)),
     )
     wm.cs2rig_util_smoke_tint = EnumProperty(
         name="Smoke Tint",
         description="CS2 team tint for Smoke Grenades (Neutral, CT Cool, or T Warm)",
         items=_util_smoke_tint_items,
         default=wf_core.TEAM_TINT_NEUTRAL,
-        update=_on_util_fx_setting_changed,
+        update=lambda self, ctx: _on_util_fx_field_changed(self, ctx, "team_tint", str(self.cs2rig_util_smoke_tint)),
     )
     wm.cs2rig_util_phase = FloatProperty(
         name="Phase",
@@ -7227,7 +7281,7 @@ def register():
         max=1.0,
         default=0.65,
         precision=2,
-        update=_on_util_fx_setting_changed,
+        update=lambda self, ctx: _on_util_fx_field_changed(self, ctx, "phase", float(self.cs2rig_util_phase)),
     )
     wm.cs2rig_util_start_frame = IntProperty(
         name="Start Frame",
@@ -7235,7 +7289,7 @@ def register():
         min=1,
         max=100000,
         default=1,
-        update=_on_util_fx_setting_changed,
+        update=lambda self, ctx: _on_util_fx_field_changed(self, ctx, "start_frame", max(1, int(self.cs2rig_util_start_frame))),
     )
     wm.cs2rig_util_intensity = FloatProperty(
         name="Intensity",
@@ -7245,7 +7299,7 @@ def register():
         soft_max=3.0,
         default=1.0,
         precision=2,
-        update=_on_util_fx_setting_changed,
+        update=lambda self, ctx: _on_util_fx_field_changed(self, ctx, "intensity", float(self.cs2rig_util_intensity)),
     )
     wm.cs2rig_util_scale = FloatProperty(
         name="Scale",
@@ -7256,7 +7310,7 @@ def register():
         soft_max=2.5,
         default=1.0,
         precision=2,
-        update=_on_util_fx_setting_changed,
+        update=lambda self, ctx: _on_util_fx_field_changed(self, ctx, "scale", float(self.cs2rig_util_scale)),
     )
     wm.cs2rig_util_seed = IntProperty(
         name="Seed",
@@ -7264,7 +7318,7 @@ def register():
         min=0,
         max=10000,
         default=0,
-        update=_on_util_fx_setting_changed,
+        update=lambda self, ctx: _on_util_fx_field_changed(self, ctx, "seed", int(self.cs2rig_util_seed)),
     )
     wm.cs2rig_weather_kind = EnumProperty(
         name="Weather",
@@ -7359,6 +7413,7 @@ def unregister():
         bpy.app.handlers.load_pre.remove(_forget_live_crop)
     if _on_file_loaded in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_file_loaded)
+    bpy.msgbus.clear_by_owner(_MSGBUS_OWNER)
     mapcrop_mod.stop_live_crop(None, restore=False)
     session.stop_converter_download()
     _cancel_jobs()

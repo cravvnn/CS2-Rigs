@@ -217,13 +217,39 @@ def _resolve_utility_owner(root: bpy.types.Object) -> str:
                 return (c_count, col_match, no_dup)
 
             keeper = max(candidates, key=_score)
+            scene_root = None
+            if owned_cols:
+                for sc in bpy.data.scenes:
+                    if owned_cols[0].name in sc.collection.children:
+                        scene_root = sc.collection
+                        break
+            if scene_root is None and bpy.context.scene is not None:
+                scene_root = bpy.context.scene.collection
+
             for other in candidates:
                 if other is keeper:
                     continue
                 fresh = uuid.uuid4().hex
                 other[WORLD_FX_OWNER_PROP] = fresh
-                if _utility_child_count(other, old) > 0:
-                    _retag_utility_children(other, old, fresh)
+                other_kids = [
+                    child
+                    for child in other.children_recursive
+                    if child.get(targets.ROLE_PROP) == WORLD_FX_ROLE and child.get(WORLD_FX_OWNER_PROP) == old
+                ]
+                for child in other_kids:
+                    child[WORLD_FX_OWNER_PROP] = fresh
+                # Move the separated duplicate (root + children) into its own collection so deleting the original never unlinks it.
+                dup_col = bpy.data.collections.new(_unique_name(f"{other.name} Col", bpy.data.collections))
+                dup_col[WORLD_FX_OWNER_PROP] = fresh
+                dup_col[targets.ROLE_PROP] = WORLD_FX_ROLE
+                if scene_root is not None:
+                    scene_root.children.link(dup_col)
+                for obj in (other, *other_kids):
+                    for old_c in list(obj.users_collection):
+                        if old_c in owned_cols:
+                            old_c.objects.unlink(obj)
+                    if obj.name not in dup_col.objects:
+                        dup_col.objects.link(obj)
             return str(root.get(WORLD_FX_OWNER_PROP, ""))
         return old
 
@@ -582,6 +608,8 @@ def _make_additive_material(
         mat.use_nodes = True
     mat.surface_render_method = "BLENDED"
     mat.use_backface_culling = False
+    if hasattr(mat, "cycles") and hasattr(mat.cycles, "emission_sampling"):
+        mat.cycles.emission_sampling = "NONE"
 
     tree = mat.node_tree
     tree.nodes.clear()
@@ -751,6 +779,8 @@ def _make_lit_smoke_material(
         mat.use_nodes = True
     mat.surface_render_method = "BLENDED"
     mat.use_backface_culling = False
+    if hasattr(mat, "cycles") and hasattr(mat.cycles, "emission_sampling"):
+        mat.cycles.emission_sampling = "NONE"
 
     tree = mat.node_tree
     tree.nodes.clear()
@@ -1035,6 +1065,8 @@ def _make_char_ground_material(name: str, owner: str, *, is_incendiary: bool = F
         mat.use_nodes = True
     mat.surface_render_method = "BLENDED"
     mat.use_backface_culling = False
+    if hasattr(mat, "cycles") and hasattr(mat.cycles, "emission_sampling"):
+        mat.cycles.emission_sampling = "NONE"
 
     tree = mat.node_tree
     tree.nodes.clear()
@@ -1116,6 +1148,8 @@ def _make_shockwave_ring_material(name: str, owner: str, opacity: float) -> bpy.
         mat.use_nodes = True
     mat.surface_render_method = "BLENDED"
     mat.use_backface_culling = False
+    if hasattr(mat, "cycles") and hasattr(mat.cycles, "emission_sampling"):
+        mat.cycles.emission_sampling = "NONE"
 
     tree = mat.node_tree
     tree.nodes.clear()
@@ -2138,7 +2172,7 @@ def _cleanup_utility_children(owner: str, *, keep_root: bpy.types.Object | None 
 
     scene_roots = {sc.collection for sc in bpy.data.scenes}
     for col in cols:
-        if col not in scene_roots:
+        if col not in scene_roots and not col.objects and not col.children:
             try:
                 bpy.data.collections.remove(col)
             except ReferenceError:
@@ -2290,6 +2324,8 @@ def _make_rain_material(name: str, owner: str, color_rgb: tuple[float, float, fl
         mat.use_nodes = True
     mat.surface_render_method = "BLENDED"
     mat.use_backface_culling = False
+    if hasattr(mat, "cycles") and hasattr(mat.cycles, "emission_sampling"):
+        mat.cycles.emission_sampling = "NONE"
 
     tree = mat.node_tree
     tree.nodes.clear()
@@ -2385,6 +2421,8 @@ def _make_splash_material(name: str, owner: str, color_rgb: tuple[float, float, 
         mat.use_nodes = True
     mat.surface_render_method = "BLENDED"
     mat.use_backface_culling = False
+    if hasattr(mat, "cycles") and hasattr(mat.cycles, "emission_sampling"):
+        mat.cycles.emission_sampling = "NONE"
 
     tree = mat.node_tree
     tree.nodes.clear()
@@ -2472,6 +2510,8 @@ def _make_snow_material(name: str, owner: str, color_rgb: tuple[float, float, fl
         mat.use_nodes = True
     mat.surface_render_method = "BLENDED"
     mat.use_backface_culling = False
+    if hasattr(mat, "cycles") and hasattr(mat.cycles, "emission_sampling"):
+        mat.cycles.emission_sampling = "NONE"
 
     tree = mat.node_tree
     tree.nodes.clear()
@@ -2532,6 +2572,8 @@ def _make_ember_material(name: str, owner: str, color_rgb: tuple[float, float, f
         mat.use_nodes = True
     mat.surface_render_method = "BLENDED"
     mat.use_backface_culling = False
+    if hasattr(mat, "cycles") and hasattr(mat.cycles, "emission_sampling"):
+        mat.cycles.emission_sampling = "NONE"
 
     tree = mat.node_tree
     tree.nodes.clear()
@@ -3088,7 +3130,7 @@ def remove_weather(scene: bpy.types.Scene | None = None) -> bool:
 
     scene_roots = {sc.collection for sc in bpy.data.scenes}
     for col in cols:
-        if col not in scene_roots:
+        if col not in scene_roots and not col.objects and not col.children:
             try:
                 bpy.data.collections.remove(col)
             except ReferenceError:
@@ -3226,6 +3268,8 @@ def apply_weather(
     col.objects.link(emitter)
     emitter.parent = root
     emitter.visible_shadow = False
+    if spec.kind == "embers" and hasattr(emitter, "visible_volume_scatter"):
+        emitter.visible_volume_scatter = False
     emitter[targets.ROLE_PROP] = WEATHER_ROLE
     emitter[WEATHER_OWNER_PROP] = owner
     emitter[WEATHER_PART_PROP] = f"weather_{spec.kind}"
