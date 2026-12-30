@@ -1,18 +1,31 @@
-"""Pure-Python data model, category tree, filtering, layout, and hit testing for the Combat FX Browser.
+"""Pure-Python data model, category tree, filtering, layout, and hit testing for the Live FX Browser.
 
+Unifies Weapon Combat FX presets, CS2 weapon firing profiles, Utility Grenades, and Weather.
 No Blender imports here; cs2_rigs/vfx_browser.py draws what this module computes.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Iterable
 
 from . import combat_vfx as vfx_mod
+from . import world_fx as wf_mod
 
 ALL_NODE = "all"
 PRESET_NODE = "preset"
+UTILITY_NODE = "utility"
+WEATHER_NODE = "weather"
 WEAPON_NODE = "weapon"
+
+BUILD_PREVIEW_BTN = "build_previews"
+
+STRIP_FRAMES = 12
+STRIP_FRAME_W = 384
+STRIP_FRAME_H = 216
+STRIP_W = STRIP_FRAMES * STRIP_FRAME_W
+STRIP_H = STRIP_FRAME_H
 
 WEAPON_CLASS_SUBCATEGORIES: tuple[str, ...] = (
     "rifle",
@@ -37,12 +50,24 @@ WEAPON_CLASS_LABELS: dict[str, str] = {
 
 SCROLLBAR_GRAB = 12.0  # strip width at a column's right edge (before UI scale) that grabs its scrollbar
 
+_SAFE_RE = re.compile(r"[^a-z0-9_-]+")
+
+
+def strip_filename(kind: str, key: str) -> str:
+    """Deterministic cached PNG contact-sheet filename for `(kind, key)`."""
+    safe_kind = _SAFE_RE.sub("_", str(kind).strip().lower()).strip("_") or "fx"
+    safe_key = _SAFE_RE.sub("_", str(key).strip().lower()).strip("_") or "item"
+    return f"{safe_kind}__{safe_key}.png"
+
+
+strip_name = strip_filename
+
 
 @dataclass(frozen=True)
 class VfxItem:
-    """One selectable entry in the Combat FX Browser."""
+    """One selectable entry in the unified Live FX Browser."""
 
-    kind: str  # "preset" | "weapon"
+    kind: str  # "preset" | "utility" | "weather" | "weapon"
     key: str
     label: str
     category: str
@@ -67,6 +92,10 @@ class BrowseNode:
             return True
         if self.key == PRESET_NODE:
             return item.kind == "preset"
+        if self.key == UTILITY_NODE:
+            return item.kind == "utility"
+        if self.key == WEATHER_NODE:
+            return item.kind == "weather"
         if self.key == WEAPON_NODE:
             return item.kind == "weapon"
         if self.key in WEAPON_CLASS_SUBCATEGORIES:
@@ -111,11 +140,79 @@ def _weapon_description(profile: vfx_mod.WeaponVfxProfile) -> str:
     return " · ".join(parts)
 
 
+def build_utility_items() -> list[VfxItem]:
+    """Build Utility Grenade items, exposing both Volumetric Smoke and CS2 Sprite Cloud."""
+    items: list[VfxItem] = []
+    for key in wf_mod.UTILITY_ORDER:
+        spec = wf_mod.UTILITY_SPECS[key]
+        if key == "smoke_grenade":
+            items.append(
+                VfxItem(
+                    kind="utility",
+                    key="smoke_grenade",
+                    label="Smoke Grenade",
+                    category="utility",
+                    subtitle="Utility · Volumetric Dome",
+                    description=spec.description,
+                    swatches=spec.swatches,
+                    badge="SMOKE",
+                )
+            )
+            items.append(
+                VfxItem(
+                    kind="utility",
+                    key="smoke_sprite",
+                    label="Smoke Grenade (CS2 Sprite Cloud)",
+                    category="utility",
+                    subtitle="Utility · CS2 Sprite Cloud",
+                    description="Authentic CS2 point-cloud billboard cluster of lit smokeloop puffs in a billowing dome",
+                    swatches=spec.swatches,
+                    badge="SPRITE",
+                )
+            )
+        else:
+            items.append(
+                VfxItem(
+                    kind="utility",
+                    key=spec.key,
+                    label=spec.label,
+                    category="utility",
+                    subtitle=f"Utility · {spec.badge.title()}",
+                    description=spec.description,
+                    swatches=spec.swatches,
+                    badge=spec.badge,
+                )
+            )
+    return items
+
+
+def build_weather_items() -> list[VfxItem]:
+    """Build Weather items from `core.world_fx.WEATHER_ORDER`."""
+    items: list[VfxItem] = []
+    for key in wf_mod.WEATHER_ORDER:
+        spec = wf_mod.WEATHER_SPECS[key]
+        items.append(
+            VfxItem(
+                kind="weather",
+                key=spec.key,
+                label=spec.label,
+                category="weather",
+                subtitle=f"Weather · {spec.kind.title()}",
+                description=spec.description,
+                swatches=spec.swatches,
+                badge=spec.badge,
+            )
+        )
+    return items
+
+
 def build_items(
     presets: Iterable[vfx_mod.VfxPreset] | dict[str, vfx_mod.VfxPreset],
     profiles: Iterable[vfx_mod.WeaponVfxProfile] | dict[str, vfx_mod.WeaponVfxProfile],
+    *,
+    include_world_fx: bool = True,
 ) -> list[VfxItem]:
-    """Build the unified list of Combat FX presets and CS2 weapon VFX profiles."""
+    """Build the unified list of Weapon FX presets, Utility Grenades, Weather, and CS2 weapon profiles."""
     items: list[VfxItem] = []
 
     preset_list = list(presets.values()) if isinstance(presets, dict) else list(presets)
@@ -139,6 +236,10 @@ def build_items(
             )
         )
 
+    if include_world_fx:
+        items.extend(build_utility_items())
+        items.extend(build_weather_items())
+
     profile_list = list(profiles.values()) if isinstance(profiles, dict) else list(profiles)
     for profile in sorted(profile_list, key=lambda p: p.label.casefold()):
         swatches = (profile.flash_color, profile.tracer_color, profile.smoke_color)
@@ -159,12 +260,28 @@ def build_items(
 
 
 def build_tree(items: list[VfxItem]) -> list[BrowseNode]:
-    """Build the left category tree for Combat FX presets and weapon classes."""
+    """Build the left category tree for Weapon FX, Utility Grenades, Weather, and Weapon Profiles."""
+    has_utility = any(item.kind == "utility" for item in items)
+    has_weather = any(item.kind == "weather" for item in items)
     has_weapons = any(item.kind == "weapon" for item in items)
     present_classes = {item.category for item in items if item.kind == "weapon"}
     nodes: list[BrowseNode] = [
-        BrowseNode(ALL_NODE, "All Combat FX", 0),
-        BrowseNode(PRESET_NODE, "FX Presets", 0),
+        BrowseNode(ALL_NODE, "All FX", 0),
+        BrowseNode(PRESET_NODE, "Weapon FX Presets", 0),
+        BrowseNode(
+            UTILITY_NODE,
+            "Utility Grenades",
+            0,
+            dimmed=not has_utility,
+            reason="" if has_utility else "No utility grenades loaded",
+        ),
+        BrowseNode(
+            WEATHER_NODE,
+            "Weather",
+            0,
+            dimmed=not has_weather,
+            reason="" if has_weather else "No weather presets loaded",
+        ),
         BrowseNode(
             WEAPON_NODE,
             "Weapon Profiles",
@@ -187,12 +304,29 @@ def build_tree(items: list[VfxItem]) -> list[BrowseNode]:
     return nodes
 
 
+def initial_node_index(tree: list[BrowseNode], initial_tab: str) -> int:
+    """Resolve an `initial_tab` ('all', 'weapon', 'preset', 'utility', 'weather') to a tree index."""
+    tab = str(initial_tab or "all").strip().lower()
+    target_key = {
+        "all": ALL_NODE,
+        "weapon": PRESET_NODE,
+        "preset": PRESET_NODE,
+        "weapons": WEAPON_NODE,
+        "utility": UTILITY_NODE,
+        "weather": WEATHER_NODE,
+    }.get(tab, ALL_NODE)
+    for idx, node in enumerate(tree):
+        if node.key == target_key:
+            return idx
+    return 0
+
+
 def matches(item: VfxItem, query: str) -> bool:
     """Every whitespace-separated word of `query` appears somewhere in the item's text."""
     words = query.lower().split()
     if not words:
         return True
-    haystack = f"{item.label} {item.key} {item.category} {item.subtitle} {item.description} {item.badge}".lower()
+    haystack = f"{item.label} {item.key} {item.kind} {item.category} {item.subtitle} {item.description} {item.badge}".lower()
     return all(word in haystack for word in words)
 
 
@@ -238,6 +372,7 @@ class Layout:
     scale: float
     panel: Rect
     header: Rect
+    build_preview_btn: Rect  # "Build All Previews" / "Cancel" button in header
     close: Rect
     tree: Rect
     search: Rect
@@ -264,7 +399,7 @@ def compute_layout(
     ui_scale: float = 1.0,
     covered: tuple[float, float, float, float] = (0, 0, 0, 0),
 ) -> Layout:
-    """Place the Combat FX Browser in a viewport region, dodging Region Overlap chrome."""
+    """Place the Live FX Browser in a viewport region, dodging Region Overlap chrome."""
     s = max(0.5, float(ui_scale))
     pad = round(10 * s)
     margin = round(24 * s)
@@ -273,8 +408,8 @@ def compute_layout(
         left = right = 0.0
     room_w = max(0.0, width - left - right)
     room_h = max(0.0, height - bottom - top)
-    panel_w = max(0.0, min(room_w - 2 * margin, round(1180 * s)))
-    panel_h = max(0.0, min(room_h - 2 * margin, round(660 * s)))
+    panel_w = max(0.0, min(room_w - 2 * margin, round(1220 * s)))
+    panel_h = max(0.0, min(room_h - 2 * margin, round(680 * s)))
     panel = Rect(
         round(left + (room_w - panel_w) / 2),
         round(bottom + (room_h - panel_h) / 2),
@@ -287,11 +422,20 @@ def compute_layout(
     footer = Rect(panel.x, panel.y, panel.w, footer_h)
     close = Rect(header.right - header_h, header.y, header_h, header_h)
 
+    bp_w = min(round(142 * s), max(0.0, header.w * 0.28))
+    bp_h = round(22 * s)
+    build_preview_btn = Rect(
+        max(header.x + pad, close.x - bp_w - round(6 * s)),
+        header.y + (header.h - bp_h) / 2,
+        bp_w,
+        bp_h,
+    )
+
     body_h = max(0.0, header.y - footer.top - pad)
     body = Rect(panel.x + pad, footer.top, max(0.0, panel.w - 2 * pad), body_h)
 
-    tree_w = min(round(210 * s), body.w * 0.24)
-    preview_w = min(round(400 * s), body.w * 0.38)
+    tree_w = min(round(215 * s), body.w * 0.24)
+    preview_w = min(round(440 * s), body.w * 0.40)
     list_w = max(0.0, body.w - tree_w - preview_w - 2 * pad)
 
     tree = Rect(body.x, body.y, tree_w, body.h)
@@ -313,7 +457,7 @@ def compute_layout(
     apply_close_btn = Rect(apply_btn.right + btn_gap, btn_y, apply_close_w, btn_h)
 
     avail_h = max(0.0, preview.top - pad - (btn_y + btn_h + pad))
-    caption_h = min(avail_h * 0.42, round(130 * s))
+    caption_h = min(avail_h * 0.36, round(122 * s))
     stage_gap = round(8 * s) if avail_h > caption_h + round(24 * s) else 0.0
     stage_h = max(0.0, avail_h - caption_h - stage_gap)
     stage_y = preview.top - pad - stage_h
@@ -324,6 +468,7 @@ def compute_layout(
         scale=s,
         panel=panel,
         header=header,
+        build_preview_btn=build_preview_btn,
         close=close,
         tree=tree,
         search=search,
@@ -406,11 +551,13 @@ def hit_test(
     *,
     has_selection: bool = True,
 ) -> tuple[str, int]:
-    """Identify what is under `(x, y)` in the Combat FX Browser."""
+    """Identify what is under `(x, y)` in the Live FX Browser."""
     if not lay.panel.contains(x, y):
         return ("outside", -1)
     if lay.close.contains(x, y):
         return ("close", -1)
+    if lay.build_preview_btn.contains(x, y):
+        return (BUILD_PREVIEW_BTN, -1)
     for name, view, rows, scroll in (
         ("tree", lay.tree, tree_rows, tree_scroll),
         ("list", lay.list, list_rows, list_scroll),

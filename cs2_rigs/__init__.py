@@ -16,7 +16,7 @@ from bpy_extras.io_utils import ImportHelper
 
 from . import attachments as attachment_mod
 from . import campath as campath_mod
-from . import clip_browser, clip_previews, combat_vfx, eyes, fp_rig, gloves, hdri, importer, loadouts, mapcrop as mapcrop_mod, maplive as maplive_mod, mapnav, maps, nla, paint, patches, props as props_mod, rig, session, stickers, studio, studio_browser, updater, vfx_browser, viewmodel, weapon_rig
+from . import clip_browser, clip_previews, combat_vfx, eyes, fp_rig, fx_previews, gloves, hdri, importer, loadouts, mapcrop as mapcrop_mod, maplive as maplive_mod, mapnav, maps, nla, paint, patches, prop_browser, props as props_mod, rig, session, stickers, studio, studio_browser, updater, vfx_browser, viewmodel, weapon_rig, world_fx, world_props
 from .core import attachments as attachments_core
 from .core import cache as cache_mod
 from .core import campath as campath_core
@@ -36,6 +36,7 @@ from .core import skins as skins_mod
 from .core import stickers as stickers_mod
 from .core import studio as studio_core
 from .core import viewmodel as vm_core
+from .core import world_fx as wf_core
 from .core.download import CLI_VERSION
 from .map_build import MAP_NAME_PROP, PROBE_INDEX_PROP, PROBE_LABEL_PROP, WORLD_KIND_PROP
 
@@ -88,11 +89,24 @@ _syncing_hdri = False
 _syncing_prop = False
 _syncing_live = False
 _syncing_vfx = False
+_syncing_world_fx = False
+_syncing_weather = False
 _vfx_preset_items: list[tuple[str, str, str]] = [
     (vfx_core.PRESETS[key].key, vfx_core.PRESETS[key].label, vfx_core.PRESETS[key].description)
     for key in vfx_core.PRESET_ORDER
 ]
 _vfx_mode_items: list[tuple[str, str, str]] = list(vfx_core.MODES)
+_util_fx_kind_items: list[tuple[str, str, str]] = [
+    (wf_core.UTILITY_SPECS[key].key, wf_core.UTILITY_SPECS[key].label, wf_core.UTILITY_SPECS[key].description)
+    for key in wf_core.UTILITY_ORDER
+]
+_util_fx_mode_items: list[tuple[str, str, str]] = list(wf_core.MODES)
+_util_smoke_style_items: list[tuple[str, str, str]] = list(wf_core.SMOKE_STYLES)
+_util_smoke_tint_items: list[tuple[str, str, str]] = list(wf_core.TEAM_TINTS)
+_weather_kind_items: list[tuple[str, str, str]] = [
+    (wf_core.WEATHER_SPECS[key].key, wf_core.WEATHER_SPECS[key].label, wf_core.WEATHER_SPECS[key].description)
+    for key in wf_core.WEATHER_ORDER
+]
 _sticker_slot_items: list[tuple[str, str, str]] = [
     (str(i), f"Slot {i + 1}", f"Weapon sticker slot {i + 1}")
     for i in range(stickers_mod.MAX_SLOTS)
@@ -912,6 +926,152 @@ def _on_vfx_setting_changed(self, context) -> None:
         self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update Combat VFX."
 
 
+def _util_state_from_wm(wm, fx_type: str | None = None, *, base: wf_core.UtilityFxState | None = None) -> wf_core.UtilityFxState:
+    key = fx_type or str(getattr(wm, "cs2rig_util_fx_kind", "smoke_grenade") or "smoke_grenade")
+    spec = wf_core.UTILITY_SPECS.get(key, wf_core.UTILITY_SPECS["smoke_grenade"])
+    return wf_core.UtilityFxState(
+        fx_type=spec.key,
+        mode=str(getattr(wm, "cs2rig_util_fx_mode", wf_core.MODE_FREEZE) or wf_core.MODE_FREEZE),
+        start_frame=max(1, int(getattr(wm, "cs2rig_util_start_frame", 1))),
+        phase=float(getattr(wm, "cs2rig_util_phase", spec.default_phase)),
+        scale=float(getattr(wm, "cs2rig_util_scale", 1.0)),
+        radius=base.radius if base is not None else spec.default_radius,
+        density=base.density if base is not None else spec.default_density,
+        intensity=float(getattr(wm, "cs2rig_util_intensity", spec.default_intensity)),
+        smoke_style=str(getattr(wm, "cs2rig_util_smoke_style", wf_core.SMOKE_STYLE_VOLUMETRIC) or wf_core.SMOKE_STYLE_VOLUMETRIC),
+        team_tint=str(getattr(wm, "cs2rig_util_smoke_tint", wf_core.TEAM_TINT_NEUTRAL) or wf_core.TEAM_TINT_NEUTRAL),
+        light_on=base.light_on if base is not None else True,
+        dissipate=base.dissipate if base is not None else False,
+        seed=int(getattr(wm, "cs2rig_util_seed", 0)),
+    )
+
+
+def _sync_world_fx_controls(context, root: bpy.types.Object | None = None) -> None:
+    """Sync Utility FX sliders to the selected utility FX root (zero converter I/O)."""
+    global _syncing_world_fx
+    if context is None or getattr(context, "window_manager", None) is None:
+        return
+    target = root if root is not None else world_fx.utility_fx_root(getattr(context, "active_object", None))
+    st = world_fx.utility_fx_state(target) if target is not None else None
+    if st is None:
+        return
+    wm = context.window_manager
+    _syncing_world_fx = True
+    try:
+        wm.cs2rig_util_fx_kind = st.fx_type if st.fx_type in wf_core.UTILITY_SPECS else "smoke_grenade"
+        wm.cs2rig_util_fx_mode = st.mode if st.mode in (wf_core.MODE_FREEZE, wf_core.MODE_ANIMATED) else wf_core.MODE_FREEZE
+        wm.cs2rig_util_smoke_style = st.smoke_style if st.smoke_style in (wf_core.SMOKE_STYLE_VOLUMETRIC, wf_core.SMOKE_STYLE_SPRITE) else wf_core.SMOKE_STYLE_VOLUMETRIC
+        wm.cs2rig_util_smoke_tint = st.team_tint if st.team_tint in wf_core.SMOKE_TINT_COLORS else wf_core.TEAM_TINT_NEUTRAL
+        wm.cs2rig_util_phase = max(0.0, min(1.0, float(st.phase)))
+        wm.cs2rig_util_start_frame = max(1, int(st.start_frame))
+        wm.cs2rig_util_intensity = max(0.05, min(6.0, float(st.intensity)))
+        wm.cs2rig_util_scale = max(0.15, min(5.0, float(st.scale)))
+        wm.cs2rig_util_seed = int(st.seed)
+    finally:
+        _syncing_world_fx = False
+
+
+def _on_util_fx_setting_changed(self, context) -> None:
+    """Rebuild the selected Utility FX root live when any N-panel slider changes."""
+    if _syncing_world_fx or context is None:
+        return
+    root = world_fx.utility_fx_root(getattr(context, "active_object", None))
+    if root is None:
+        return
+    existing = world_fx.utility_fx_state(root)
+    state = _util_state_from_wm(self, fx_type=existing.fx_type if existing is not None else None, base=existing)
+    try:
+        sess = session.get()
+    except RuntimeError:
+        sess = None
+    try:
+        world_fx.update_utility_fx(context, sess, root, state)
+    except Exception as exc:
+        log_mod.logger.exception("updating utility FX settings failed")
+        self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update Utility FX."
+
+
+def _weather_state_from_wm(wm, *, base: wf_core.WeatherState | None = None) -> wf_core.WeatherState:
+    wtype = str(getattr(wm, "cs2rig_weather_kind", "rain") or "rain")
+    spec = wf_core.WEATHER_SPECS.get(wtype, wf_core.WEATHER_SPECS["rain"])
+    return wf_core.WeatherState(
+        weather_type=spec.key,
+        freeze_mode=bool(getattr(wm, "cs2rig_weather_freeze", False)),
+        phase=base.phase if base is not None else 0.25,
+        intensity=float(getattr(wm, "cs2rig_weather_intensity", spec.default_intensity)),
+        density=spec.default_density,
+        wind_speed=float(getattr(wm, "cs2rig_weather_wind_speed", spec.default_wind_speed)),
+        wind_angle=float(getattr(wm, "cs2rig_weather_wind_angle", spec.default_wind_angle)),
+        particle_size=float(getattr(wm, "cs2rig_weather_drop_size", spec.default_particle_size)),
+        bounds_radius=float(getattr(wm, "cs2rig_weather_bounds", spec.default_bounds_radius)),
+        bounds_height=base.bounds_height if base is not None else spec.default_bounds_height,
+        floor_z=base.floor_z if base is not None else 0.0,
+        color=spec.default_color,
+        anisotropy=spec.default_anisotropy,
+        splashes=spec.default_splashes,
+        auto_wetness=bool(getattr(wm, "cs2rig_weather_auto_wet", spec.default_auto_wetness)),
+        seed=base.seed if base is not None else 0,
+    )
+
+
+def _sync_weather_controls(context) -> None:
+    """Sync Weather controls to the scene's active Weather system (zero I/O)."""
+    global _syncing_weather
+    if context is None or getattr(context, "window_manager", None) is None or getattr(context, "scene", None) is None:
+        return
+    st = world_fx.weather_state(context.scene)
+    if st is None:
+        return
+    wm = context.window_manager
+    _syncing_weather = True
+    try:
+        wm.cs2rig_weather_kind = st.weather_type if st.weather_type in wf_core.WEATHER_SPECS else "rain"
+        wm.cs2rig_weather_intensity = max(0.05, min(5.0, float(st.intensity)))
+        wm.cs2rig_weather_wind_speed = max(0.0, min(20.0, float(st.wind_speed)))
+        wm.cs2rig_weather_wind_angle = float(st.wind_angle) % 360.0
+        wm.cs2rig_weather_drop_size = max(0.2, min(4.0, float(st.particle_size)))
+        wm.cs2rig_weather_bounds = max(2.0, min(80.0, float(st.bounds_radius)))
+        wm.cs2rig_weather_freeze = bool(st.freeze_mode)
+        wm.cs2rig_weather_auto_wet = bool(st.auto_wetness)
+    finally:
+        _syncing_weather = False
+
+
+def _on_weather_kind_changed(self, context) -> None:
+    """Load default parameters for the chosen weather kind and update live if weather is active."""
+    global _syncing_weather
+    if _syncing_weather or context is None or getattr(context, "scene", None) is None:
+        return
+    spec = wf_core.WEATHER_SPECS.get(str(self.cs2rig_weather_kind), wf_core.WEATHER_SPECS["rain"])
+    _syncing_weather = True
+    try:
+        self.cs2rig_weather_intensity = spec.default_intensity
+        self.cs2rig_weather_wind_speed = spec.default_wind_speed
+        self.cs2rig_weather_wind_angle = spec.default_wind_angle
+        self.cs2rig_weather_drop_size = spec.default_particle_size
+        self.cs2rig_weather_bounds = spec.default_bounds_radius
+        self.cs2rig_weather_auto_wet = spec.default_auto_wetness
+    finally:
+        _syncing_weather = False
+    if world_fx.has_weather(context.scene):
+        _on_weather_setting_changed(self, context)
+
+
+def _on_weather_setting_changed(self, context) -> None:
+    """Update the active scene Weather system live when any slider changes."""
+    if _syncing_weather or context is None or getattr(context, "scene", None) is None:
+        return
+    if not world_fx.has_weather(context.scene):
+        return
+    existing = world_fx.weather_state(context.scene)
+    state = _weather_state_from_wm(self, base=existing)
+    try:
+        world_fx.apply_weather(context, state)
+    except Exception as exc:
+        log_mod.logger.exception("updating weather settings failed")
+        self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update Weather."
+
+
 def _sync_prop_controls(context) -> None:
     """Point the Props dropdown, C4 code and Cable Sag slider at the prop being acted on."""
     global _syncing_prop
@@ -996,6 +1156,7 @@ def _cancel_jobs() -> None:
     for job in (_map_job, _preview_job, _glove_job, _finish_job):
         if job is not None:
             job.cancel()
+    fx_previews.cancel_all()
     proc.kill_all()
 
 
@@ -1386,6 +1547,8 @@ def _sync_to_scene(context: bpy.types.Context) -> None:
     maplive_mod.validate(context.scene)
     maplive_mod.sync_lightmaps(context.scene)
     _sync_live_controls(context)
+    _sync_world_fx_controls(context)
+    _sync_weather_controls(context)
 
 
 @bpy.app.handlers.persistent
@@ -1423,6 +1586,8 @@ def _on_file_loaded(*_args) -> None:
             _sync_live_controls(context)
             _sync_studio_controls(context)
             _sync_vfx_controls(context)
+            _sync_world_fx_controls(context)
+            _sync_weather_controls(context)
             _sync_hdri_controls(context)
     except Exception:  # never stop a file from opening
         log_mod.logger.exception("filling the lists after opening a file failed")
@@ -4543,6 +4708,163 @@ class CS2RIG_OT_sync_vfx_fire_frame(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class CS2RIG_OT_spawn_utility_fx(bpy.types.Operator):
+    bl_idname = "cs2rig.spawn_utility_fx"
+    bl_label = "Add at 3D Cursor"
+    bl_description = "Spawn the selected CS2 Utility FX (Smoke, Molotov, Incendiary, HE Blast, or Flashbang) at the 3D cursor"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @_reports_errors
+    def execute(self, context):
+        wm = context.window_manager
+        try:
+            sess = session.get()
+        except RuntimeError:
+            sess = None
+        fx_type = str(wm.cs2rig_util_fx_kind or "smoke_grenade")
+        mode = str(wm.cs2rig_util_fx_mode or wf_core.MODE_FREEZE)
+        state = wf_core.default_utility_state(
+            fx_type,
+            start_frame=max(1, context.scene.frame_current),
+            mode=mode,
+            smoke_style=str(wm.cs2rig_util_smoke_style or wf_core.SMOKE_STYLE_VOLUMETRIC),
+            team_tint=str(wm.cs2rig_util_smoke_tint or wf_core.TEAM_TINT_NEUTRAL),
+            seed=int(wm.cs2rig_util_seed),
+        )
+        root = world_fx.spawn_utility_fx(context, sess, state)
+        if context.mode == "OBJECT" and root.name in context.view_layer.objects:
+            for obj in list(context.selected_objects):
+                obj.select_set(False)
+            root.select_set(True)
+            context.view_layer.objects.active = root
+        _sync_world_fx_controls(context, root=root)
+        spec = wf_core.UTILITY_SPECS[state.fx_type]
+        self.report({"INFO"}, f"Added {spec.label} at 3D cursor.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_remove_utility_fx(bpy.types.Operator):
+    bl_idname = "cs2rig.remove_utility_fx"
+    bl_label = "Remove Selected"
+    bl_description = "Remove the selected CS2 Utility FX and all its owned datablocks"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return world_fx.utility_fx_root(getattr(context, "active_object", None)) is not None
+
+    @_reports_errors
+    def execute(self, context):
+        root = world_fx.utility_fx_root(getattr(context, "active_object", None))
+        if root is None:
+            return {"CANCELLED"}
+        name = root.name
+        world_fx.remove_utility_fx(root)
+        self.report({"INFO"}, f"Removed {name}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_clear_world_fx(bpy.types.Operator):
+    bl_idname = "cs2rig.clear_world_fx"
+    bl_label = "Clear All Utility FX"
+    bl_description = "Remove every CS2 Utility FX in the current scene with zero leftover datablocks"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(world_fx.list_utility_fx_roots(getattr(context, "scene", None)))
+
+    @_reports_errors
+    def execute(self, context):
+        roots = list(world_fx.list_utility_fx_roots(context.scene))
+        removed = sum(1 for r in roots if world_fx.remove_utility_fx(r))
+        self.report({"INFO"}, f"Removed {removed} Utility FX.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_apply_weather(bpy.types.Operator):
+    bl_idname = "cs2rig.apply_weather"
+    bl_label = "Add Weather"
+    bl_description = "Add or update scene-level CS2 Weather (Rain, Heavy Storm, Snowfall, Blizzard, Atmospheric Fog, or Embers)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @_reports_errors
+    def execute(self, context):
+        wm = context.window_manager
+        existing = world_fx.weather_state(context.scene)
+        state = _weather_state_from_wm(wm, base=existing)
+        world_fx.apply_weather(context, state)
+        _sync_weather_controls(context)
+        spec = wf_core.WEATHER_SPECS[state.weather_type]
+        self.report({"INFO"}, f"Applied {spec.label}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_remove_weather(bpy.types.Operator):
+    bl_idname = "cs2rig.remove_weather"
+    bl_label = "Remove Weather"
+    bl_description = "Remove the scene-level CS2 Weather system with zero leftover datablocks"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return world_fx.has_weather(getattr(context, "scene", None))
+
+    @_reports_errors
+    def execute(self, context):
+        world_fx.remove_weather(context.scene)
+        self.report({"INFO"}, "Removed Weather.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_remove_world_prop(bpy.types.Operator):
+    bl_idname = "cs2rig.remove_world_prop"
+    bl_label = "Remove World Prop"
+    bl_description = "Remove the selected CS2 World Prop and all its owned datablocks"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return world_props.world_prop_root(getattr(context, "active_object", None)) is not None
+
+    @_reports_errors
+    def execute(self, context):
+        root = world_props.world_prop_root(getattr(context, "active_object", None))
+        if root is None:
+            return {"CANCELLED"}
+        name = root.name
+        world_props.remove_world_prop(root)
+        self.report({"INFO"}, f"Removed {name}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_build_fx_previews(bpy.types.Operator):
+    bl_idname = "cs2rig.build_fx_previews"
+    bl_label = "Build FX Previews"
+    bl_description = "Render looping 12-frame EEVEE preview strips for the Live FX Browser in the background"
+
+    @_reports_errors
+    def execute(self, context):
+        try:
+            preview_dir = session.get().cache.vfx_preview_dir
+        except RuntimeError:
+            preview_dir = session.cache_root() / "vfx_previews"
+        job = fx_previews.start_batch_build(preview_dir)
+        self.report({"INFO"}, f"Building {job.total} FX preview strips in the background.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_cancel_fx_previews(bpy.types.Operator):
+    bl_idname = "cs2rig.cancel_fx_previews"
+    bl_label = "Cancel FX Previews"
+    bl_description = "Stop the background FX preview strip build"
+
+    def execute(self, context):
+        fx_previews.cancel_batch()
+        self.report({"INFO"}, "Cancelled FX preview build.")
+        return {"FINISHED"}
+
+
 def _draw_update(layout) -> None:
     """The top row: whether a newer CS2 Rigs is out. Updating is always the user's choice."""
     if updater.status == "available":
@@ -5198,7 +5520,8 @@ def _draw_combat_vfx(layout, context, target: bpy.types.Object | None, wkey: str
         return
     body.use_property_split = True
     wm = context.window_manager
-    body.operator("cs2rig.browse_combat_vfx", icon="VIEWZOOM")
+    op = body.operator("cs2rig.browse_combat_vfx", text="Browse Live FX", icon="VIEWZOOM")
+    op.initial_tab = "weapon"
     body.prop(wm, "cs2rig_vfx_preset")
     body.prop(wm, "cs2rig_vfx_mode")
     active = combat_vfx.has_fx(target)
@@ -5357,6 +5680,9 @@ def _props_header(context, root: bpy.types.Object | None = None) -> str:
     if root is None:
         root = props_mod.find_prop(context)
     if root is None:
+        wprop = world_props.world_prop_root(getattr(context, "active_object", None))
+        if wprop is not None:
+            return wprop.name
         return "None"
     label = props_mod.prop_label(root)
     if props_mod.defuser_is(root):
@@ -5399,19 +5725,27 @@ def _draw_defuser_props(body, context, root: bpy.types.Object) -> None:
 
 def _draw_props(layout, context) -> None:
     root = props_mod.find_prop(context)
-    if root is None and not _prop_items:
+    wprop = world_props.world_prop_root(getattr(context, "active_object", None))
+    if root is None and wprop is None and not _prop_items:
         return
     body = _section(layout, "cs2rig_props", "Props", _props_header(context, root), default_closed=True)
     if body is None:
         return
     body.use_property_split = True
     wm = context.window_manager
-    body.prop(wm, "cs2rig_prop")
-    row = body.row(align=True)
-    row.operator("cs2rig.import_prop", icon="IMPORT")
-    row.operator("cs2rig.remove_prop", text="", icon="X")
+    body.operator("cs2rig.browse_world_props", text="Browse All CS2 Props", icon="VIEWZOOM")
+    if wprop is not None:
+        row = body.row(align=True)
+        row.label(text=wprop.name, icon="OBJECT_DATA")
+        row.operator("cs2rig.remove_world_prop", text="Remove World Prop", icon="X")
+    if _prop_items:
+        body.prop(wm, "cs2rig_prop")
+        row = body.row(align=True)
+        row.operator("cs2rig.import_prop", icon="IMPORT")
+        row.operator("cs2rig.remove_prop", text="", icon="X")
     if root is None:
-        body.label(text="C4, grenades, defuse kit, handheld defuser, Zeus x27 and the chicken.", icon="INFO")
+        if wprop is None:
+            body.label(text="C4, grenades, defuse kit, handheld defuser, Zeus x27 and the chicken.", icon="INFO")
         return
     if props_mod.is_c4(root):
         body.prop(wm, "cs2rig_c4_code")
@@ -5420,6 +5754,75 @@ def _draw_props(layout, context) -> None:
         _draw_defuser_props(body, context, root)
     else:
         body.label(text=f"{props_mod.prop_label(root)} is in the scene.", icon="OBJECT_DATA")
+
+
+def _world_fx_header(context) -> str:
+    util_roots = world_fx.list_utility_fx_roots(context.scene)
+    w_state = world_fx.weather_state(context.scene)
+    parts: list[str] = []
+    if len(util_roots) == 1:
+        st = world_fx.utility_fx_state(util_roots[0])
+        if st is not None and st.fx_type in wf_core.UTILITY_SPECS:
+            parts.append(wf_core.UTILITY_SPECS[st.fx_type].label)
+        else:
+            parts.append("1 Utility FX")
+    elif len(util_roots) > 1:
+        parts.append(f"{len(util_roots)} Utility FX")
+    if w_state is not None and w_state.weather_type in wf_core.WEATHER_SPECS:
+        parts.append(wf_core.WEATHER_SPECS[w_state.weather_type].label)
+    return " · ".join(parts) if parts else "Off"
+
+
+def _draw_world_fx(layout, context) -> None:
+    body = _section(layout, "cs2rig_world_fx", "World FX & Weather", _world_fx_header(context), default_closed=True)
+    if body is None:
+        return
+    body.use_property_split = True
+    wm = context.window_manager
+    op = body.operator("cs2rig.browse_combat_vfx", text="Browse Live FX", icon="VIEWZOOM")
+    op.initial_tab = "utility"
+
+    # Utility Grenades / World FX.
+    body.prop(wm, "cs2rig_util_fx_kind")
+    body.prop(wm, "cs2rig_util_fx_mode")
+    body.operator("cs2rig.spawn_utility_fx", text="Add at 3D Cursor", icon="ADD")
+
+    sel_root = world_fx.utility_fx_root(getattr(context, "active_object", None))
+    if sel_root is not None:
+        st = world_fx.utility_fx_state(sel_root)
+        body.label(text=sel_root.name, icon="EMPTY_AXIS")
+        if st is not None:
+            if st.fx_type == "smoke_grenade":
+                body.prop(wm, "cs2rig_util_smoke_style")
+                body.prop(wm, "cs2rig_util_smoke_tint")
+            if st.mode == wf_core.MODE_FREEZE:
+                body.prop(wm, "cs2rig_util_phase", slider=True)
+            else:
+                body.prop(wm, "cs2rig_util_start_frame")
+            body.prop(wm, "cs2rig_util_intensity", slider=True)
+            body.prop(wm, "cs2rig_util_scale", slider=True)
+            body.prop(wm, "cs2rig_util_seed")
+        body.operator("cs2rig.remove_utility_fx", text="Remove Selected", icon="X")
+
+    if world_fx.list_utility_fx_roots(context.scene):
+        body.operator("cs2rig.clear_world_fx", text="Clear All Utility FX", icon="TRASH")
+
+    # Weather System.
+    body.separator()
+    body.prop(wm, "cs2rig_weather_kind")
+    w_active = world_fx.has_weather(context.scene)
+    row = body.row(align=True)
+    row.operator("cs2rig.apply_weather", text="Update Weather" if w_active else "Add Weather", icon="MOD_FLUIDSIM")
+    if w_active:
+        row.operator("cs2rig.remove_weather", text="", icon="X")
+        body.prop(wm, "cs2rig_weather_intensity", slider=True)
+        body.prop(wm, "cs2rig_weather_wind_speed", slider=True)
+        body.prop(wm, "cs2rig_weather_wind_angle", slider=True)
+        body.prop(wm, "cs2rig_weather_drop_size", slider=True)
+        body.prop(wm, "cs2rig_weather_bounds", slider=True)
+        body.prop(wm, "cs2rig_weather_freeze")
+        if wm.cs2rig_weather_kind in ("rain", "heavy_storm"):
+            body.prop(wm, "cs2rig_weather_auto_wet")
 
 
 def _draw_map(
@@ -5653,6 +6056,13 @@ def _draw_tools(layout, context) -> None:
         row.operator("cs2rig.cancel_clip_previews", text="Cancel", icon="X")
     else:
         body.operator("cs2rig.build_clip_previews", icon="IMAGE_DATA")
+    fx_job = fx_previews.batch_job()
+    if fx_job is not None and fx_job.running:
+        row = body.row(align=True)
+        row.label(text=fx_job.progress, icon="TIME")
+        row.operator("cs2rig.cancel_fx_previews", text="Cancel", icon="X")
+    else:
+        body.operator("cs2rig.build_fx_previews", icon="RENDER_ANIMATION")
     body.operator("cs2rig.fix_eyes", icon="MATERIAL")
     body.operator("cs2rig.open_log_folder", icon="FILE_FOLDER")
 
@@ -5773,6 +6183,7 @@ class CS2RIG_PT_main(bpy.types.Panel):
             else:
                 _draw_pose(layout, context, armature)
         _draw_props(layout, context)
+        _draw_world_fx(layout, context)
         _draw_map(layout, context, scene_maps)
         _draw_studio(layout, context)
         _draw_tools(layout, context)
@@ -5881,6 +6292,14 @@ _classes = (
     CS2RIG_OT_apply_combat_vfx,
     CS2RIG_OT_remove_combat_vfx,
     CS2RIG_OT_sync_vfx_fire_frame,
+    CS2RIG_OT_spawn_utility_fx,
+    CS2RIG_OT_remove_utility_fx,
+    CS2RIG_OT_clear_world_fx,
+    CS2RIG_OT_apply_weather,
+    CS2RIG_OT_remove_weather,
+    CS2RIG_OT_remove_world_prop,
+    CS2RIG_OT_build_fx_previews,
+    CS2RIG_OT_cancel_fx_previews,
     CS2RIG_PT_main,
 )
 
@@ -5895,6 +6314,7 @@ def register():
     clip_browser.register()
     studio_browser.register()
     vfx_browser.register()
+    prop_browser.register()
     attachment_mod.register_handlers()
     if _forget_glove_job not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_forget_glove_job)
@@ -6773,14 +7193,159 @@ def register():
         default=True,
         update=_on_vfx_setting_changed,
     )
+    wm.cs2rig_util_fx_kind = EnumProperty(
+        name="Utility FX",
+        description="CS2 Utility Grenade or world effect to spawn at the 3D cursor",
+        items=_util_fx_kind_items,
+        default="smoke_grenade",
+    )
+    wm.cs2rig_util_fx_mode = EnumProperty(
+        name="Utility Mode",
+        description="Freeze Frame for stills/thumbnails, or Animated for keyframed bloom/detonation",
+        items=_util_fx_mode_items,
+        default=wf_core.MODE_FREEZE,
+        update=_on_util_fx_setting_changed,
+    )
+    wm.cs2rig_util_smoke_style = EnumProperty(
+        name="Smoke Style",
+        description="Volumetric Dome (fast Cycles & EEVEE) or CS2 Sprite Cloud (authentic billboard cluster)",
+        items=_util_smoke_style_items,
+        default=wf_core.SMOKE_STYLE_VOLUMETRIC,
+        update=_on_util_fx_setting_changed,
+    )
+    wm.cs2rig_util_smoke_tint = EnumProperty(
+        name="Smoke Tint",
+        description="CS2 team tint for Smoke Grenades (Neutral, CT Cool, or T Warm)",
+        items=_util_smoke_tint_items,
+        default=wf_core.TEAM_TINT_NEUTRAL,
+        update=_on_util_fx_setting_changed,
+    )
+    wm.cs2rig_util_phase = FloatProperty(
+        name="Phase",
+        description="Freeze-frame progression (0 = ignition/pop, 1 = full bloom/smoke). Updates live",
+        min=0.0,
+        max=1.0,
+        default=0.65,
+        precision=2,
+        update=_on_util_fx_setting_changed,
+    )
+    wm.cs2rig_util_start_frame = IntProperty(
+        name="Start Frame",
+        description="Timeline frame where the animated Utility FX begins",
+        min=1,
+        max=100000,
+        default=1,
+        update=_on_util_fx_setting_changed,
+    )
+    wm.cs2rig_util_intensity = FloatProperty(
+        name="Intensity",
+        description="Brightness and density multiplier for the selected Utility FX. Updates live",
+        min=0.05,
+        max=6.0,
+        soft_max=3.0,
+        default=1.0,
+        precision=2,
+        update=_on_util_fx_setting_changed,
+    )
+    wm.cs2rig_util_scale = FloatProperty(
+        name="Scale",
+        description="Overall size multiplier for the selected Utility FX. Updates live",
+        min=0.15,
+        max=5.0,
+        soft_min=0.4,
+        soft_max=2.5,
+        default=1.0,
+        precision=2,
+        update=_on_util_fx_setting_changed,
+    )
+    wm.cs2rig_util_seed = IntProperty(
+        name="Seed",
+        description="Random variation seed for smoke lobes, flames, embers, and shrapnel. Updates live",
+        min=0,
+        max=10000,
+        default=0,
+        update=_on_util_fx_setting_changed,
+    )
+    wm.cs2rig_weather_kind = EnumProperty(
+        name="Weather",
+        description="Scene-level CS2 Weather preset (Cycles & Blender 5.3 EEVEE)",
+        items=_weather_kind_items,
+        default="rain",
+        update=_on_weather_kind_changed,
+    )
+    wm.cs2rig_weather_intensity = FloatProperty(
+        name="Intensity",
+        description="Density and brightness multiplier for the active Weather system. Updates live",
+        min=0.05,
+        max=5.0,
+        soft_max=2.5,
+        default=1.0,
+        precision=2,
+        update=_on_weather_setting_changed,
+    )
+    wm.cs2rig_weather_wind_speed = FloatProperty(
+        name="Wind Speed",
+        description="Lateral wind velocity in metres per second. Updates live",
+        min=0.0,
+        max=20.0,
+        soft_max=10.0,
+        default=2.4,
+        precision=2,
+        update=_on_weather_setting_changed,
+    )
+    wm.cs2rig_weather_wind_angle = FloatProperty(
+        name="Wind Angle",
+        description="Wind direction angle in degrees around Z. Updates live",
+        min=0.0,
+        max=360.0,
+        default=25.0,
+        precision=1,
+        update=_on_weather_setting_changed,
+    )
+    wm.cs2rig_weather_drop_size = FloatProperty(
+        name="Drop Size",
+        description="Particle scale multiplier for rain streaks, snowflakes, or embers. Updates live",
+        min=0.2,
+        max=4.0,
+        soft_min=0.4,
+        soft_max=2.5,
+        default=1.0,
+        precision=2,
+        update=_on_weather_setting_changed,
+    )
+    wm.cs2rig_weather_bounds = FloatProperty(
+        name="Bounds Radius",
+        description="Horizontal radius of the weather volume around the scene anchor, in metres",
+        min=2.0,
+        max=80.0,
+        soft_min=4.0,
+        soft_max=32.0,
+        default=14.0,
+        precision=1,
+        update=_on_weather_setting_changed,
+    )
+    wm.cs2rig_weather_freeze = BoolProperty(
+        name="Freeze Motion",
+        description="Freeze weather particles in place for crisp still renders",
+        default=False,
+        update=_on_weather_setting_changed,
+    )
+    wm.cs2rig_weather_auto_wet = BoolProperty(
+        name="Auto Map Wetness",
+        description="Automatically dial up Live Map surface wetness when Rain or Heavy Storm is active",
+        default=True,
+        update=_on_weather_setting_changed,
+    )
     wm.cs2rig_error = StringProperty(name="Last Error")
 
 
 def unregister():
     global _exit_hooked, _map_job, _preview_job, _glove_job, _finish_job
+    prop_browser.unregister()
     vfx_browser.unregister()
     studio_browser.unregister()
     clip_browser.unregister()
+    fx_previews.cancel_all()
     attachment_mod.unregister_handlers()
     if _forget_glove_job in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_forget_glove_job)
@@ -6804,6 +7369,23 @@ def unregister():
     wm = bpy.types.WindowManager
     for name in (
         "cs2rig_error",
+        "cs2rig_weather_auto_wet",
+        "cs2rig_weather_freeze",
+        "cs2rig_weather_bounds",
+        "cs2rig_weather_drop_size",
+        "cs2rig_weather_wind_angle",
+        "cs2rig_weather_wind_speed",
+        "cs2rig_weather_intensity",
+        "cs2rig_weather_kind",
+        "cs2rig_util_seed",
+        "cs2rig_util_scale",
+        "cs2rig_util_intensity",
+        "cs2rig_util_start_frame",
+        "cs2rig_util_phase",
+        "cs2rig_util_smoke_tint",
+        "cs2rig_util_smoke_style",
+        "cs2rig_util_fx_mode",
+        "cs2rig_util_fx_kind",
         "cs2rig_vfx_smoke",
         "cs2rig_vfx_tracer",
         "cs2rig_vfx_shells",

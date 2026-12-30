@@ -84,6 +84,21 @@ class Cache:
         return self.version_dir / "vfx"
 
     @property
+    def vfx_preview_dir(self) -> Path:
+        """Cached 12-frame looping contact-sheet preview strips for the Live FX Browser."""
+        return self.version_dir / "vfx_previews"
+
+    @property
+    def world_props_file(self) -> Path:
+        """Indexed CS2 world prop catalogue scanned from pak01_dir.vpk and maps/*.vpk."""
+        return self.version_dir / "world_props.json"
+
+    @property
+    def prop_thumb_dir(self) -> Path:
+        """Cached 320x240 3D EEVEE thumbnails for the CS2 World Prop Browser."""
+        return self.version_dir / "prop_thumbs"
+
+    @property
     def materials_dir(self) -> Path:
         """Parsed material values, one small JSON per material."""
         return self.version_dir / "materials"

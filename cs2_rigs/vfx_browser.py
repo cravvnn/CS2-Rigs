@@ -1,27 +1,37 @@
-"""Full-viewport Combat FX Browser drawn over the 3D View with a pure-black, gridless preview stage.
+"""Full-viewport Live Animated FX Browser drawn over the 3D View with a pure-black, gridless stage.
 
-core/vfxbrowse.py computes the item list, category tree, filtering, layout, and hit targets;
-this module draws them with gpu and blf and runs the modal operator.
+Unifies Weapon Combat FX presets, CS2 weapon profiles, Utility Grenades, and Weather.
+Plays real 12-frame EEVEE horizontal contact-sheet strips live on the GPU at ~12 fps,
+automatically queuing lazy background strip renders when an uncached item is viewed.
 """
 
 from __future__ import annotations
 
-import math
+import sys
 import time
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from pathlib import Path
 
 import bpy
 import gpu
 from bpy.app.handlers import persistent
+from bpy.props import StringProperty
+from gpu_extras.batch import batch_for_shader
 
-from . import clip_browser, combat_vfx, importer, session, studio_browser
+from . import clip_browser, combat_vfx, fx_previews, importer, session, studio_browser, world_fx
 from .core import combat_vfx as vfx_core
 from .core import log as log_mod
 from .core import vfxbrowse as vb
+from .core import world_fx as wf_core
 
 # Pure black, zero-grid preview canvas.
 STAGE_BG: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
+_PREVIEW_IMG_PROP = "cs2rig_vfx_browser_preview"
 _DOUBLE_CLICK_SEC = 0.38
+_STRIP_CACHE_MAX = 24
+_PLAYBACK_FPS = 10.0
+_TIMER_INTERVAL = 0.08
 
 COLORS = dict(clip_browser.COLORS)
 COLORS.update(
@@ -32,6 +42,8 @@ COLORS.update(
         "btn-sec": (0.22, 0.22, 0.22, 1.0),
         "btn-sec-hot": (0.30, 0.30, 0.30, 1.0),
         "badge-preset": (0.95, 0.66, 0.26, 1.0),
+        "badge-utility": (0.92, 0.48, 0.28, 1.0),
+        "badge-weather": (0.42, 0.72, 0.96, 1.0),
         "badge-weapon": (0.45, 0.76, 0.90, 1.0),
         "badge-taser": (0.32, 0.86, 1.0, 1.0),
     }
@@ -42,14 +54,33 @@ def _baseline(r: vb.Rect, size: float) -> float:
     return r.y + (r.h - size * 0.72) / 2
 
 
+def _draw_strip_frame(r: vb.Rect, texture, frame_idx: int, total_frames: int = vb.STRIP_FRAMES) -> None:
+    """Draw one horizontal slice `[frame_idx / N, (frame_idx + 1) / N]` of a GPU contact-sheet strip."""
+    if r.w <= 0 or r.h <= 0 or texture is None or total_frames <= 0:
+        return
+    idx = int(frame_idx) % int(total_frames)
+    u0 = idx / float(total_frames)
+    u1 = (idx + 1) / float(total_frames)
+    shader = gpu.shader.from_builtin("IMAGE")
+    pos = [(r.x, r.y), (r.right, r.y), (r.right, r.top), (r.x, r.top)]
+    uvs = [(u0, 0.0), (u1, 0.0), (u1, 1.0), (u0, 1.0)]
+    batch = batch_for_shader(shader, "TRI_FAN", {"pos": pos, "texCoord": uvs})
+    gpu.state.blend_set("ALPHA")
+    shader.bind()
+    shader.uniform_sampler("image", texture)
+    batch.draw(shader)
+
+
 @dataclass
 class VfxBrowser:
-    """State of the open Combat FX Browser, independent of the modal operator."""
+    """State of the open Live FX Browser, independent of the modal operator."""
 
     items: list[vb.VfxItem]
     presets_by_key: dict[str, vfx_core.VfxPreset]
     profiles_by_key: dict[str, vfx_core.WeaponVfxProfile]
+    preview_dir: Path | None = None
     active_weapon_key: str = ""
+    initial_tab: str = "all"
     query: str = ""
     node: int = 0
     tree_scroll: float = 0.0
@@ -59,15 +90,19 @@ class VfxBrowser:
     focus: int = 0
     shown: vb.VfxItem | None = None
     message: str = ""
+    started: float = field(default_factory=time.monotonic)
     _last_click_time: float = 0.0
     _last_click_index: int = -1
+    _strip_images: OrderedDict[str, bpy.types.Image | None] = field(default_factory=OrderedDict)
+    _strip_textures: dict[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.tree = vb.build_tree(self.items)
+        self.node = vb.initial_node_index(self.tree, self.initial_tab)
         self.refilter()
         if self.visible and self.shown is None:
             self.focus = 0
-            self.shown = self.visible[0]
+            self.show(self.visible[0])
 
     def refilter(self) -> None:
         self.visible = vb.filter_items(self.items, self.tree[self.node], self.query)
@@ -79,7 +114,59 @@ class VfxBrowser:
 
     def show(self, item: vb.VfxItem | None) -> None:
         if item is not None:
+            if self.shown is None or (self.shown.kind, self.shown.key) != (item.kind, item.key):
+                self.started = time.monotonic()
             self.shown = item
+            if self.preview_dir is not None and not fx_previews.has_strip(self.preview_dir, item.kind, item.key):
+                fx_previews.request_preview(self.preview_dir, item.kind, item.key)
+
+    def strip_texture(self, item: vb.VfxItem):
+        """Return cached GPU texture for `item`'s 12-frame strip, or queue background rendering."""
+        fname = vb.strip_filename(item.kind, item.key)
+        if fname in self._strip_textures:
+            self._strip_images.move_to_end(fname)
+            return self._strip_textures[fname]
+        if self.preview_dir is None:
+            return None
+        path = self.preview_dir / fname
+        if not (path.is_file() and path.stat().st_size > 0):
+            fx_previews.request_preview(self.preview_dir, item.kind, item.key)
+            return None
+
+        while len(self._strip_images) >= _STRIP_CACHE_MAX:
+            oldest_key, _ = self._strip_images.popitem(last=False)
+            self._drop_strip_image(oldest_key)
+
+        try:
+            img = bpy.data.images.load(str(path), check_existing=False)
+            img[_PREVIEW_IMG_PROP] = True
+            tex = gpu.texture.from_image(img)
+            self._strip_images[fname] = img
+            self._strip_textures[fname] = tex
+            return tex
+        except (RuntimeError, OSError):
+            return None
+
+    def _drop_strip_image(self, key: str) -> None:
+        self._strip_textures.pop(key, None)
+        img = self._strip_images.pop(key, None)
+        if img is not None:
+            try:
+                bpy.data.images.remove(img)
+            except ReferenceError:
+                pass
+
+    def cleanup_previews(self) -> None:
+        """Free all temporary preview strip images from `bpy.data.images` (0 orphans)."""
+        for key in list(self._strip_images.keys()):
+            self._drop_strip_image(key)
+        self._strip_textures.clear()
+        self._strip_images.clear()
+        for img in [i for i in bpy.data.images if i.get(_PREVIEW_IMG_PROP)]:
+            try:
+                bpy.data.images.remove(img)
+            except ReferenceError:
+                pass
 
 
 def draw_browser(
@@ -91,7 +178,7 @@ def draw_browser(
     now: float,
     covered: tuple[float, float, float, float] = (0, 0, 0, 0),
 ) -> vb.Layout:
-    """Draw the Combat FX Browser into a region of `(width, height)`."""
+    """Draw the unified Live FX Browser into a region of `(width, height)`."""
     lay = vb.compute_layout(width, height, scale, covered)
     s = lay.scale
     p.rect(vb.Rect(0, 0, width, height), COLORS["shade"])
@@ -105,7 +192,7 @@ def draw_browser(
     _draw_tree(p, b, lay)
     _draw_search(p, b, lay, now)
     _draw_list(p, b, lay)
-    _draw_preview(p, b, lay)
+    _draw_preview(p, b, lay, now)
     _draw_footer(p, b, lay)
     p.flush()
     gpu.state.blend_set("NONE")
@@ -118,13 +205,36 @@ def _draw_header(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout) -> None
     p.rect(vb.Rect(h.x, h.y, h.w, h.h / 2), COLORS["header"])
     p.rect(vb.Rect(h.x, h.y, h.w, max(1, round(s))), COLORS["rule"])
     x = h.x + lay.pad + 4 * s
-    title = "Combat VFX Browser"
+    title = "Live FX Browser"
     p.text(x, _baseline(h, lay.title), title, lay.title, COLORS["text"])
     x += p.width(title, lay.title) + 14 * s
+
     n_presets = sum(1 for item in b.items if item.kind == "preset")
+    n_util = sum(1 for item in b.items if item.kind == "utility")
+    n_weather = sum(1 for item in b.items if item.kind == "weather")
     n_weapons = sum(1 for item in b.items if item.kind == "weapon")
-    summary = f"{n_presets} FX presets · {n_weapons} weapon profiles"
-    p.text(x, _baseline(h, lay.small), summary, lay.small, COLORS["dim"])
+    summary = f"{n_presets} presets · {n_util} utility · {n_weather} weather · {n_weapons} weapons"
+    max_summary_w = max(0.0, lay.build_preview_btn.x - x - 12 * s)
+    if max_summary_w > 40 * s:
+        p.text(x, _baseline(h, lay.small), p.fit(summary, lay.small, max_summary_w), lay.small, COLORS["dim"])
+
+    # "Build All Previews" / live progress Cancel button.
+    bp = lay.build_preview_btn
+    hot_bp = b.hover[0] == vb.BUILD_PREVIEW_BTN
+    job = fx_previews.batch_job()
+    if job is not None and job.running:
+        bp_label = f"Cancel ({job.done}/{job.total})"
+        p.rect(bp, COLORS["btn-hot"] if hot_bp else COLORS["btn"], 4 * s)
+    else:
+        bp_label = "Build All Previews"
+        p.rect(bp, COLORS["btn-sec-hot"] if hot_bp else COLORS["btn-sec"], 4 * s)
+    p.text(
+        bp.x + (bp.w - p.width(bp_label, lay.small)) / 2,
+        _baseline(bp, lay.small),
+        p.fit(bp_label, lay.small, bp.w - 8 * s),
+        lay.small,
+        COLORS["text"],
+    )
 
     hot = b.hover[0] == "close"
     c = lay.close
@@ -186,7 +296,13 @@ def _draw_search(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout, now: fl
         p.text(x, _baseline(r, lay.text), text, lay.text, COLORS["text"])
         x += p.width(text, lay.text) + 1 * s
     else:
-        p.text(x, _baseline(r, lay.text), p.fit("Type to search presets & weapons", lay.text, room), lay.text, COLORS["faint"])
+        p.text(
+            x,
+            _baseline(r, lay.text),
+            p.fit("Search weapon FX, grenades, weather...", lay.text, room),
+            lay.text,
+            COLORS["faint"],
+        )
     if now % 1.0 < 0.6:
         p.rect(vb.Rect(x, r.y + 6 * s, max(1, round(1.2 * s)), r.h - 12 * s), COLORS["ct"])
 
@@ -194,6 +310,10 @@ def _draw_search(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout, now: fl
 def _badge_color(item: vb.VfxItem) -> tuple[float, float, float, float]:
     if item.kind == "preset":
         return COLORS["badge-preset"]
+    if item.kind == "utility":
+        return COLORS["badge-utility"]
+    if item.kind == "weather":
+        return COLORS["badge-weather"]
     if item.category == "taser":
         return COLORS["badge-taser"]
     return COLORS["badge-weapon"]
@@ -254,102 +374,28 @@ def _scrollbar(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout, name: str
     p.rect(vb.Rect(view.right - w - 1 * s, bar.y, w, bar.h), COLORS["bar-hot" if hot else "bar"], w / 2)
 
 
-def _draw_vfx_stage_graphic(
-    p: clip_browser.Painter,
-    stage: vb.Rect,
-    s: float,
-    lay: vb.Layout,
-    *,
-    flash_rgb: tuple[float, float, float],
-    tracer_rgb: tuple[float, float, float],
-    smoke_rgb: tuple[float, float, float],
-    muzzle_on: bool,
-    tracer_on: bool,
-    shells_on: bool,
-    smoke_on: bool,
-    taser: bool = False,
-    pellets: int = 1,
-    telemetry: tuple[str, ...] | list[str] = (),
-) -> None:
-    """Clean, pure-black (0,0,0,1) gridless Combat FX visualization + telemetry."""
-    mx = stage.x + stage.w * 0.28
-    my = stage.y + stage.h * 0.60
-
-    # Minimal barrel silhouette on left (no grid!).
-    p.segment((stage.x + 18 * s, my), (mx - 6 * s, my), 5.0 * s, (0.28, 0.30, 0.34, 1.0))
-
-    if smoke_on:
-        for i in range(3):
-            sx = mx + (16 + i * 20) * s
-            sy = my + (10 + i * 10) * s
-            p.circle(sx, sy, (11 + i * 5) * s, (*smoke_rgb, 0.22 - i * 0.05))
-
-    if muzzle_on:
-        # Soft radial halo + starburst rays.
-        p.circle(mx + 6 * s, my, 24 * s, (*flash_rgb, 0.22))
-        p.circle(mx + 4 * s, my, 12 * s, (*flash_rgb, 0.55))
-        p.circle(mx + 2 * s, my, 5.5 * s, (1.0, 0.98, 0.92, 0.95))
-        for deg, length in ((-38, 22), (-14, 34), (0, 42), (14, 34), (38, 22)):
-            rad = math.radians(deg)
-            p.segment(
-                (mx + 2 * s, my),
-                (mx + (2 + length * math.cos(rad)) * s, my + (length * math.sin(rad)) * s),
-                2.2 * s,
-                (*flash_rgb, 0.85),
-            )
-
-    if tracer_on:
-        end_x = stage.right - 20 * s
-        if taser:
-            # Electric cyan zigzag arc.
-            pts = []
-            segs = 7
-            for i in range(segs + 1):
-                t = i / segs
-                px = mx + 8 * s + (end_x - mx - 8 * s) * t
-                jitter = (10 * s if i % 2 == 1 else -10 * s) * math.sin(t * math.pi)
-                pts.append((px, my + jitter))
-            for i in range(segs):
-                p.segment(pts[i], pts[i + 1], 2.4 * s, (*tracer_rgb, 0.95))
-        elif pellets > 1:
-            n_draw = min(pellets, 7)
-            for i in range(n_draw):
-                frac = (i / max(1, n_draw - 1)) - 0.5
-                dy = frac * 48 * s
-                p.segment((mx + 24 * s, my + dy * 0.15), (end_x, my + dy), 1.6 * s, (*tracer_rgb, 0.82))
-        else:
-            p.segment((mx + 26 * s, my), (end_x, my), 2.4 * s, (*tracer_rgb, 0.90))
-            p.circle(end_x, my, 2.8 * s, (1.0, 0.98, 0.88, 1.0))
-
-    if shells_on and not taser:
-        brass = (0.90, 0.72, 0.30, 0.95)
-        for idx, (dx, dy) in enumerate(((-22, 18), (-34, 28), (-48, 20))):
-            p.segment(
-                (mx + dx * s - 3 * s, my + dy * s - 1.5 * s),
-                (mx + dx * s + 3 * s, my + dy * s + 1.5 * s),
-                2.6 * s,
-                brass if idx == 0 else (*brass[:3], 0.55),
-            )
-
-    # Telemetry readout near bottom of pure-black stage.
-    ty = stage.y + 28 * s
-    for line in reversed(telemetry[:3]):
-        p.text(stage.x + 12 * s, ty, p.fit(line, lay.small, stage.w - 24 * s), lay.small, COLORS["dim"])
-        ty += 15 * s
-
-    # Bottom 3-swatch palette strip.
-    strip_h = 7 * s
-    strip_y = stage.y + 9 * s
-    strip_w = min(stage.w - 24 * s, 180 * s)
-    strip_x = stage.x + (stage.w - strip_w) / 2
-    palette = (flash_rgb, tracer_rgb, smoke_rgb)
-    seg_w = strip_w / len(palette)
-    for idx, rgb in enumerate(palette):
-        clamped = tuple(max(0.0, min(1.0, c)) for c in rgb)
-        p.rect(vb.Rect(strip_x + idx * seg_w, strip_y, seg_w - 2 * s, strip_h), (*clamped, 1.0), 2 * s)
+def _telemetry_line(b: VfxBrowser, item: vb.VfxItem) -> str:
+    if item.kind == "preset":
+        preset = b.presets_by_key.get(item.key, vfx_core.get_preset(item.key))
+        mode_lbl = f"Burst ({preset.burst_count}x)" if preset.mode == vfx_core.MODE_BURST else f"Freeze ({preset.shot_phase:.2f})"
+        return f"Weapon FX · {mode_lbl} · Intensity {preset.intensity:.2f} · Scale {preset.scale:.2f}"
+    if item.kind == "weapon":
+        prof = b.profiles_by_key.get(item.key) or vfx_core.fallback_profile(item.key)
+        return f"{prof.rpm} RPM · {prof.num_pellets} pellet{'s' if prof.num_pellets != 1 else ''} · {prof.tracer_style.replace('_', ' ')}"
+    if item.kind == "utility":
+        if item.key == "smoke_sprite":
+            return "Utility · CS2 Sprite Cloud · 3.4m Dome · Cycles & EEVEE"
+        spec = wf_core.UTILITY_SPECS.get(item.key)
+        if spec is not None:
+            return f"Utility · Radius {spec.default_radius:.1f}m · Duration {spec.duration_s:.1f}s · Cycles & EEVEE"
+        return "Utility FX · Cycles & EEVEE"
+    spec = wf_core.WEATHER_SPECS.get(item.key)
+    if spec is not None:
+        return f"Weather · {spec.kind.title()} · Wind {spec.default_wind_speed:.1f} m/s · Bounds {spec.default_bounds_radius:.0f}m"
+    return "Weather · Cycles & EEVEE"
 
 
-def _draw_preview(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout) -> None:
+def _draw_preview(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout, now: float) -> None:
     s, pane, stage, caption = lay.scale, lay.preview, lay.stage, lay.caption
     p.rect(pane, COLORS["pane"], 6 * s)
     # Pure black (#000000), ZERO-grid preview stage!
@@ -357,68 +403,62 @@ def _draw_preview(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout) -> Non
 
     item = b.shown
     if item is None:
-        msg = "Select a preset or weapon profile"
+        msg = "Select an effect to preview"
         p.text(stage.x + (stage.w - p.width(msg, lay.text)) / 2, stage.y + stage.h / 2, msg, lay.text, COLORS["dim"])
         return
 
-    if item.kind == "preset":
-        preset = b.presets_by_key.get(item.key, vfx_core.get_preset(item.key))
-        prof = b.profiles_by_key.get(b.active_weapon_key) if b.active_weapon_key else None
-        flash_rgb = prof.flash_color if prof is not None else (preset.swatches[0] if preset.swatches else (1.0, 0.72, 0.28))
-        tracer_rgb = prof.tracer_color if prof is not None else (preset.swatches[1] if len(preset.swatches) > 1 else (1.0, 0.86, 0.44))
-        smoke_rgb = prof.smoke_color if prof is not None else (preset.swatches[2] if len(preset.swatches) > 2 else (0.62, 0.62, 0.64))
-        mode_lbl = f"Burst ({preset.burst_count}x)" if preset.mode == vfx_core.MODE_BURST else f"Freeze (phase {preset.shot_phase:.2f})"
-        telemetry = [
-            f"Mode: {mode_lbl} · Intensity {preset.intensity:.2f} · Scale {preset.scale:.2f}",
-            f"FX: {'Flash ' if preset.muzzle_on else ''}{'Light ' if preset.light_on else ''}{'Shells ' if preset.shells_on else ''}{'Tracer ' if preset.tracer_on is not False else ''}{'Smoke' if preset.smoke_on else ''}".strip(),
-        ]
-        _draw_vfx_stage_graphic(
-            p,
-            stage,
-            s,
-            lay,
-            flash_rgb=flash_rgb,
-            tracer_rgb=tracer_rgb,
-            smoke_rgb=smoke_rgb,
-            muzzle_on=preset.muzzle_on,
-            tracer_on=preset.tracer_on is not False,
-            shells_on=preset.shells_on,
-            smoke_on=preset.smoke_on,
-            taser=(prof is not None and prof.tracer_style == "taser_arc"),
-            pellets=(prof.num_pellets if prof is not None else 1),
-            telemetry=telemetry,
+    telemetry_h = 22 * s
+    tex = b.strip_texture(item)
+    if tex is not None:
+        p.flush()
+        pad = 6 * s
+        avail_w = max(1.0, stage.w - 2 * pad)
+        avail_h = max(1.0, stage.h - telemetry_h - 2 * pad)
+        aspect = vb.STRIP_FRAME_W / float(vb.STRIP_FRAME_H)
+        if avail_w / avail_h >= aspect:
+            img_h = avail_h
+            img_w = img_h * aspect
+        else:
+            img_w = avail_w
+            img_h = img_w / aspect
+        img_rect = vb.Rect(
+            stage.x + (stage.w - img_w) / 2,
+            stage.y + telemetry_h + (avail_h - img_h) / 2 + pad,
+            img_w,
+            img_h,
         )
+        frame_idx = int((now - b.started) * _PLAYBACK_FPS) % vb.STRIP_FRAMES
+        _draw_strip_frame(img_rect, tex, frame_idx, vb.STRIP_FRAMES)
     else:
-        prof = b.profiles_by_key.get(item.key) or vfx_core.fallback_profile(item.key)
-        casing = prof.shell_model.rsplit("/", 1)[-1].removesuffix("_c").removesuffix(".vmdl") if prof.shell_model else "None"
-        telemetry = [
-            f"Rate: {prof.rpm} RPM ({prof.cycle_time:.3f}s) · Pellets: {prof.num_pellets}",
-            f"Shell: {casing} · Silencer: {prof.silencer_type}",
-            f"Tracer: {prof.tracer_style.replace('_', ' ')} · Light: {prof.light_power:.0f} W",
-        ]
-        _draw_vfx_stage_graphic(
-            p,
-            stage,
-            s,
-            lay,
-            flash_rgb=prof.flash_color,
-            tracer_rgb=prof.tracer_color,
-            smoke_rgb=prof.smoke_color,
-            muzzle_on=True,
-            tracer_on=prof.default_tracer or prof.tracer_style == "taser_arc",
-            shells_on=bool(prof.shell_model),
-            smoke_on=True,
-            taser=(prof.tracer_style == "taser_arc"),
-            pellets=prof.num_pellets,
-            telemetry=telemetry,
+        if fx_previews.has_failed(item.kind, item.key):
+            status = "Live preview unavailable"
+        else:
+            dots = "." * (int(now * 2.5) % 4)
+            status = f"Rendering live animated preview{dots}"
+        p.text(
+            stage.x + (stage.w - p.width(status, lay.small)) / 2,
+            stage.y + telemetry_h + (stage.h - telemetry_h) * 0.5,
+            status,
+            lay.small,
+            COLORS["dim"],
         )
+
+    # Clean telemetry readout along bottom of the pure-black stage.
+    telemetry = _telemetry_line(b, item)
+    p.text(
+        stage.x + 10 * s,
+        stage.y + 6 * s,
+        p.fit(telemetry, lay.small, stage.w - 20 * s),
+        lay.small,
+        COLORS["faint"],
+    )
 
     # Caption area below stage.
     y = caption.top - lay.title * 0.9
     p.text(caption.x, y, p.fit(item.label, lay.title, caption.w), lay.title, COLORS["text"])
     y -= 18 * s
     p.text(caption.x, y, p.fit(item.subtitle, lay.small, caption.w), lay.small, _badge_color(item))
-    y -= 18 * s
+    y -= 17 * s
     words = item.description.split()
     line = ""
     lines_drawn = 0
@@ -429,7 +469,7 @@ def _draw_preview(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout) -> Non
         else:
             if line:
                 p.text(caption.x, y, line, lay.small, COLORS["dim"])
-                y -= 15 * s
+                y -= 14 * s
                 lines_drawn += 1
                 if lines_drawn >= 3:
                     line = ""
@@ -441,7 +481,7 @@ def _draw_preview(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout) -> Non
     # Action buttons: Apply and Apply & Close.
     hot_apply = b.hover[0] == "apply"
     p.rect(lay.apply_btn, COLORS["btn-sec-hot"] if hot_apply else COLORS["btn-sec"], 4 * s)
-    lbl_apply = "Apply"
+    lbl_apply = "Add at Cursor" if item.kind == "utility" else "Apply"
     p.text(
         lay.apply_btn.x + (lay.apply_btn.w - p.width(lbl_apply, lay.text)) / 2,
         _baseline(lay.apply_btn, lay.text),
@@ -452,7 +492,7 @@ def _draw_preview(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout) -> Non
 
     hot_close = b.hover[0] == "apply_close"
     p.rect(lay.apply_close_btn, COLORS["btn-hot"] if hot_close else COLORS["btn"], 4 * s)
-    lbl_close = "Apply & Close"
+    lbl_close = "Add & Close" if item.kind == "utility" else "Apply & Close"
     p.text(
         lay.apply_close_btn.x + (lay.apply_close_btn.w - p.width(lbl_close, lay.text)) / 2,
         _baseline(lay.apply_close_btn, lay.text),
@@ -465,11 +505,14 @@ def _draw_preview(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout) -> Non
 def _draw_footer(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout) -> None:
     s, f = lay.scale, lay.footer
     p.rect(vb.Rect(f.x + lay.pad, f.top - 1, f.w - 2 * lay.pad, max(1, round(s))), COLORS["rule"])
+    job = fx_previews.batch_job()
     if b.message:
-        p.text(f.x + lay.pad + 4 * s, _baseline(f, lay.small), p.fit(b.message, lay.small, f.w * 0.55), lay.small, COLORS["warn"])
+        p.text(f.x + lay.pad + 4 * s, _baseline(f, lay.small), p.fit(b.message, lay.small, f.w * 0.58), lay.small, COLORS["warn"])
+    elif job is not None and job.running:
+        p.text(f.x + lay.pad + 4 * s, _baseline(f, lay.small), p.fit(job.progress, lay.small, f.w * 0.58), lay.small, COLORS["dim"])
     else:
         hint = "Click Apply to audition live · Double-click or Enter to apply & close"
-        p.text(f.x + lay.pad + 4 * s, _baseline(f, lay.small), p.fit(hint, lay.small, f.w * 0.55), lay.small, COLORS["dim"])
+        p.text(f.x + lay.pad + 4 * s, _baseline(f, lay.small), p.fit(hint, lay.small, f.w * 0.58), lay.small, COLORS["dim"])
     keys = "Up/Down · Enter · Esc closes"
     p.text(f.right - lay.pad - 4 * s - p.width(keys, lay.small), _baseline(f, lay.small), keys, lay.small, COLORS["faint"])
 
@@ -497,13 +540,16 @@ def _draw_callback() -> None:
 
 
 def close_browser() -> None:
-    """Close the Combat FX Browser cleanly."""
+    """Close the Live FX Browser cleanly and free all temporary preview strip textures."""
     if not _open:
         return
+    browser = _open.get("browser")
     handler = _open.get("handler")
     timer = _open.get("timer")
     window = _open.get("window")
     _open.clear()
+    if browser is not None:
+        browser.cleanup_previews()
     if handler is not None:
         try:
             bpy.types.SpaceView3D.draw_handler_remove(handler, "WINDOW")
@@ -514,7 +560,11 @@ def close_browser() -> None:
             bpy.context.window_manager.event_timer_remove(timer)
         except (ReferenceError, ValueError, RuntimeError):
             pass
-    for screen_window in bpy.context.window_manager.windows if window is not None else ():
+    try:
+        windows = bpy.context.window_manager.windows if window is not None else ()
+    except AttributeError:
+        windows = ()
+    for screen_window in windows:
         for area in screen_window.screen.areas:
             if area.type == "VIEW_3D":
                 area.tag_redraw()
@@ -523,11 +573,45 @@ def close_browser() -> None:
 @persistent
 def _on_load_pre(*_args) -> None:
     close_browser()
+    fx_previews.cancel_all()
 
 
 def _apply_item(context: bpy.types.Context, browser: VfxBrowser, item: vb.VfxItem) -> bool:
-    """Apply a Combat FX preset or weapon profile live to the active weapon."""
+    """Unified Apply dispatching to Weapon Combat FX, Utility Grenades, or Weather."""
     try:
+        pkg = sys.modules.get(__package__)
+
+        if item.kind == "utility":
+            try:
+                sess = session.get()
+            except RuntimeError:
+                sess = None
+            if item.key == "smoke_sprite":
+                state = wf_core.default_utility_state(
+                    "smoke_grenade",
+                    start_frame=context.scene.frame_current,
+                    smoke_style=wf_core.SMOKE_STYLE_SPRITE,
+                )
+            else:
+                state = wf_core.default_utility_state(
+                    item.key,
+                    start_frame=context.scene.frame_current,
+                )
+            root = world_fx.spawn_utility_fx(context, sess, state)
+            browser.message = f"Spawned {item.label}: {root.name}"
+            if pkg is not None and hasattr(pkg, "_sync_world_fx_controls"):
+                pkg._sync_world_fx_controls(context, root=root)
+            return True
+
+        if item.kind == "weather":
+            state = wf_core.default_weather_state(item.key)
+            world_fx.apply_weather(context, state)
+            browser.message = f"Applied weather: {item.label}"
+            if pkg is not None and hasattr(pkg, "_sync_weather_controls"):
+                pkg._sync_weather_controls(context)
+            return True
+
+        # Weapon Combat FX ("preset" or "weapon").
         target = importer.find_weapon_target(context)
         root = importer.weapon_root(target) if target is not None else None
         if root is None:
@@ -553,7 +637,6 @@ def _apply_item(context: bpy.types.Context, browser: VfxBrowser, item: vb.VfxIte
             combat_vfx.apply_fx(context, sess, root, new_state)
             browser.message = f"Applied preset: {item.label}"
         else:
-            # Weapon profile selected: apply active preset to the active weapon.
             preset_key = existing.preset if existing is not None else str(getattr(wm, "cs2rig_vfx_preset", "authentic") or "authentic")
             base = existing if existing is not None else vfx_core.default_state(profile, fire_frame=combat_vfx.sync_fire_frame(context, root))
             new_state = vfx_core.apply_preset_to_state(base, profile, preset_key)
@@ -563,22 +646,25 @@ def _apply_item(context: bpy.types.Context, browser: VfxBrowser, item: vb.VfxIte
             else:
                 browser.message = f"Applied Combat FX to {profile.label}"
 
-        import sys
-
-        pkg = sys.modules.get(__package__)
         if pkg is not None and hasattr(pkg, "_sync_vfx_controls"):
             pkg._sync_vfx_controls(context)
         return True
     except Exception as exc:
-        log_mod.logger.exception("applying combat VFX item %s failed", item.key)
-        browser.message = str(exc).splitlines()[0] if str(exc) else "Could not apply Combat FX."
+        log_mod.logger.exception("applying FX browser item %s:%s failed", item.kind, item.key)
+        browser.message = str(exc).splitlines()[0] if str(exc) else "Could not apply FX."
         return False
 
 
 class CS2RIG_OT_browse_combat_vfx(bpy.types.Operator):
     bl_idname = "cs2rig.browse_combat_vfx"
-    bl_label = "Browse Combat FX"
-    bl_description = "Browse Combat VFX presets and real CS2 weapon firing profiles with live auditioning"
+    bl_label = "Browse Live FX"
+    bl_description = "Browse Weapon Combat FX, Utility Grenades, and Weather with live looping EEVEE previews"
+
+    initial_tab: StringProperty(
+        name="Initial Tab",
+        description="Category to focus when opening ('all', 'weapon', 'utility', or 'weather')",
+        default="all",
+    )
 
     @classmethod
     def poll(cls, context):
@@ -588,25 +674,33 @@ class CS2RIG_OT_browse_combat_vfx(bpy.types.Operator):
         close_browser()
         clip_browser.close_browser()
         studio_browser.close_browser()
+        from . import prop_browser
+
+        prop_browser.close_browser()
 
         profiles: dict[str, vfx_core.WeaponVfxProfile] = {}
+        preview_dir: Path | None = None
         try:
             sess = session.get()
             profiles = sess.vfx_profiles()
+            preview_dir = sess.cache.vfx_preview_dir
         except RuntimeError:
             profiles = {k: vfx_core.fallback_profile(k) for k in vfx_core._FALLBACK_SPECS}
+            preview_dir = session.cache_root() / "vfx_previews"
 
         target = importer.find_weapon_target(context)
         root = importer.weapon_root(target) if target is not None else None
         active_wkey = importer.weapon_key(root) if root is not None else ""
 
         preset_list = [vfx_core.PRESETS[k] for k in vfx_core.PRESET_ORDER]
-        items = vb.build_items(preset_list, profiles)
+        items = vb.build_items(preset_list, profiles, include_world_fx=True)
         browser = VfxBrowser(
             items=items,
             presets_by_key=vfx_core.PRESETS,
             profiles_by_key=profiles,
+            preview_dir=preview_dir,
             active_weapon_key=active_wkey,
+            initial_tab=self.initial_tab,
         )
 
         wm = context.window_manager
@@ -615,12 +709,12 @@ class CS2RIG_OT_browse_combat_vfx(bpy.types.Operator):
             area=context.area.as_pointer(),
             window=context.window,
             handler=bpy.types.SpaceView3D.draw_handler_add(_draw_callback, (), "WINDOW", "POST_PIXEL"),
-            timer=wm.event_timer_add(0.25, window=context.window),
+            timer=wm.event_timer_add(_TIMER_INTERVAL, window=context.window),
         )
         self._region = clip_browser._window_region(context.area)
         wm.modal_handler_add(self)
         context.area.tag_redraw()
-        log_mod.logger.info("combat VFX browser opened, %d items", len(items))
+        log_mod.logger.info("live FX browser opened (%s), %d items", self.initial_tab, len(items))
         return {"RUNNING_MODAL"}
 
     def modal(self, context, event):
@@ -702,6 +796,14 @@ class CS2RIG_OT_browse_combat_vfx(bpy.types.Operator):
             if kind in {"close", "outside"}:
                 close_browser()
                 return {"CANCELLED"}
+            if kind == vb.BUILD_PREVIEW_BTN:
+                if fx_previews.batch_running():
+                    fx_previews.cancel_batch()
+                    browser.message = "Cancelled background preview build."
+                elif browser.preview_dir is not None:
+                    fx_previews.start_batch_build(browser.preview_dir)
+                    browser.message = "Building live FX previews in the background..."
+                return {"RUNNING_MODAL"}
             if kind in {"tree_bar", "list_bar"}:
                 name = kind.removesuffix("_bar")
                 view, rows, scroll = self._column(browser, lay, name)
@@ -777,6 +879,7 @@ def register() -> None:
 
 def unregister() -> None:
     close_browser()
+    fx_previews.cancel_all()
     if _on_load_pre in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_on_load_pre)
     bpy.utils.unregister_class(CS2RIG_OT_browse_combat_vfx)

@@ -694,6 +694,9 @@ class CS2RIG_OT_browse_world_props(bpy.types.Operator):
         close_browser()
         clip_browser.close_browser()
         studio_browser.close_browser()
+        from . import vfx_browser
+
+        vfx_browser.close_browser()
 
         try:
             sess = session.get()
@@ -701,13 +704,8 @@ class CS2RIG_OT_browse_world_props(bpy.types.Operator):
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
 
-        cache_file = sess.cache.version_dir / "world_props.json"
-        thumb_dir = sess.cache.version_dir / "prop_thumbs"
-        items = pb.load_or_build_catalogue(
-            sess.install.main_package,
-            sess.install.maps_dir,
-            cache_file,
-        )
+        thumb_dir = sess.cache.prop_thumb_dir
+        items = sess.world_props()
         worker = PropThumbWorker(
             blender_bin=bpy.app.binary_path,
             cli=sess.converter.cli,

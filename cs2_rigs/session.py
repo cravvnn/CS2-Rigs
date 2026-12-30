@@ -29,6 +29,7 @@ from .core import loadouts as loadouts_mod
 from .core import log as log_mod
 from .core import patches as patches_mod
 from .core import proc as proc_mod
+from .core import propbrowse as propbrowse_mod
 from .core import skins as skins_mod
 from .core import stickers as stickers_mod
 from .core import studio as studio_core
@@ -155,6 +156,7 @@ class Session:
     _cs2_hdris: list | None = None
     _custom_hdris_cache: tuple[str, int, list] | None = None
     _vfx_profiles: dict[str, combat_vfx_mod.WeaponVfxProfile] | None = None
+    _world_props: list[propbrowse_mod.WorldProp] | None = None
 
     def entries(self) -> list:
         """The package's file listing, read once and shared by the lists that need it."""
@@ -602,6 +604,16 @@ class Session:
                 items_game=self._get_items_game,
             )
         return self._vfx_profiles
+
+    def world_props(self) -> list[propbrowse_mod.WorldProp]:
+        """Every CS2 world prop from pak01_dir.vpk and maps/*.vpk, cached on disk and in memory."""
+        if self._world_props is None:
+            self._world_props = propbrowse_mod.load_or_build_catalogue(
+                self.install.main_package,
+                self.install.maps_dir,
+                self.cache.world_props_file,
+            )
+        return self._world_props
 
     def vfx_profile(self, weapon_key: str) -> combat_vfx_mod.WeaponVfxProfile:
         """Combat VFX profile for `weapon_key`, falling back cleanly for unknown keys."""

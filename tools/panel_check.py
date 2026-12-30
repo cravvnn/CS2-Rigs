@@ -39,6 +39,11 @@ ENUM_ITEMS = {
     "cs2rig_patch_slot": lambda: cs2_rigs._patch_slots_for(bpy.context),
     "cs2rig_vfx_preset": lambda: cs2_rigs._vfx_preset_items,
     "cs2rig_vfx_mode": lambda: cs2_rigs._vfx_mode_items,
+    "cs2rig_util_fx_kind": lambda: cs2_rigs._util_fx_kind_items,
+    "cs2rig_util_fx_mode": lambda: cs2_rigs._util_fx_mode_items,
+    "cs2rig_util_smoke_style": lambda: cs2_rigs._util_smoke_style_items,
+    "cs2rig_util_smoke_tint": lambda: cs2_rigs._util_smoke_tint_items,
+    "cs2rig_weather_kind": lambda: cs2_rigs._weather_kind_items,
 }
 
 
@@ -567,7 +572,7 @@ wm.cs2rig_auto_rig = False
 print("PANEL Auto-Add Pose Controls: off leaves the skeleton bare, on adds 71 controls")
 
 no_agent = draw("after reading, no agent", context)
-assert {"Agent", "Weapon", "Loadouts", "Props", "Map", "Studio", "Tools"} == set(visible_sections(no_agent)), visible_sections(no_agent)
+assert {"Agent", "Weapon", "Loadouts", "Props", "World FX & Weather", "Map", "Studio", "Tools"} == set(visible_sections(no_agent)), visible_sections(no_agent)
 assert "cs2rig.import_weapon" in no_agent["operators"]
 assert "No weapon imported." in no_agent["texts"]
 assert "Next: import an agent or a weapon." in no_agent["texts"]
@@ -576,7 +581,7 @@ assert "Next: import an agent or a weapon." in no_agent["texts"]
 wm.cs2rig_weapon = "ak47"
 assert bpy.ops.cs2rig.import_weapon() == {"FINISHED"}
 solo_stock = draw("standalone weapon, stock", context)
-assert {"Agent", "Weapon", "Loadouts", "Stickers", "Attachments", "Combat VFX", "Props", "Map", "Studio", "Tools"} == set(visible_sections(solo_stock)), visible_sections(solo_stock)
+assert {"Agent", "Weapon", "Loadouts", "Stickers", "Attachments", "Combat VFX", "Props", "World FX & Weather", "Map", "Studio", "Tools"} == set(visible_sections(solo_stock)), visible_sections(solo_stock)
 assert "Acting on AK-47" in solo_stock["texts"], solo_stock["texts"]
 assert "Next: choose a finish and press Apply Finish." in solo_stock["texts"], solo_stock["texts"]
 assert {"cs2rig.import_weapon", "cs2rig.remove_weapon", "cs2rig.apply_skin", "cs2rig.remove_skin", "cs2rig.apply_sticker", "cs2rig.remove_sticker", "cs2rig.attach_charm", "cs2rig.remove_charm", "cs2rig.attach_stattrak", "cs2rig.attach_nametag"} <= set(solo_stock["operators"])
@@ -671,7 +676,7 @@ assert bpy.ops.cs2rig.remove_weapon() == {"FINISHED"}
 wm.cs2rig_agent = "ctm_sas/ctm_sas"
 assert bpy.ops.cs2rig.import_viewmodel() == {"FINISHED"}
 fp_empty = draw("first-person arms, no weapon", context)
-assert {"Agent", "Weapon", "Loadouts", "Gloves", "Animation", "POV Camera", "Pose Controls", "Props", "Map", "Studio", "Tools"} == set(visible_sections(fp_empty)), visible_sections(fp_empty)
+assert {"Agent", "Weapon", "Loadouts", "Gloves", "Animation", "POV Camera", "Pose Controls", "Props", "World FX & Weather", "Map", "Studio", "Tools"} == set(visible_sections(fp_empty)), visible_sections(fp_empty)
 assert "cs2rig.look_through_pov" in fp_empty["operators"]
 assert "cs2rig.build_rig" in fp_empty["operators"]
 assert "Add Pose Controls" in fp_empty["texts"], fp_empty["texts"]
@@ -744,7 +749,7 @@ wm.cs2rig_pov_preset = "classic"
 
 draw_full(context)
 full = draw("agent, weapon, finish, gloves, controls and map", context)
-expected_order = ["Agent", "Weapon", "Loadouts", "Stickers", "Attachments", "Combat VFX", "Gloves", "Animation", "Pose Controls", "Props", "Map", "Studio", "Tools"]
+expected_order = ["Agent", "Weapon", "Loadouts", "Stickers", "Attachments", "Combat VFX", "Gloves", "Animation", "Pose Controls", "Props", "World FX & Weather", "Map", "Studio", "Tools"]
 assert visible_sections(full) == expected_order, visible_sections(full)
 # Open headers show only the section title (no summary clutter).
 for sec_id, expected_title in (
@@ -758,6 +763,7 @@ for sec_id, expected_title in (
     ("cs2rig_animation", "Animation"),
     ("cs2rig_pose", "Pose Controls"),
     ("cs2rig_props", "Props"),
+    ("cs2rig_world_fx", "World FX & Weather"),
     ("cs2rig_map", "Map"),
     ("cs2rig_studio", "Studio"),
     ("cs2rig_tools", "Tools"),
@@ -833,6 +839,10 @@ for expected in (
     "cs2rig.build_part_rig",
     "cs2rig.import_prop",
     "cs2rig.remove_prop",
+    "cs2rig.browse_world_props",
+    "cs2rig.spawn_utility_fx",
+    "cs2rig.apply_weather",
+    "cs2rig.build_fx_previews",
 ):
     assert expected in full["operators"], f"the panel did not draw {expected}"
 for expected in (
@@ -937,7 +947,41 @@ assert not cs2_rigs.combat_vfx.has_fx(cs2_rigs.importer.find_weapon_target(conte
 assert closed["sections"]["cs2rig_animation"]["header_texts"] == ["Animation", "run_n_rifle"]
 assert closed["sections"]["cs2rig_pose"]["header_texts"] == ["Pose Controls", "On"]
 assert closed["sections"]["cs2rig_props"]["header_texts"] == ["Props", "None"]
+assert closed["sections"]["cs2rig_world_fx"]["header_texts"] == ["World FX & Weather", "Off"]
 assert closed["sections"]["cs2rig_map"]["header_texts"] == ["Map", "de_dust2_vanity"]
+
+# World FX & Weather + World Prop panel states.
+wm.cs2rig_util_fx_kind = "smoke_grenade"
+wm.cs2rig_util_fx_mode = "freeze"
+assert bpy.ops.cs2rig.spawn_utility_fx() == {"FINISHED"}
+smoke_root = cs2_rigs.world_fx.list_utility_fx_roots(context.scene)[0]
+cs2_rigs.importer._make_active(context, smoke_root)
+wfx_smoke = draw("world FX smoke grenade selected", context)
+assert {"cs2rig_util_fx_kind", "cs2rig_util_fx_mode", "cs2rig_util_smoke_style", "cs2rig_util_smoke_tint", "cs2rig_util_phase", "cs2rig_util_intensity", "cs2rig_util_scale", "cs2rig_util_seed"} <= set(wfx_smoke["names"])
+assert {"cs2rig.browse_combat_vfx", "cs2rig.spawn_utility_fx", "cs2rig.remove_utility_fx", "cs2rig.clear_world_fx"} <= set(wfx_smoke["operators"])
+wm.cs2rig_weather_kind = "rain"
+assert bpy.ops.cs2rig.apply_weather() == {"FINISHED"}
+wfx_weather = draw("world FX smoke + rain weather active", context)
+assert {"cs2rig_weather_kind", "cs2rig_weather_intensity", "cs2rig_weather_wind_speed", "cs2rig_weather_wind_angle", "cs2rig_weather_drop_size", "cs2rig_weather_bounds", "cs2rig_weather_freeze", "cs2rig_weather_auto_wet"} <= set(wfx_weather["names"])
+assert {"cs2rig.apply_weather", "cs2rig.remove_weather"} <= set(wfx_weather["operators"])
+wfx_closed = draw("world FX + weather collapsed", context, all_closed=True)
+assert wfx_closed["sections"]["cs2rig_world_fx"]["header_texts"] == ["World FX & Weather", "Smoke Grenade · Rain"], wfx_closed["sections"]["cs2rig_world_fx"]
+assert bpy.ops.cs2rig.remove_weather() == {"FINISHED"}
+assert not cs2_rigs.world_fx.has_weather(context.scene)
+assert bpy.ops.cs2rig.clear_world_fx() == {"FINISHED"}
+assert not cs2_rigs.world_fx.list_utility_fx_roots(context.scene)
+
+# World prop selected shows Remove World Prop in Props section.
+fake_wprop = bpy.data.objects.new("CS2 Test Crate", None)
+context.scene.collection.objects.link(fake_wprop)
+fake_wprop[cs2_rigs.world_props.ROLE_PROP] = cs2_rigs.world_props.WORLD_PROP_ROLE
+cs2_rigs.importer._make_active(context, fake_wprop)
+wprop_drawn = draw("world prop selected", context)
+assert "cs2rig.remove_world_prop" in wprop_drawn["operators"]
+assert "CS2 Test Crate" in wprop_drawn["texts"]
+assert bpy.ops.cs2rig.remove_world_prop() == {"FINISHED"}
+assert "CS2 Test Crate" not in bpy.data.objects
+cs2_rigs.importer._make_active(context, cs2_rigs.importer.find_agent_armature(context))
 assert closed["sections"]["cs2rig_studio"]["header_texts"] == ["Studio", "HDRI Dust II"]
 assert closed["sections"]["cs2rig_tools"]["header_texts"] == ["Tools"]
 
