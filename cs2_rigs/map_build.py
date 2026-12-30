@@ -250,6 +250,8 @@ def _clean_and_sharpen_map_normals(
                 bmesh.ops.delete(bm, geom=zero_faces, context="FACES")
             removed = max(degen_count, max(0, before_faces - len(bm.faces)))
             bm.normal_update()
+            for face in bm.faces:
+                face.smooth = True
 
             sharp_marked = 0
             for edge in bm.edges:
@@ -360,11 +362,6 @@ def build(glb: Path, out: Path, name: str, extras_path: Path | None = None) -> d
     if normals_cleaned:
         top[NORMALS_CLEANED_PROP] = True
     try:
-        shader_stats = _apply_map_shaders(top, extras)
-        print("MAP shaders:", shader_stats)
-    except Exception as exc:  # shaders must never fail a map build
-        print("MAP shaders skipped:", exc)
-    try:
         wet_count = _add_wetness(top)
         print("MAP wetness:", wet_count, "materials")
     except Exception as exc:  # wetness must never fail a map build
@@ -377,6 +374,12 @@ def build(glb: Path, out: Path, name: str, extras_path: Path | None = None) -> d
         except Exception as exc:  # lightmaps must never fail a map build
             print("MAP lightmaps skipped:", exc)
         _flush_memory()
+    try:
+        shader_stats = _apply_map_shaders(top, extras)
+        print("MAP shaders:", shader_stats)
+    except Exception as exc:  # shaders must never fail a map build
+        print("MAP shaders skipped:", exc)
+    _flush_memory()
 
     out.parent.mkdir(parents=True, exist_ok=True)
     partial = out.with_name(out.name + ".partial")
@@ -1883,6 +1886,7 @@ def _make_snow_glint_group() -> bpy.types.ShaderNodeTree:
         ("Roughness", "NodeSocketFloat"),
         ("Normal", "NodeSocketVector"),
         ("Coat Weight", "NodeSocketFloat"),
+        ("Sparkle BSDF", "NodeSocketShader"),
     )
     for name, kind, default in in_sockets:
         sock = interface.new_socket(name=name, in_out="INPUT", socket_type=kind)
@@ -1906,16 +1910,19 @@ def _make_snow_glint_group() -> bpy.types.ShaderNodeTree:
     geom.name = "Snow Geometry"
     geom.location = (-1040, -280)
 
-    # High-frequency 3D world-space Voronoi micro-crystal hash
+    # High-frequency 3D world-space Voronoi micro-crystal facets (view-angle independent physical glint)
     voronoi = nodes.new("ShaderNodeTexVoronoi")
     voronoi.name = "Snow Crystal Voronoi"
     voronoi.voronoi_dimensions = "3D"
     voronoi.feature = "F1"
-    voronoi.inputs["Scale"].default_value = 240.0
+    voronoi.inputs["Scale"].default_value = 190.0
     voronoi.location = (-820, -260)
     links.new(geom.outputs["Position"], voronoi.inputs["Vector"])
 
-    # Perturb random cell color [0,1] -> [-1,1] * 0.35 + Geometry.Normal -> N_micro
+    # Full upper-hemisphere random ice-crystal orientation: reflect downward vectors across the
+    # tangent plane so every crystal spans 0..79 deg around Geometry.Normal without ever facing
+    # inward. Fed into an additive Glossy BSDF so crystals gleam crisp white under sunlight from
+    # ANY angle, never darken the diffuse snow ("pepper dots"), and stay 0.000000 in total shadow.
     v_scale = nodes.new("ShaderNodeVectorMath")
     v_scale.operation = "SCALE"
     v_scale.inputs["Scale"].default_value = 2.0
@@ -1928,41 +1935,84 @@ def _make_snow_glint_group() -> bpy.types.ShaderNodeTree:
     v_bias.location = (-440, -260)
     links.new(v_scale.outputs["Vector"], v_bias.inputs[0])
 
-    v_amp = nodes.new("ShaderNodeVectorMath")
-    v_amp.operation = "SCALE"
-    v_amp.inputs["Scale"].default_value = 0.38
-    v_amp.location = (-260, -260)
-    links.new(v_bias.outputs["Vector"], v_amp.inputs[0])
+    v_rand = nodes.new("ShaderNodeVectorMath")
+    v_rand.operation = "NORMALIZE"
+    v_rand.location = (-280, -260)
+    links.new(v_bias.outputs["Vector"], v_rand.inputs[0])
 
-    v_add = nodes.new("ShaderNodeVectorMath")
-    v_add.operation = "ADD"
-    v_add.location = (-80, -260)
-    links.new(geom.outputs["Normal"], v_add.inputs[0])
-    links.new(v_amp.outputs["Vector"], v_add.inputs[1])
+    v_dot = nodes.new("ShaderNodeVectorMath")
+    v_dot.operation = "DOT_PRODUCT"
+    v_dot.location = (-120, -160)
+    links.new(v_rand.outputs["Vector"], v_dot.inputs[0])
+    links.new(geom.outputs["Normal"], v_dot.inputs[1])
+
+    dot_neg = _math(nodes, links, "MINIMUM", v_dot.outputs["Value"], 0.0, name="Snow Dot Neg")
+    flip_k = _math(nodes, links, "MULTIPLY", dot_neg, -2.0, name="Snow Flip K")
+    flip_vec = nodes.new("ShaderNodeVectorMath")
+    flip_vec.operation = "SCALE"
+    flip_vec.location = (40, -160)
+    links.new(geom.outputs["Normal"], flip_vec.inputs[0])
+    links.new(flip_k, flip_vec.inputs["Scale"])
+
+    v_hemi = nodes.new("ShaderNodeVectorMath")
+    v_hemi.operation = "ADD"
+    v_hemi.location = (200, -260)
+    links.new(v_rand.outputs["Vector"], v_hemi.inputs[0])
+    links.new(flip_vec.outputs["Vector"], v_hemi.inputs[1])
+
+    n_bias = nodes.new("ShaderNodeVectorMath")
+    n_bias.operation = "SCALE"
+    n_bias.inputs["Scale"].default_value = 0.18
+    n_bias.location = (200, -120)
+    links.new(geom.outputs["Normal"], n_bias.inputs[0])
+
+    v_up = nodes.new("ShaderNodeVectorMath")
+    v_up.operation = "ADD"
+    v_up.location = (360, -220)
+    links.new(v_hemi.outputs["Vector"], v_up.inputs[0])
+    links.new(n_bias.outputs["Vector"], v_up.inputs[1])
 
     n_micro = nodes.new("ShaderNodeVectorMath")
     n_micro.operation = "NORMALIZE"
-    n_micro.location = (100, -260)
-    links.new(v_add.outputs["Vector"], n_micro.inputs[0])
+    n_micro.location = (520, -220)
+    links.new(v_up.outputs["Vector"], n_micro.inputs[0])
 
-    # View-dependent crystal glint dot(N_micro, Incoming) -> tight power + threshold
-    dot = nodes.new("ShaderNodeVectorMath")
-    dot.operation = "DOT_PRODUCT"
-    dot.location = (280, -340)
-    links.new(n_micro.outputs["Vector"], dot.inputs[0])
-    links.new(geom.outputs["Incoming"], dot.inputs[1])
+    # Sparse crystal pinpoint mask (Voronoi cell center * per-cell probability)
+    cell_sep = nodes.new("ShaderNodeSeparateXYZ")
+    cell_sep.name = "Snow Crystal Hash"
+    cell_sep.location = (-440, -480)
+    links.new(voronoi.outputs["Color"], cell_sep.inputs["Vector"])
 
-    dot_pos = _math(nodes, links, "MAXIMUM", dot.outputs["Value"], 0.0, name="Snow Dot Pos")
-    sparkle_pow = _math(nodes, links, "POWER", dot_pos, 18.0, name="Snow Sparkle Power")
-    sparkle_range = nodes.new("ShaderNodeMapRange")
-    sparkle_range.name = "Snow Sparkle Threshold"
-    sparkle_range.clamp = True
-    sparkle_range.location = (440, -340)
-    sparkle_range.inputs["From Min"].default_value = 0.32
-    sparkle_range.inputs["From Max"].default_value = 0.68
-    sparkle_range.inputs["To Min"].default_value = 0.0
-    sparkle_range.inputs["To Max"].default_value = 1.0
-    links.new(sparkle_pow, sparkle_range.inputs["Value"])
+    cell_gate = nodes.new("ShaderNodeMapRange")
+    cell_gate.name = "Snow Crystal Gate"
+    cell_gate.interpolation_type = "SMOOTHSTEP"
+    cell_gate.clamp = True
+    cell_gate.location = (-220, -480)
+    cell_gate.inputs["From Min"].default_value = 0.35
+    cell_gate.inputs["From Max"].default_value = 0.55
+    cell_gate.inputs["To Min"].default_value = 0.0
+    cell_gate.inputs["To Max"].default_value = 1.0
+    links.new(cell_sep.outputs["X"], cell_gate.inputs["Value"])
+
+    dist_mask = nodes.new("ShaderNodeMapRange")
+    dist_mask.name = "Snow Crystal Pinpoint"
+    dist_mask.interpolation_type = "SMOOTHSTEP"
+    dist_mask.clamp = True
+    dist_mask.location = (-220, -700)
+    dist_mask.inputs["From Min"].default_value = 0.0
+    dist_mask.inputs["From Max"].default_value = 0.42
+    dist_mask.inputs["To Min"].default_value = 1.0
+    dist_mask.inputs["To Max"].default_value = 0.0
+    links.new(voronoi.outputs["Distance"], dist_mask.inputs["Value"])
+
+    sparkle_mask = _math(
+        nodes,
+        links,
+        "MULTIPLY",
+        cell_gate.outputs["Result"],
+        dist_mask.outputs["Result"],
+        name="Snow Crystal Mask",
+    )
 
     # Melt sparkle smoothly when cs2_wetness rises
     wet_attr = _view_layer_attr(nodes, "Snow Wetness Attr", WETNESS_ATTR)
@@ -1974,10 +2024,10 @@ def _make_snow_glint_group() -> bpy.types.ShaderNodeTree:
     dry_factor = _math(nodes, links, "SUBTRACT", 1.0, wet_scale, name="Snow Dry Factor")
 
     strength_dry = _math(nodes, links, "MULTIPLY", group_in.outputs["Glint Strength"], dry_factor, name="Snow Effective Strength")
-    glint = _math(nodes, links, "MULTIPLY", sparkle_range.outputs["Result"], strength_dry, name="Snow Glint Final")
+    glint = _math(nodes, links, "MULTIPLY", sparkle_mask, strength_dry, name="Snow Glint Final")
 
-    # Base Color: subtle cool frost lift on sparkling crystals
-    col_fac = _math(nodes, links, "MULTIPLY", glint, 0.45, name="Snow Color Lift Fac")
+    # Base Color: subtle cool-white frost lift on sparkling crystals (never darkens diffuse snow)
+    col_fac = _math(nodes, links, "MULTIPLY", glint, 0.14, name="Snow Color Lift Fac")
     col_mix = nodes.new("ShaderNodeMix")
     col_mix.name = "Snow Glint Color"
     col_mix.data_type = "RGBA"
@@ -1985,38 +2035,38 @@ def _make_snow_glint_group() -> bpy.types.ShaderNodeTree:
     col_mix.location = (620, 260)
     links.new(col_fac, _mix_socket(col_mix.inputs, "Factor_Float"))
     links.new(group_in.outputs["Base Color"], _mix_socket(col_mix.inputs, "A_Color"))
-    _mix_socket(col_mix.inputs, "B_Color").default_value = (0.94, 0.97, 1.0, 1.0)
+    _mix_socket(col_mix.inputs, "B_Color").default_value = (0.98, 0.99, 1.0, 1.0)
     links.new(_mix_socket(col_mix.outputs, "Result_Color"), group_out.inputs["Base Color"])
 
-    # Roughness: crisp micro-facets drop roughness toward 0.06
-    rough_fac = _math(nodes, links, "MULTIPLY", glint, 0.85, name="Snow Roughness Fac")
-    rough_mix = nodes.new("ShaderNodeMix")
-    rough_mix.name = "Snow Glint Roughness"
-    rough_mix.data_type = "FLOAT"
-    rough_mix.clamp_factor = True
-    rough_mix.location = (620, 80)
-    links.new(rough_fac, _mix_socket(rough_mix.inputs, "Factor_Float"))
-    links.new(group_in.outputs["Roughness"], _mix_socket(rough_mix.inputs, "A_Float"))
-    _mix_socket(rough_mix.inputs, "B_Float").default_value = 0.06
-    links.new(_mix_socket(rough_mix.outputs, "Result_Float"), group_out.inputs["Roughness"])
+    # Roughness & Normal pass cleanly so powdery diffuse snow stays bright and unblemished
+    links.new(group_in.outputs["Roughness"], group_out.inputs["Roughness"])
+    links.new(group_in.outputs["Normal"], group_out.inputs["Normal"])
 
-    # Normal: subtle micro-facet blend
-    norm_fac = _math(nodes, links, "MULTIPLY", glint, 0.18, name="Snow Normal Fac")
-    norm_mix = nodes.new("ShaderNodeMix")
-    norm_mix.name = "Snow Glint Normal"
-    norm_mix.data_type = "VECTOR"
-    norm_mix.clamp_factor = True
-    norm_mix.location = (620, -100)
-    links.new(norm_fac, _mix_socket(norm_mix.inputs, "Factor_Float"))
-    links.new(group_in.outputs["Normal"], _mix_socket(norm_mix.inputs, "A_Vector"))
-    links.new(n_micro.outputs["Vector"], _mix_socket(norm_mix.inputs, "B_Vector"))
-    links.new(_mix_socket(norm_mix.outputs, "Result_Vector"), group_out.inputs["Normal"])
-
-    # Coat Weight: frost sheen + sparkle coat
-    base_coat = _math(nodes, links, "MULTIPLY", strength_dry, 0.12, name="Snow Frost Coat")
-    glint_coat = _math(nodes, links, "MULTIPLY_ADD", glint, 0.88, base_coat, name="Snow Sparkle Coat")
-    coat_out = _math(nodes, links, "MAXIMUM", group_in.outputs["Coat Weight"], glint_coat, name="Snow Coat Out")
+    # Coat Weight: gentle powdery frost sheen when dry
+    base_coat = _math(nodes, links, "MULTIPLY", strength_dry, 0.08, name="Snow Frost Coat")
+    coat_out = _math(nodes, links, "MAXIMUM", group_in.outputs["Coat Weight"], base_coat, name="Snow Coat Out")
     links.new(coat_out, group_out.inputs["Coat Weight"])
+
+    # Additive micro-crystal Glossy BSDF: pure passive specular reflection (0.0 in total dark,
+    # crisp white pinpoint diamond sparkles under direct sunlight in both Cycles and EEVEE).
+    sparkle_weight = _math(nodes, links, "MULTIPLY", glint, 0.90, name="Snow Sparkle Weight")
+    sparkle_r = _math(nodes, links, "MULTIPLY", sparkle_weight, 0.94, name="Snow Sparkle R")
+    sparkle_g = _math(nodes, links, "MULTIPLY", sparkle_weight, 0.98, name="Snow Sparkle G")
+    sparkle_rgb = nodes.new("ShaderNodeCombineColor")
+    sparkle_rgb.name = "Snow Sparkle Color"
+    sparkle_rgb.mode = "RGB"
+    sparkle_rgb.location = (560, -420)
+    links.new(sparkle_r, sparkle_rgb.inputs["Red"])
+    links.new(sparkle_g, sparkle_rgb.inputs["Green"])
+    links.new(sparkle_weight, sparkle_rgb.inputs["Blue"])
+
+    sparkle_bsdf = nodes.new("ShaderNodeBsdfGlossy")
+    sparkle_bsdf.name = "Snow Crystal Sparkle BSDF"
+    sparkle_bsdf.inputs["Roughness"].default_value = 0.08
+    sparkle_bsdf.location = (700, -340)
+    links.new(sparkle_rgb.outputs["Color"], sparkle_bsdf.inputs["Color"])
+    links.new(n_micro.outputs["Vector"], sparkle_bsdf.inputs["Normal"])
+    links.new(sparkle_bsdf.outputs["BSDF"], group_out.inputs["Sparkle BSDF"])
     return group
 
 
@@ -2456,8 +2506,60 @@ def _apply_snow_shader(material: bpy.types.Material, spec: mapshaders.MapMateria
             src_in.default_value = float(target.default_value)
         links.new(src_out, target)
 
+    principled = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    sparkle_out = node.outputs.get("Sparkle BSDF")
+    if principled is not None and sparkle_out is not None and tree.nodes.get("CS2 Snow Sparkle Add") is None:
+        bsdf_out = principled.outputs.get("BSDF")
+        if bsdf_out is not None and bsdf_out.is_linked:
+            downstream = [l.to_socket for l in list(bsdf_out.links)]
+            for l in list(bsdf_out.links):
+                links.remove(l)
+            add_shader = tree.nodes.new("ShaderNodeAddShader")
+            add_shader.name = "CS2 Snow Sparkle Add"
+            add_shader.label = "CS2 Snow Sparkle Add"
+            add_shader.location = (principled.location.x + 260.0, principled.location.y)
+            links.new(bsdf_out, add_shader.inputs[0])
+            links.new(sparkle_out, add_shader.inputs[1])
+            for dst in downstream:
+                links.new(add_shader.outputs["Shader"], dst)
+
     material[MAP_SHADER_KIND_PROP] = "snow"
     return True
+
+
+def _strip_wetness_and_lightmap(material: bpy.types.Material) -> None:
+    """Remove any injected wetness/lightmap nodes before replacing a glass/water material."""
+    tree = material.node_tree
+    if tree is None:
+        return
+    links = tree.links
+    principled = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    for node in list(tree.nodes):
+        if node.type == "GROUP" and node.node_tree is not None and node.node_tree.name == WETNESS_GROUP_NAME:
+            if principled is not None:
+                for sock_name in ("Base Color", "Roughness", "Normal", "Coat Weight", "Specular IOR Level"):
+                    in_sock = node.inputs.get(sock_name)
+                    target = principled.inputs.get(sock_name)
+                    if target is None or in_sock is None:
+                        continue
+                    if any(l.from_node == node for l in target.links):
+                        for l in list(target.links):
+                            links.remove(l)
+                        if in_sock.is_linked:
+                            links.new(in_sock.links[0].from_socket, target)
+            tree.nodes.remove(node)
+        elif (
+            (node.type == "GROUP" and node.node_tree is not None and node.node_tree.name == LIGHTMAP_GROUP_NAME)
+            or node.name
+            in (
+                "CS2 Live Lightmap",
+                "CS2 Lightmap Emission",
+                "CS2 Lightmap Add",
+                "CS2 Lightmap Normal Decode",
+                "CS2 Lightmap Normal Bias",
+            )
+        ):
+            tree.nodes.remove(node)
 
 
 def _apply_glass_shader(material: bpy.types.Material, spec: mapshaders.MapMaterialShader, group: bpy.types.ShaderNodeTree) -> bool:
@@ -2468,6 +2570,7 @@ def _apply_glass_shader(material: bpy.types.Material, spec: mapshaders.MapMateri
         _set_transmissive_material_flags(material)
         material[MAP_SHADER_KIND_PROP] = "glass"
         return False
+    _strip_wetness_and_lightmap(material)
     output = next((n for n in tree.nodes if n.type == "OUTPUT_MATERIAL"), None)
     if output is None:
         output = tree.nodes.new("ShaderNodeOutputMaterial")
@@ -2535,6 +2638,7 @@ def _apply_water_shader(material: bpy.types.Material, spec: mapshaders.MapMateri
         _set_transmissive_material_flags(material)
         material[MAP_SHADER_KIND_PROP] = "water"
         return False
+    _strip_wetness_and_lightmap(material)
     output = next((n for n in tree.nodes if n.type == "OUTPUT_MATERIAL"), None)
     if output is None:
         output = tree.nodes.new("ShaderNodeOutputMaterial")
@@ -2592,7 +2696,18 @@ def _apply_map_tint_and_uv2(
     principled = next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
     if principled is None:
         return False
-    base = principled.inputs.get("Base Color")
+    target_node = next(
+        (n for n in tree.nodes if n.type == "GROUP" and n.node_tree is not None and n.node_tree.name == SNOW_GLINT_GROUP_NAME),
+        None,
+    )
+    if target_node is None:
+        target_node = next(
+            (n for n in tree.nodes if n.type == "GROUP" and n.node_tree is not None and n.node_tree.name == WETNESS_GROUP_NAME),
+            principled,
+        )
+    base = target_node.inputs.get("Base Color")
+    if base is None:
+        base = principled.inputs.get("Base Color")
     if base is None:
         return False
     changed = False
@@ -2773,11 +2888,6 @@ def upgrade(existing: Path, out: Path, name: str, extras_path: Path) -> dict[str
         except Exception as exc:
             print("MAP normals skipped during upgrade:", exc)
         _flush_memory()
-    try:
-        shader_stats = _apply_map_shaders(top, extras)
-        print("MAP shaders during upgrade:", shader_stats)
-    except Exception as exc:
-        print("MAP shaders skipped during upgrade:", exc)
     if not top.get(WETNESS_READY_PROP):
         try:
             _add_wetness(top)
@@ -2785,6 +2895,12 @@ def upgrade(existing: Path, out: Path, name: str, extras_path: Path) -> dict[str
             print("MAP wetness skipped during upgrade:", exc)
     _flush_memory()
     stats = _apply_lightmaps(top, extras, name)
+    _flush_memory()
+    try:
+        shader_stats = _apply_map_shaders(top, extras)
+        print("MAP shaders during upgrade:", shader_stats)
+    except Exception as exc:
+        print("MAP shaders skipped during upgrade:", exc)
     _flush_memory()
     out.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.wm.save_as_mainfile(filepath=str(out), compress=True, relative_remap=True)

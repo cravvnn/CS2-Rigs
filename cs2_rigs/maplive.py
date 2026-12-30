@@ -1481,13 +1481,40 @@ def set_lamp_scale(scene, name: str, lamp_name: str, scale: float, *, context=No
     return clamped
 
 
-def unmute_all_lamps(scene, name: str) -> int:
+def lamp_override_count(scene, name: str) -> int:
+    """Fast zero-I/O count of per-lamp scale overrides (`scale != 1.0`) for UI draw."""
+    if scene is None or not name:
+        return 0
+    entry = _read_states(scene).get(name)
+    if not isinstance(entry, dict):
+        return 0
+    raw_scales = entry.get("lamp_scales") or {}
+    if not isinstance(raw_scales, dict):
+        return 0
+    count = 0
+    for key, val in raw_scales.items():
+        if not core_maplive.canonical_lamp_name(key):
+            continue
+        try:
+            if abs(float(val) - 1.0) > 1e-4:
+                count += 1
+        except (TypeError, ValueError):
+            continue
+    return count
+
+
+def unmute_all_lamps(scene, name: str, *, context=None) -> int:
     """Clear all lamp mutes, solo, and per-lamp scales; return count of cleared overrides."""
     if scene is None:
         return 0
     collection = _collection(scene, name)
     if collection is None:
         return 0
+    prev_canon = ""
+    if context is not None:
+        sel = selected_map_lamp(context, scene)
+        if sel is not None and sel[0] == name:
+            prev_canon = sel[1]
     st = state(scene, name, collection)
     muted = {
         core_maplive.canonical_lamp_name(m)
@@ -1512,6 +1539,8 @@ def unmute_all_lamps(scene, name: str) -> int:
         st["lamp_scales"] = {}
         store_state(scene, name, st)
         _apply_state(scene, name, collection, st)
+        if prev_canon:
+            _sync_lamp_selection(context, scene, name, prev_canon)
     return cleared
 
 
@@ -2351,6 +2380,7 @@ def _env_extras(session, game_map, env_dir: Path) -> dict:
         sky_dir,
         probe_dir,
         props=False,
+        shaders=False,
     )
     data = extras.as_dict()
     try:

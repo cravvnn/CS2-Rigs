@@ -1169,7 +1169,8 @@ def _led_material(owner: str, image: bpy.types.Image) -> bpy.types.Material:
     if material is None:
         material = bpy.data.materials.new(name)
     material[LED_MATERIAL_PROP] = owner
-    material.use_nodes = True
+    if bpy.app.version < (5, 0, 0):
+        material.use_nodes = True
     tree = material.node_tree
     tree.nodes.clear()
     output = tree.nodes.new("ShaderNodeOutputMaterial")
@@ -1190,7 +1191,8 @@ def _black_backing(material: bpy.types.Material | None, owner: str) -> bpy.types
     """A matte black copy of the game display, so the model's own digits never show through."""
     backing = bpy.data.materials.new(f"{material.name if material else 'C4 display'}.led_backing")
     backing[LED_BACKING_PROP] = owner
-    backing.use_nodes = True
+    if bpy.app.version < (5, 0, 0):
+        backing.use_nodes = True
     tree = backing.node_tree
     tree.nodes.clear()
     output = tree.nodes.new("ShaderNodeOutputMaterial")

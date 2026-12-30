@@ -18,7 +18,7 @@ WATER_GROUP_NAME = "CS2_Map_Water"
 TINT_NODE_NAME = "CS2_Map_Tint"
 NORMALS_CLEANED_PROP = "cs2rig_normals_cleaned"
 
-_MAX_VMAT_CANDIDATES = 64
+_MAX_VMAT_CANDIDATES = 192
 _BATCH_ARG_LIMIT = 3600
 
 _NUMBER = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
@@ -26,9 +26,30 @@ _DUPLICATE_SUFFIX = re.compile(r"\.\d{3}$")
 _DUMP_HEADER = re.compile(r"(?m)^\[(\d+)/(\d+)\]\s+(.+?)\s*$")
 _SHADER_NAME_RE = re.compile(r'm_shaderName\s*=\s*"([^"]+)"')
 _KV_PARAM_RE = re.compile(
-    r'm_name\s*=\s*"([^"]+)"\s*,?\s*m_(n|fl|v)Value\s*=\s*(\[[^\]]*\]|"[^"]*"|[^\s,}\]]+)',
+    r'm_name\s*=\s*"([^"]+)"\s*,?\s*(?:m_(n|fl|v)Value|m_(value))\s*=\s*(\[[^\]]*\]|"[^"]*"|[^\s,}\]]+)',
     re.DOTALL,
 )
+
+_MAP_FOLDER_ALIASES: dict[str, tuple[str, ...]] = {
+    "cs_office": ("cs_office", "office"),
+    "cs_italy": ("cs_italy", "hr_italy", "italy"),
+    "de_dust2": ("de_dust2", "de_dust", "hr_dust", "dust_massive", "dust"),
+    "de_dust": ("de_dust", "hr_dust", "dust_massive", "dust"),
+    "de_anubis": ("de_anubis", "anubis"),
+    "de_ancient": ("de_ancient", "ancient"),
+    "de_ancient_night": ("de_ancient", "ancient"),
+    "de_inferno": ("de_inferno", "hr_inferno", "hr_i", "inferno"),
+    "de_mirage": ("de_mirage", "mirage"),
+    "de_nuke": ("de_nuke", "hr_nuke", "nuke"),
+    "de_overpass": ("de_overpass", "hr_overpass", "overpass"),
+    "de_train": ("de_train", "hr_train", "train"),
+    "de_vertigo": ("de_vertigo", "hr_vertigo", "vertigo"),
+    "de_cbble": ("de_cbble", "cbble"),
+    "de_cache": ("de_cache", "cache"),
+    "ar_pool_day": ("ar_pool_day", "pool_day"),
+    "ar_baggage": ("ar_baggage", "baggage"),
+    "ar_shoots": ("ar_shoots", "shoots"),
+}
 
 _GLASS_EXCLUDES = frozenset(
     (
@@ -365,19 +386,26 @@ def _extract_kv3_params(text: str) -> tuple[str, dict[str, int], dict[str, float
             shader = raw_shader.strip()
         for entry in parsed.get("m_intParams") or ():
             if isinstance(entry, dict) and isinstance(entry.get("m_name"), str):
-                try:
-                    int_params[entry["m_name"]] = int(entry.get("m_nValue", 0))
-                except (TypeError, ValueError):
-                    pass
+                raw_v = entry.get("m_nValue", entry.get("m_value"))
+                if raw_v is not None:
+                    try:
+                        int_params[entry["m_name"]] = int(raw_v)
+                    except (TypeError, ValueError):
+                        pass
         for entry in parsed.get("m_floatParams") or ():
             if isinstance(entry, dict) and isinstance(entry.get("m_name"), str):
-                try:
-                    float_params[entry["m_name"]] = float(entry.get("m_flValue", 0.0))
-                except (TypeError, ValueError):
-                    pass
+                raw_v = entry.get("m_flValue", entry.get("m_value"))
+                if raw_v is not None:
+                    try:
+                        float_params[entry["m_name"]] = float(raw_v)
+                    except (TypeError, ValueError):
+                        pass
         for entry in parsed.get("m_vectorParams") or ():
             if isinstance(entry, dict) and isinstance(entry.get("m_name"), str):
-                nums = _floats(entry.get("m_vValue"))
+                raw_v = entry.get("m_value")
+                if raw_v is None:
+                    raw_v = entry.get("m_vValue")
+                nums = _floats(raw_v)
                 if nums:
                     vec_params[entry["m_name"]] = nums
         return shader, int_params, float_params, vec_params
@@ -387,7 +415,9 @@ def _extract_kv3_params(text: str) -> tuple[str, dict[str, int], dict[str, float
     if m_shader:
         shader = m_shader.group(1).strip()
     for match in _KV_PARAM_RE.finditer(body):
-        key, kind, raw = match.group(1), match.group(2), match.group(3)
+        key = match.group(1)
+        kind = match.group(2) or match.group(3)
+        raw = match.group(4)
         if kind == "n":
             nums = _floats(raw)
             if nums:
@@ -396,7 +426,7 @@ def _extract_kv3_params(text: str) -> tuple[str, dict[str, int], dict[str, float
             nums = _floats(raw)
             if nums:
                 float_params[key] = float(nums[0])
-        elif kind == "v":
+        elif kind in ("v", "value"):
             nums = _floats(raw)
             if nums:
                 vec_params[key] = nums
@@ -457,11 +487,14 @@ def parse_vmat_shader(name: str, vmat_text: str) -> MapMaterialShader | None:
 
     # 1. Glass (`csgo_glass.vfx`)
     if shader_low == "csgo_glass.vfx" or (shader_low.endswith(".vfx") and "csgo_glass" in shader_low):
-        tint = (
-            _rgb_tuple(vec_params.get("GlassTintColor"), None)
-            or _rgb_tuple(vec_params.get("GlassMaskColor"), None)
-            or (0.94, 0.97, 0.99)
-        )
+        tint_raw = _rgb_tuple(vec_params.get("GlassTintColor"), None)
+        mask_raw = _rgb_tuple(vec_params.get("GlassMaskColor"), None)
+        tint_valid = tint_raw if (tint_raw is not None and max(tint_raw) > 0.01) else None
+        mask_valid = mask_raw if (mask_raw is not None and max(mask_raw) > 0.01) else None
+        if tint_valid is not None and mask_valid is not None:
+            tint = tuple(tint_valid[i] * mask_valid[i] for i in range(3))
+        else:
+            tint = tint_valid or mask_valid or (0.94, 0.97, 0.99)
         transmission = 0.90
         if "GlassMaskTransmission" in vec_params:
             nums = vec_params["GlassMaskTransmission"]
@@ -589,13 +622,33 @@ def classify_material_name(name: str) -> MapMaterialShader | None:
     return None
 
 
+def _map_folder_hints(map_package: Path | None) -> tuple[str, ...]:
+    if map_package is None:
+        return ()
+    stem = Path(map_package).stem.lower()
+    if stem in _MAP_FOLDER_ALIASES:
+        return _MAP_FOLDER_ALIASES[stem]
+    stripped = stem.removeprefix("de_").removeprefix("cs_").removeprefix("ar_")
+    return tuple(dict.fromkeys(h for h in (stem, stripped) if h))
+
+
+def _path_matches_map(low_path: str, hints: tuple[str, ...]) -> bool:
+    for hint in hints:
+        if f"/{hint}/" in low_path or f"materials/{hint}" in low_path:
+            return True
+    return False
+
+
 def _select_candidate_vmats(
     entries: list[vpk.PackageEntry],
     wanted_stems: set[str] | None,
-    map_hint: str,
+    map_hints: tuple[str, ...] | str,
     limit: int,
 ) -> list[str]:
-    selected: list[str] = []
+    hints = (map_hints,) if isinstance(map_hints, str) and map_hints else (tuple(map_hints) if not isinstance(map_hints, str) else ())
+    tier1_map_special: list[str] = []
+    tier2_global_special: list[str] = []
+    tier3_map_general: list[str] = []
     seen: set[str] = set()
     for entry in entries:
         rel = entry.path.replace("\\", "/")
@@ -608,15 +661,34 @@ def _select_candidate_vmats(
         if wanted_stems is not None:
             if stem not in wanted_stems:
                 continue
-        else:
-            in_map_folder = bool(map_hint) and (f"/{map_hint}/" in low or f"materials/{map_hint}" in low)
-            if not in_map_folder and classify_material_name(stem) is None:
-                continue
+            seen.add(stem)
+            tier1_map_special.append(rel)
+            if len(tier1_map_special) >= limit:
+                break
+            continue
+        in_map = _path_matches_map(low, hints) if hints else False
+        is_special = classify_material_name(stem) is not None
+        if not in_map and not is_special:
+            continue
         seen.add(stem)
-        selected.append(rel)
-        if len(selected) >= limit:
-            break
-    return selected
+        if in_map and is_special:
+            tier1_map_special.append(rel)
+        elif is_special:
+            tier2_global_special.append(rel)
+        else:
+            tier3_map_general.append(rel)
+    ordered = list(tier1_map_special[:limit])
+    remaining = limit - len(ordered)
+    if remaining > 0:
+        map_gen_cap = min(len(tier3_map_general), max(64, remaining // 2))
+        ordered.extend(tier3_map_general[:map_gen_cap])
+        remaining = limit - len(ordered)
+        if remaining > 0:
+            ordered.extend(tier2_global_special[:remaining])
+            remaining = limit - len(ordered)
+        if remaining > 0 and map_gen_cap < len(tier3_map_general):
+            ordered.extend(tier3_map_general[map_gen_cap : map_gen_cap + remaining])
+    return ordered[:limit]
 
 
 def _dump_vmat_batch(converter: Converter, package: Path, paths: list[str]) -> list[tuple[str, str]]:
@@ -683,10 +755,7 @@ def extract_map_shaders(
         if not wanted_stems:
             return {}
 
-    map_hint = ""
-    if map_package is not None:
-        map_stem = Path(map_package).stem.lower()
-        map_hint = map_stem.removeprefix("de_").removeprefix("cs_").removeprefix("ar_")
+    map_hints = _map_folder_hints(map_package)
 
     packages: list[Path] = []
     if map_package is not None and Path(map_package).is_file():
@@ -697,7 +766,7 @@ def extract_map_shaders(
             packages.append(main_p)
 
     shaders: dict[str, dict] = {}
-    budget = _MAX_VMAT_CANDIDATES if wanted_stems is None else max(_MAX_VMAT_CANDIDATES, min(160, len(wanted_stems)))
+    budget = _MAX_VMAT_CANDIDATES if wanted_stems is None else max(_MAX_VMAT_CANDIDATES, min(256, len(wanted_stems)))
 
     for pkg in packages:
         if len(shaders) >= budget:
@@ -707,7 +776,7 @@ def extract_map_shaders(
         except (vpk.VpkError, OSError):
             continue
         remaining = budget - len(shaders)
-        candidates = _select_candidate_vmats(entries, wanted_stems, map_hint, remaining)
+        candidates = _select_candidate_vmats(entries, wanted_stems, map_hints, remaining)
         if not candidates:
             continue
         for rel, block in _dump_vmat_batch(converter, pkg, candidates):

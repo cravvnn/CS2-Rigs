@@ -1359,6 +1359,38 @@ no_jump_state = draw("no jump-to banner once on FX tab", context)
 assert "Open FX" not in no_jump_state["texts"], no_jump_state["texts"]
 assert bpy.ops.cs2rig.clear_world_fx() == {"FINISHED"}
 
+# Verify Live Environment lamp summary 3-tuple unpacking (default untouched map must NEVER show "N muted").
+orig_lamp_summary = cs2_rigs.maplive.lamp_summary
+orig_lamp_overrides = cs2_rigs.maplive.lamp_override_count
+try:
+    assert bpy.ops.cs2rig.switch_ui_tab(tab=ui_layout.TAB_WORLD) == {"FINISHED"}
+    cs2_rigs.maplive.lamp_summary = lambda scene, name: (31, 0, "")
+    cs2_rigs.maplive.lamp_override_count = lambda scene, name: 0
+    clean_lamps = draw("live lamps untouched (31, 0, '')", context)
+    assert not any("muted" in t.lower() for t in clean_lamps["texts"]), clean_lamps["texts"]
+    assert not any("solo:" in t.lower() for t in clean_lamps["texts"]), clean_lamps["texts"]
+    assert "Reset Lamps" not in clean_lamps["texts"], clean_lamps["texts"]
+
+    cs2_rigs.maplive.lamp_summary = lambda scene, name: (31, 1, "")
+    muted_lamps = draw("live lamps 1 muted (31, 1, '')", context)
+    assert "1 muted" in muted_lamps["texts"], muted_lamps["texts"]
+    assert not any("solo:" in t.lower() for t in muted_lamps["texts"]), muted_lamps["texts"]
+    assert "Reset Lamps" in muted_lamps["texts"], muted_lamps["texts"]
+
+    cs2_rigs.maplive.lamp_summary = lambda scene, name: (31, 0, "light_rect")
+    solo_lamps = draw("live lamps solo (31, 0, 'light_rect')", context)
+    assert "Solo: light_rect" in solo_lamps["texts"], solo_lamps["texts"]
+    assert "Reset Lamps" in solo_lamps["texts"], solo_lamps["texts"]
+
+    cs2_rigs.maplive.lamp_summary = lambda scene, name: (31, 0, "")
+    cs2_rigs.maplive.lamp_override_count = lambda scene, name: 2
+    dimmed_lamps = draw("live lamps 2 dimmed", context)
+    assert "2 dimmed" in dimmed_lamps["texts"], dimmed_lamps["texts"]
+    assert "Reset Lamps" in dimmed_lamps["texts"], dimmed_lamps["texts"]
+finally:
+    cs2_rigs.maplive.lamp_summary = orig_lamp_summary
+    cs2_rigs.maplive.lamp_override_count = orig_lamp_overrides
+
 # 100% WM property register/unregister symmetry check.
 registered_wm_props = sorted(
     name for name in bpy.types.WindowManager.bl_rna.properties.keys() if name.startswith("cs2rig_")

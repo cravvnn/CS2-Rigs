@@ -268,3 +268,82 @@ def test_serialization_roundtrip():
     )
     restored = mapshaders.MapMaterialShader.from_dict(original.as_dict())
     assert restored == original
+
+
+def test_parse_real_cs2_m_value_vector_params():
+    """Compiled CS2 .vmat_c DATA blocks store vector params under `m_value`, not `m_vValue`."""
+    real_water = r'''
+--- Data for block "DATA" ---
+<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+	m_materialName = "materials/anubis/anubis_water_canal.vmat"
+	m_shaderName = "csgo_water_fancy.vfx"
+	m_vectorParams =
+	[
+		{
+			m_name = "g_vWaterDecayColor"
+			m_value = [ 0.439216, 0.878431, 0.956863, 1.0 ]
+		},
+		{
+			m_name = "g_vWaterFogColor"
+			m_value = [ 0.737255, 0.709804, 0.521569, 1.0 ]
+		},
+	]
+}
+'''
+    water = mapshaders.parse_vmat_shader("anubis_water_canal", real_water)
+    assert water is not None and water.kind == "water"
+    assert water.water_fog_color == pytest.approx((0.737255, 0.709804, 0.521569))
+    assert water.water_decay_color == pytest.approx((0.439216, 0.878431, 0.956863))
+
+    real_glass = r'''
+--- Data for block "DATA" ---
+<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+	m_materialName = "materials/cs_office/cs_office_glass_01.vmat"
+	m_shaderName = "csgo_glass.vfx"
+	m_vectorParams =
+	[
+		{
+			m_name = "GlassMaskColor"
+			m_value = [ 0.921569, 0.921569, 0.980392, 0.0 ]
+		},
+		{
+			m_name = "GlassMaskTransmission"
+			m_value = [ 0.988, 0.988, 0.988, 0.0 ]
+		},
+	]
+}
+'''
+    glass = mapshaders.parse_vmat_shader("cs_office_glass_01", real_glass)
+    assert glass is not None and glass.kind == "glass"
+    assert glass.glass_tint == pytest.approx((0.921569, 0.921569, 0.980392))
+    assert glass.glass_transmission == pytest.approx(0.98)
+
+
+def test_map_folder_aliases_and_candidate_tier_balancing():
+    from core.vpk import PackageEntry
+
+    assert "cs_office" in mapshaders._map_folder_hints(Path("cs_office.vpk"))
+    assert "de_dust" in mapshaders._map_folder_hints(Path("de_dust2.vpk"))
+    assert "dust_massive" in mapshaders._map_folder_hints(Path("de_dust2.vpk"))
+    assert "anubis" in mapshaders._map_folder_hints(Path("de_anubis.vpk"))
+
+    entries = [
+        PackageEntry(f"materials/glass/global_glass_{i:03d}.vmat_c", 0)
+        for i in range(150)
+    ] + [
+        PackageEntry("materials/cs_office/cs_office_glass_01.vmat_c", 0),
+        PackageEntry("materials/cs_office/office_plaster_wall.vmat_c", 0),
+        PackageEntry("materials/cs_office/office_carpet_blue.vmat_c", 0),
+    ]
+    selected = mapshaders._select_candidate_vmats(
+        entries,
+        wanted_stems=None,
+        map_hints=mapshaders._map_folder_hints(Path("cs_office.vpk")),
+        limit=100,
+    )
+    assert selected[0] == "materials/cs_office/cs_office_glass_01.vmat_c"
+    assert "materials/cs_office/office_plaster_wall.vmat_c" in selected
+    assert "materials/cs_office/office_carpet_blue.vmat_c" in selected
+    assert any(p.startswith("materials/glass/global_glass_") for p in selected)

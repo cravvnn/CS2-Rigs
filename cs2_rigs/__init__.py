@@ -5082,7 +5082,10 @@ class CS2RIG_OT_unmute_all_lamps(bpy.types.Operator):
         fn = getattr(maplive_mod, "unmute_all_lamps", None)
         if not map_name or fn is None:
             return {"CANCELLED"}
-        fn(context.scene, map_name)
+        try:
+            fn(context.scene, map_name, context=context)
+        except TypeError:
+            fn(context.scene, map_name)
         _sync_lamp_controls(context)
         return {"FINISHED"}
 
@@ -6170,6 +6173,13 @@ def _draw_map(
                     raw_summary = lamp_summary_fn(context.scene, target)
                 except Exception:
                     raw_summary = None
+                scale_count_fn = getattr(maplive_mod, "lamp_override_count", None)
+                dimmed_count = 0
+                if scale_count_fn is not None:
+                    try:
+                        dimmed_count = int(scale_count_fn(context.scene, target) or 0)
+                    except Exception:
+                        dimmed_count = 0
                 summary_text = ""
                 if isinstance(raw_summary, dict):
                     solo_name = str(raw_summary.get("solo") or "")
@@ -6178,19 +6188,23 @@ def _draw_map(
                         summary_text = f"Solo: {solo_name}"
                     elif muted_count > 0:
                         summary_text = f"{muted_count} muted"
-                elif isinstance(raw_summary, (tuple, list)) and len(raw_summary) >= 2:
-                    muted_count = int(raw_summary[0] or 0)
-                    solo_name = str(raw_summary[1] or "")
+                    elif dimmed_count > 0:
+                        summary_text = f"{dimmed_count} dimmed"
+                elif isinstance(raw_summary, (tuple, list)) and len(raw_summary) >= 3:
+                    muted_count = int(raw_summary[1] or 0)
+                    solo_name = str(raw_summary[2] or "")
                     if solo_name:
                         summary_text = f"Solo: {solo_name}"
                     elif muted_count > 0:
                         summary_text = f"{muted_count} muted"
+                    elif dimmed_count > 0:
+                        summary_text = f"{dimmed_count} dimmed"
                 elif isinstance(raw_summary, str):
                     summary_text = raw_summary
                 if summary_text:
                     lrow = live_col.row(align=True)
                     lrow.label(text=summary_text, icon="LIGHT")
-                    op = lrow.operator("cs2rig.unmute_all_lamps", text="Unmute All", icon="HIDE_OFF")
+                    op = lrow.operator("cs2rig.unmute_all_lamps", text="Reset Lamps", icon="HIDE_OFF")
                     op.name = target
             sel_lamp = _selected_map_lamp(context)
             if sel_lamp is not None and sel_lamp[0] == target:

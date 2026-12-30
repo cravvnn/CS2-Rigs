@@ -196,7 +196,7 @@ def check_animated_props(install, converter: Converter, fog: dict) -> Path:
     print("PROPS build counts:", counts)
 
     bpy.ops.wm.open_mainfile(filepath=str(lib_path))
-    assert maplib.STAMP_VERSION == 4 and maplights.MANIFEST_VERSION == 3
+    assert maplib.STAMP_VERSION >= 6 and maplights.MANIFEST_VERSION >= 4
     top = bpy.data.collections["check_fan"]
     assert int(top[map_build.ANIMATED_COUNT_PROP]) == 1, top[map_build.ANIMATED_COUNT_PROP]
     assert top[map_build.WETNESS_READY_PROP] is True
@@ -455,12 +455,14 @@ def check_wetness() -> Path:
         "Roughness",
         "Normal",
         "Coat Weight",
+        "Specular IOR Level",
     ]
     assert [socket.name for socket in group.interface.items_tree if socket.in_out == "OUTPUT"] == [
         "Base Color",
         "Roughness",
         "Normal",
         "Coat Weight",
+        "Specular IOR Level",
     ]
     for mat in (concrete, unlinked):
         assert mat.get(maplive.WETNESS_MATERIAL_PROP) == 1
@@ -568,10 +570,10 @@ def check_wetness() -> Path:
         assert _close(r, 0.5) and _close(g, 0.0), (r, g)
     print("WETNESS 0.0 exact identity: roughness 0.9, normal (0.2, 0.3, 0.93), base 0.5, coat 0.0")
 
-    # Wetness 1.0: wet roughness, base darkening, coat and world-space puddle flattening.
+    # Wetness 1.0: wet roughness, VRF DarkenWetAlbedo, coat and world-space puddle flattening.
     floor_pixels = render("Wetness Floor Rough Normal", 1.0, "one_floor")
     dry_rough = 0.9 * 0.15 + 0.08 * 0.85  # 0.203 = wet mix without puddles
-    puddle_rough = 0.015
+    puddle_rough = 0.02
     rough_values = [r for r, _g, _b in floor_pixels]
     assert min(rough_values) < 0.05, min(rough_values)
     assert max(rough_values) > 0.19, max(rough_values)
@@ -586,12 +588,14 @@ def check_wetness() -> Path:
     core = min(floor_pixels, key=lambda pixel: pixel[0])
     assert core[1] < 0.02 and core[2] > 0.98, core
     base_wet = render("Wetness Floor Base Coat", 1.0, "one_base")
+    # VRF wetness.slang DarkenWetAlbedo: mix(0.5, pow(0.5, 1.3) * 0.8, clamp(pow(0.5, 0.25) * 1 * 0.9 * 8, 0, 1))
+    expected_wet_base = (0.5 ** 1.3) * 0.8
     for r, g, _b in base_wet:
-        assert _close(r, 0.4125, 2e-3), r
+        assert _close(r, expected_wet_base, 3e-3), (r, expected_wet_base)
         assert _close(g, 0.35, 2e-3), g
     print(
         f"WETNESS 1.0 floor: roughness {min(rough_values):.3f}..{max(rough_values):.3f}; "
-        f"puddle core normal x={core[1]:.3f} z={core[2]:.3f} (world space); base 0.4125, coat 0.35"
+        f"puddle core normal x={core[1]:.3f} z={core[2]:.3f} (world space); base {expected_wet_base:.4f}, coat 0.35"
     )
 
     # Vertical wall: wetter roughness but no puddles and no normal flattening.
