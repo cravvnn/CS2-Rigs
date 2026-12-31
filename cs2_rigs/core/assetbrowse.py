@@ -54,12 +54,105 @@ _SLOT_TARGET_TABS: dict[str, str] = {
 _SLOT_PLACEHOLDER_TAGS: dict[str, str] = {
     "agent": "AGENT",
     "gloves": "GLOVES",
-    "held": "WEAPON",
+    "held": "HELD",
     "holster_primary": "BACK",
     "holster_pistol": "HIP",
     "holster_knife": "BELT",
     "gear": "GEAR",
 }
+
+_RARITY_BADGE_MAP: dict[str, str] = {
+    "immortal": "CONTRABAND",
+    "contraband": "CONTRABAND",
+    "ancient": "COVERT",
+    "covert": "COVERT",
+    "extraordinary": "COVERT",
+    "legendary": "CLASSIFIED",
+    "classified": "CLASSIFIED",
+    "mythical": "RESTRICTED",
+    "restricted": "RESTRICTED",
+    "rare": "MIL-SPEC",
+    "mil-spec": "MIL-SPEC",
+    "uncommon": "INDUSTRIAL",
+    "common": "CONSUMER",
+    "unusual": "KNIFE",
+}
+
+_WEAPON_CAT_BADGES: dict[str, str] = {
+    "rifles": "RIFLE",
+    "pistols": "PISTOL",
+    "smgs": "SMG",
+    "snipers": "SNIPER",
+    "shotguns": "SHOTGUN",
+    "heavy": "HEAVY",
+    "knives": "KNIFE",
+    "gear": "GEAR",
+}
+
+
+def item_badge(item: AssetItem) -> str:
+    """Short uppercase type/rarity pill label for the top-right corner of a showcase card."""
+    pl = item.payload if isinstance(item.payload, dict) else {}
+    kind = str(pl.get("kind") or "").lower()
+    if item.tab == TAB_AGENTS:
+        return item.side.upper() if item.side else "AGENT"
+    if kind == "glove" or item.tab == TAB_GLOVES:
+        return "GLOVES"
+    if kind == "charm" or item.tab == TAB_CHARMS:
+        rar = _RARITY_BADGE_MAP.get(str(pl.get("rarity") or "").strip().lower(), "")
+        return rar or "CHARM"
+    if kind == "sticker" or item.tab == TAB_STICKERS:
+        ft = str(pl.get("finish_type") or "").strip().upper()
+        return ft if ft and ft != "PAPER" else "STICKER"
+    if kind == "skin":
+        if item.category == "knives":
+            return "KNIFE"
+        rar = str(pl.get("rarity") or "").strip().lower()
+        return _RARITY_BADGE_MAP.get(rar, rar.upper() if rar else "SKIN")
+    if kind == "weapon" or item.tab == TAB_WEAPONS:
+        return _WEAPON_CAT_BADGES.get(item.category, "WEAPON")
+    return ""
+
+
+def is_item_equipped(item: AssetItem, slots: Iterable[LoadoutSlot]) -> bool:
+    """True when `item` matches an active equipped slot on the current agent loadout."""
+    pl = item.payload if isinstance(item.payload, dict) else {}
+    kind = str(pl.get("kind") or "").lower()
+    for sl in slots:
+        if not sl.occupied:
+            continue
+        if item.tab == TAB_AGENTS and sl.slot_id == "agent":
+            if sl.item_key and sl.item_key == item.key:
+                return True
+        elif (kind == "glove" or item.tab == TAB_GLOVES) and sl.slot_id == "gloves":
+            if sl.item_key and sl.item_key == item.key:
+                return True
+        elif kind == "skin" and sl.slot_id in ("held", "holster_primary", "holster_pistol", "holster_knife"):
+            wkey = str(pl.get("weapon_key") or "")
+            klabel = str(pl.get("kit_label") or "").strip().lower()
+            if wkey and sl.item_key == wkey and klabel and klabel in sl.subtitle.lower():
+                return True
+        elif kind == "weapon" and sl.slot_id in ("held", "holster_primary", "holster_pistol", "holster_knife"):
+            wkey = str(pl.get("weapon_key") or item.key)
+            if wkey and sl.item_key == wkey:
+                return True
+    return False
+
+
+def dock_slot_short_title(slot: LoadoutSlot) -> str:
+    """Concise 1-2 word caption beneath a compact Loadout Dock tile."""
+    if not slot.occupied:
+        return _SLOT_PLACEHOLDER_TAGS.get(slot.slot_id, "Slot").title()
+    if slot.slot_id == "agent":
+        return slot.title.split("|", 1)[0].strip()
+    if slot.slot_id == "gloves":
+        return slot.title.strip()
+    if slot.slot_id in ("held", "holster_primary", "holster_pistol", "holster_knife"):
+        sub = slot.subtitle.split("·", 1)[0].strip()
+        if sub and sub.lower() not in ("stock finish", "in hands") and not sub.lower().startswith("holstered"):
+            return sub
+        return slot.title.strip()
+    return slot.title.split("(", 1)[0].strip() or slot.label.title()
 
 
 def slot_target_tab(slot_id: str) -> str:
@@ -1065,6 +1158,8 @@ class AssetLayout:
     header: Rect
     tab_rects: tuple[tuple[str, Rect], ...]
     search: Rect
+    header_copy_btn: Rect
+    header_paste_btn: Rect
     close: Rect
     rail: Rect
     center: Rect
@@ -1081,13 +1176,17 @@ class AssetLayout:
     card_h: float
     card_gap: float
     inspector: Rect
-    stage: Rect  # pure-black (#000000), zero-grid icon preview stage
+    stage: Rect  # pure-black (#000000), zero-grid live 3D / icon preview stage
+    preview_3d_btn: Rect
+    preview_icon_btn: Rect
     meta: Rect
     wear_slider: Rect
     seed_slider: Rect
     gen_btn: Rect
     secondary_btn: Rect
     primary_btn: Rect
+    dock: Rect  # always-visible compact 7-slot loadout dock in right pane
+    dock_slots: tuple[Rect, ...]
     footer: Rect
     row: float
     pad: float
@@ -1102,17 +1201,17 @@ def compute_layout(
     scale: float = 1.0,
     covered: tuple[float, float, float, float] = (0, 0, 0, 0),
 ) -> AssetLayout:
-    """Compute the pure-black Asset Showcase & Loadout Browser layout, dodging Region Overlap."""
+    """Compute the pure-black Asset Showcase & Live 3D Loadout Browser layout, dodging Region Overlap."""
     s = max(0.5, float(scale))
     pad = round(10 * s)
-    margin = round(20 * s)
+    margin = round(18 * s)
     left, bottom, right, top = covered
     if width - left - right < 720 * s:
         left = right = 0.0
     room_w = max(0.0, width - left - right)
     room_h = max(0.0, height - bottom - top)
-    panel_w = max(0.0, min(room_w - 2 * margin, round(1360 * s)))
-    panel_h = max(0.0, min(room_h - 2 * margin, round(760 * s)))
+    panel_w = max(0.0, min(room_w - 2 * margin, round(1400 * s)))
+    panel_h = max(0.0, min(room_h - 2 * margin, round(780 * s)))
     panel = Rect(
         round(left + (room_w - panel_w) / 2),
         round(bottom + (room_h - panel_h) / 2),
@@ -1120,34 +1219,40 @@ def compute_layout(
         panel_h,
     )
 
-    header_h = round(40 * s)
+    header_h = round(42 * s)
     footer_h = round(26 * s)
     header = Rect(panel.x, panel.top - header_h, panel.w, header_h)
     footer = Rect(panel.x, panel.y, panel.w, footer_h)
     close = Rect(header.right - header_h, header.y, header_h, header_h)
 
-    # Top header bar: 6 tab pills on the left, search box on the right before close.
+    # Top header bar: 6 tab pills on left | Search + Copy CS2L1 + Paste + Close on right.
     pill_h = round(24 * s)
     pill_y = header.y + (header.h - pill_h) / 2
     pill_gap = round(5 * s)
-    search_w = min(round(260 * s), max(round(120 * s), header.w * 0.22))
-    search = Rect(max(header.x + pad, close.x - search_w - round(8 * s)), pill_y, search_w, pill_h)
 
-    tabs_avail_w = max(0.0, search.x - (header.x + pad) - round(12 * s))
+    paste_w = min(round(68 * s), max(round(46 * s), header.w * 0.055))
+    copy_w = min(round(104 * s), max(round(64 * s), header.w * 0.085))
+    header_paste_btn = Rect(max(header.x + pad, close.x - paste_w - round(6 * s)), pill_y, paste_w, pill_h)
+    header_copy_btn = Rect(max(header.x + pad, header_paste_btn.x - copy_w - pill_gap), pill_y, copy_w, pill_h)
+
+    search_w = min(round(230 * s), max(round(100 * s), header.w * 0.175))
+    search = Rect(max(header.x + pad, header_copy_btn.x - search_w - round(8 * s)), pill_y, search_w, pill_h)
+
+    tabs_avail_w = max(0.0, search.x - (header.x + pad) - round(10 * s))
     n_tabs = len(TABS)
-    max_pill_w = min(round(92 * s), max(round(48 * s), (tabs_avail_w - pill_gap * (n_tabs - 1)) / max(1, n_tabs)))
+    max_pill_w = min(round(88 * s), max(round(42 * s), (tabs_avail_w - pill_gap * (n_tabs - 1)) / max(1, n_tabs)))
     tx = header.x + pad
     tab_rects_list: list[tuple[str, Rect]] = []
     for tab_id in TABS:
         tab_rects_list.append((tab_id, Rect(tx, pill_y, max_pill_w, pill_h)))
         tx += max_pill_w + pill_gap
 
-    # Three-column body: Left category rail | Center grid / Loadout board | Right inspector pane.
+    # Three-column body: Slim left category rail | Center card grid | Wide right Live 3D Loadout Studio pane.
     body_h = max(0.0, header.y - footer.top - pad)
     body = Rect(panel.x + pad, footer.top, max(0.0, panel.w - 2 * pad), body_h)
 
-    rail_w = min(round(196 * s), body.w * 0.20)
-    insp_w = min(round(330 * s), body.w * 0.30)
+    rail_w = min(round(168 * s), body.w * 0.165)
+    insp_w = min(round(416 * s), max(round(260 * s), body.w * 0.335))
     center_w = max(0.0, body.w - rail_w - insp_w - 2 * pad)
 
     rail = Rect(body.x, body.y, rail_w, body.h)
@@ -1161,8 +1266,8 @@ def compute_layout(
     grid = Rect(center.x, center.y, center.w, max(0.0, center.h - tb_h - tb_gap))
 
     # Weapons toolbar pills: "Skins" toggle + "Active Weapon" filter toggle.
-    skins_w = min(round(108 * s), center.w * 0.34)
-    wfilt_w = min(round(154 * s), center.w * 0.44)
+    skins_w = min(round(104 * s), center.w * 0.34)
+    wfilt_w = min(round(148 * s), center.w * 0.44)
     skins_toggle = Rect(toolbar.x, toolbar.y, skins_w, tb_h)
     weapon_filter_toggle = Rect(skins_toggle.right + round(6 * s), toolbar.y, wfilt_w, tb_h)
 
@@ -1174,46 +1279,72 @@ def compute_layout(
     save_preset_btn = Rect(paste_code_btn.right + lo_gap, toolbar.y, lo_btn_w, tb_h)
     load_preset_btn = Rect(save_preset_btn.right + lo_gap, toolbar.y, lo_btn_w, tb_h)
 
-    # Grid card metrics (responsive 3-5 columns depending on center width).
+    # Grid card metrics (responsive 2-5 crisp cards).
     card_gap = round(8 * s)
     usable_grid_w = max(1.0, grid.w - SCROLLBAR_GRAB * s - 2 * s)
-    target_card_w = round(144 * s)
-    grid_cols = max(2, min(6, int((usable_grid_w + card_gap) // max(1.0, target_card_w + card_gap))))
+    target_card_w = round(148 * s)
+    grid_cols = max(2, min(5, int((usable_grid_w + card_gap) // max(1.0, target_card_w + card_gap))))
     card_w = max(48.0 * s, (usable_grid_w - card_gap * (grid_cols - 1)) / grid_cols)
-    card_h = round(card_w * 0.86)
+    card_h = round(card_w * 0.88)
 
-    # Right inspector pane: pure-black stage, metadata, Wear/Seed sliders, !gen button, actions.
+    # Right Live Loadout Studio pane (bottom-up):
+    #   1. Compact always-visible 7-slot Loadout Dock
+    #   2. Primary / Secondary action buttons
+    #   3. Wear / Seed sliders (when applicable)
+    #   4. Compact metadata block
+    #   5. Pure-black (#000000) Live 3D Loadout / Item Preview stage with 3D|Icon pills
     ix = inspector.x + pad
     iw = max(0.0, inspector.w - 2 * pad)
-    btn_h = round(28 * s)
+    btn_h = round(26 * s)
     btn_gap = round(6 * s)
-    slider_h = round(22 * s)
+    slider_h = round(20 * s)
 
-    primary_y = inspector.y + pad
+    dock_h = round(86 * s) if body_h >= round(560 * s) else round(68 * s)
+    dock = Rect(ix, inspector.y + pad, iw, dock_h)
+    dock_hdr_h = round(18 * s)
+    dock_inner_y = dock.y + round(5 * s)
+    dock_tile_h = max(24.0 * s, dock.h - dock_hdr_h - round(8 * s))
+    dock_gap = round(4 * s)
+    n_dock = 7
+    dock_tile_w = max(16.0 * s, (iw - round(8 * s) - dock_gap * (n_dock - 1)) / n_dock)
+    dock_slots_list: list[Rect] = []
+    dx = dock.x + round(4 * s)
+    for _ in range(n_dock):
+        dock_slots_list.append(Rect(dx, dock_inner_y, dock_tile_w, dock_tile_h))
+        dx += dock_tile_w + dock_gap
+
+    primary_y = dock.top + round(8 * s)
     sec_w = max(0.0, (iw - btn_gap) * 0.42)
     pri_w = max(0.0, iw - btn_gap - sec_w)
     secondary_btn = Rect(ix, primary_y, sec_w, btn_h)
     primary_btn = Rect(secondary_btn.right + btn_gap, primary_y, pri_w, btn_h)
 
-    gen_y = primary_y + btn_h + btn_gap
-    gen_btn = Rect(ix, gen_y, iw, round(24 * s))
+    # Alias gen_btn cleanly to header_paste_btn (Clipboard Paste !gen / Inspect / CS2L1 is always in the header).
+    gen_btn = header_paste_btn
 
-    seed_y = gen_btn.top + btn_gap
+    seed_y = primary_btn.top + btn_gap
     seed_slider = Rect(ix, seed_y, iw, slider_h)
 
-    wear_y = seed_slider.top + round(5 * s)
+    wear_y = seed_slider.top + round(4 * s)
     wear_slider = Rect(ix, wear_y, iw, slider_h)
 
-    top_space_y = wear_slider.top + pad
+    top_space_y = wear_slider.top + round(8 * s)
     avail_top = max(0.0, inspector.top - pad - top_space_y)
-    meta_h = min(avail_top * 0.34, round(86 * s))
-    stage_gap = round(10 * s) if avail_top > meta_h + round(40 * s) else 0.0
+    meta_h = min(avail_top * 0.28, round(54 * s))
+    stage_gap = round(8 * s) if avail_top > meta_h + round(40 * s) else 0.0
     max_stage_h = max(0.0, avail_top - meta_h - stage_gap)
-    # Keep the inspector stage in a clean balanced proportion (~4:3) instead of a stretched vertical void.
-    stage_h = min(max_stage_h, round(iw * 0.74))
+    stage_h = min(max_stage_h, round(iw * 0.90))
     stage = Rect(ix, inspector.top - pad - stage_h, iw, stage_h)
     meta_y = max(top_space_y, stage.y - stage_gap - meta_h)
     meta = Rect(ix, meta_y, iw, max(0.0, stage.y - stage_gap - meta_y))
+
+    # Top-right "3D" | "Icon" toggle pills inside the live preview stage.
+    pt_h = round(20 * s)
+    pt_w = round(42 * s)
+    pt_gap = round(4 * s)
+    pt_y = stage.top - pt_h - round(8 * s)
+    preview_icon_btn = Rect(stage.right - pt_w - round(8 * s), pt_y, pt_w, pt_h)
+    preview_3d_btn = Rect(preview_icon_btn.x - pt_w - pt_gap, pt_y, pt_w, pt_h)
 
     return AssetLayout(
         scale=s,
@@ -1221,6 +1352,8 @@ def compute_layout(
         header=header,
         tab_rects=tuple(tab_rects_list),
         search=search,
+        header_copy_btn=header_copy_btn,
+        header_paste_btn=header_paste_btn,
         close=close,
         rail=rail,
         center=center,
@@ -1238,12 +1371,16 @@ def compute_layout(
         card_gap=card_gap,
         inspector=inspector,
         stage=stage,
+        preview_3d_btn=preview_3d_btn,
+        preview_icon_btn=preview_icon_btn,
         meta=meta,
         wear_slider=wear_slider,
         seed_slider=seed_slider,
         gen_btn=gen_btn,
         secondary_btn=secondary_btn,
         primary_btn=primary_btn,
+        dock=dock,
+        dock_slots=tuple(dock_slots_list),
         footer=footer,
         row=round(26 * s),
         pad=pad,
@@ -1409,12 +1546,18 @@ def hit_test(
     show_weapon_filter: bool = False,
     has_secondary: bool = False,
     show_gen_btn: bool = True,
+    show_preview_toggle: bool = True,
+    show_dock: bool = True,
 ) -> tuple[str, int]:
     """Identify the interactive UI target under `(x, y)` in the Asset & Loadout Browser."""
     if not lay.panel.contains(x, y):
         return ("outside", -1)
     if lay.close.contains(x, y):
         return ("close", -1)
+    if lay.header_copy_btn.contains(x, y):
+        return ("header_copy", -1)
+    if show_gen_btn and lay.header_paste_btn.contains(x, y):
+        return ("header_paste", -1)
     for idx, (_tid, trect) in enumerate(lay.tab_rects):
         if trect.contains(x, y):
             return ("tab", idx)
@@ -1476,14 +1619,23 @@ def hit_test(
         idx = grid_card_at(lay, x, y, item_count, grid_scroll)
         return ("card", idx) if idx >= 0 else ("panel", -1)
 
-    # Right inspector pane controls.
+    # Right Live Loadout Studio pane controls.
+    if show_preview_toggle:
+        if lay.preview_3d_btn.contains(x, y):
+            return ("preview_3d", -1)
+        if lay.preview_icon_btn.contains(x, y):
+            return ("preview_icon", -1)
+    if lay.stage.contains(x, y):
+        return ("stage", -1)
     if show_sliders:
         if lay.wear_slider.contains(x, y):
             return ("wear_slider", -1)
         if lay.seed_slider.contains(x, y):
             return ("seed_slider", -1)
-    if show_gen_btn and lay.gen_btn.contains(x, y):
-        return ("gen_btn", -1)
+    if show_dock:
+        for idx, drect in enumerate(lay.dock_slots):
+            if drect.contains(x, y):
+                return ("dock_slot", idx)
     if has_selection:
         if has_secondary:
             if lay.secondary_btn.contains(x, y):

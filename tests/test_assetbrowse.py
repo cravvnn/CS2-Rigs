@@ -210,17 +210,24 @@ def test_compute_layout_geometry_invariants(w: float, h: float, scale: float, co
     assert lay.panel.w > 0 and lay.panel.h > 0
     assert len(lay.tab_rects) == 6
     assert [tid for tid, _ in lay.tab_rects] == list(ab.TABS)
-    # Header elements stay inside header and do not overlap close.
+    # Header elements stay inside header and do not overlap each other or close.
     for _tid, trect in lay.tab_rects:
         assert lay.header.contains(trect.x + 1, trect.y + 1)
         assert trect.right <= lay.search.x + 1.0
-    assert lay.search.right <= lay.close.x + 1.0
+    assert lay.search.right <= lay.header_copy_btn.x + 1.0
+    assert lay.header_copy_btn.right <= lay.header_paste_btn.x + 1.0
+    assert lay.header_paste_btn.right <= lay.close.x + 1.0
     # Columns do not overlap horizontally.
     assert lay.rail.right <= lay.center.x + 1.0
     assert lay.center.right <= lay.inspector.x + 1.0
-    # Inspector stage, sliders, and action buttons stay inside inspector.
+    # Inspector stage, preview mode toggles, sliders, buttons, and 7-slot dock stay inside inspector without overlap.
     assert lay.stage.h > 0 and lay.stage.w > 0
-    assert lay.primary_btn.y >= lay.inspector.y
+    assert lay.stage.contains(lay.preview_3d_btn.x + 1, lay.preview_3d_btn.y + 1)
+    assert lay.stage.contains(lay.preview_icon_btn.x + 1, lay.preview_icon_btn.y + 1)
+    assert lay.preview_3d_btn.right <= lay.preview_icon_btn.x + 1.0
+    assert lay.dock.y >= lay.inspector.y
+    assert len(lay.dock_slots) == 7
+    assert lay.primary_btn.y >= lay.dock.top
     assert lay.wear_slider.top <= lay.meta.y + 20 * lay.scale
     assert lay.grid_cols >= 2
 
@@ -267,13 +274,19 @@ def test_hit_test_tabs_loadout_board_grid_and_inspector():
     assert ab.hit_test(lay, card3.x + 8, card3.y + 8, tab=ab.TAB_LOADOUT, loadout_slots=slots) == ("slot", 3)
     assert ab.hit_test(lay, hold3.x + 4, hold3.y + 4, tab=ab.TAB_LOADOUT, loadout_slots=slots) == ("slot_hold", 3)
 
-    # Weapons tab Skins toggle + card hit + Wear/Seed sliders + full-width primary btn when has_secondary=False
+    # Weapons tab Skins toggle + card hit + Wear/Seed sliders + header Copy/Paste + stage 3D/Icon + Loadout Dock
     assert ab.hit_test(lay, lay.skins_toggle.x + 4, lay.skins_toggle.y + 4, tab=ab.TAB_WEAPONS, show_skins_toggle=True) == ("skins_toggle", -1)
     card0 = ab.grid_card_rect(lay, 0, 0.0)
     assert ab.hit_test(lay, card0.x + 10, card0.y + 10, tab=ab.TAB_WEAPONS, item_count=10) == ("card", 0)
     assert ab.hit_test(lay, lay.wear_slider.x + 10, lay.wear_slider.y + 4, tab=ab.TAB_WEAPONS, show_sliders=True) == ("wear_slider", -1)
     assert ab.hit_test(lay, lay.seed_slider.x + 10, lay.seed_slider.y + 4, tab=ab.TAB_WEAPONS, show_sliders=True) == ("seed_slider", -1)
-    assert ab.hit_test(lay, lay.gen_btn.x + 10, lay.gen_btn.y + 4, tab=ab.TAB_WEAPONS) == ("gen_btn", -1)
+    assert ab.hit_test(lay, lay.header_copy_btn.x + 6, lay.header_copy_btn.y + 4, tab=ab.TAB_WEAPONS) == ("header_copy", -1)
+    assert ab.hit_test(lay, lay.header_paste_btn.x + 6, lay.header_paste_btn.y + 4, tab=ab.TAB_WEAPONS) == ("header_paste", -1)
+    assert ab.hit_test(lay, lay.preview_3d_btn.x + 4, lay.preview_3d_btn.y + 4, tab=ab.TAB_WEAPONS) == ("preview_3d", -1)
+    assert ab.hit_test(lay, lay.preview_icon_btn.x + 4, lay.preview_icon_btn.y + 4, tab=ab.TAB_WEAPONS) == ("preview_icon", -1)
+    assert ab.hit_test(lay, lay.stage.x + 10, lay.stage.y + 10, tab=ab.TAB_WEAPONS) == ("stage", -1)
+    for d_idx, drect in enumerate(lay.dock_slots):
+        assert ab.hit_test(lay, drect.x + 4, drect.y + 4, tab=ab.TAB_WEAPONS) == ("dock_slot", d_idx)
     assert ab.hit_test(lay, lay.secondary_btn.x + 6, lay.secondary_btn.y + 6, tab=ab.TAB_WEAPONS, has_secondary=True) == ("secondary_btn", -1)
     assert ab.hit_test(lay, lay.secondary_btn.x + 6, lay.secondary_btn.y + 6, tab=ab.TAB_AGENTS, has_secondary=False) == ("primary_btn", -1)
     assert ab.hit_test(lay, lay.primary_btn.x + 6, lay.primary_btn.y + 6, tab=ab.TAB_WEAPONS, has_secondary=True) == ("primary_btn", -1)
@@ -310,5 +323,36 @@ def test_tab_order_smart_default_and_slot_navigation():
     lay = ab.compute_layout(1440, 860, 1.0)
     # Inspector stage stays balanced (never stretched taller than its own width).
     assert lay.stage.h <= lay.stage.w
-    # Hidden gen_btn on Loadout active board does not capture clicks.
-    assert ab.hit_test(lay, lay.gen_btn.x + 10, lay.gen_btn.y + 4, tab=ab.TAB_LOADOUT, show_gen_btn=False) == ("inspector", -1)
+    # Hidden header_paste when show_gen_btn=False falls through cleanly.
+    assert ab.hit_test(lay, lay.header_paste_btn.x + 6, lay.header_paste_btn.y + 4, tab=ab.TAB_LOADOUT, show_gen_btn=False) == ("panel", -1)
+
+
+def test_item_badges_equipped_matching_and_dock_labels():
+    slots = [
+        ab.LoadoutSlot("agent", "AGENT", "D Squadron Officer", "NZSAS", item_key="ctm_sas/ctm_sas_variantg", occupied=True),
+        ab.LoadoutSlot("gloves", "GLOVES", "Vice", "Sport Gloves · Wear 0.05", item_key="sporty_blue_pink", occupied=True),
+        ab.LoadoutSlot("held", "HELD WEAPON", "AK-47", "Bloodsport · Wear 0.04", item_key="ak47", occupied=True, is_held=True),
+    ]
+    agent_it = ab.AssetItem(ab.TAB_AGENTS, "ctm_sas/ctm_sas_variantg", "D Squadron Officer", "NZSAS", side="CT")
+    skin_it = ab.AssetItem(
+        ab.TAB_WEAPONS, "skin:ak47:gs_ak47_bloodsport", "AK-47 | Bloodsport", "Covert",
+        category="rifles", payload={"kind": "skin", "weapon_key": "ak47", "kit_label": "Bloodsport", "rarity": "ancient"},
+    )
+    glove_it = ab.AssetItem(
+        ab.TAB_GLOVES, "sporty_blue_pink", "Vice", "Sport Gloves",
+        category="sporty_gloves", payload={"kind": "glove"},
+    )
+    other_it = ab.AssetItem(
+        ab.TAB_WEAPONS, "skin:ak47:cu_ak47_asiimov", "AK-47 | Asiimov", "Covert",
+        category="rifles", payload={"kind": "skin", "weapon_key": "ak47", "kit_label": "Asiimov", "rarity": "ancient"},
+    )
+    assert ab.item_badge(agent_it) == "CT"
+    assert ab.item_badge(skin_it) == "COVERT"
+    assert ab.item_badge(glove_it) == "GLOVES"
+    assert ab.is_item_equipped(agent_it, slots)
+    assert ab.is_item_equipped(skin_it, slots)
+    assert ab.is_item_equipped(glove_it, slots)
+    assert not ab.is_item_equipped(other_it, slots)
+    assert ab.dock_slot_short_title(slots[0]) == "D Squadron Officer"
+    assert ab.dock_slot_short_title(slots[2]) == "Bloodsport"
+    assert ab.dock_slot_short_title(ab.default_loadout_slots()[-1]) == "Gear"

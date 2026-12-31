@@ -107,6 +107,14 @@ COLORS.update(
         "slider-border": _rgba("3a3c42"),
         "slider-fill": _rgba("334d80"),
         "slot-held": _rgba("245740"),
+        "badge-bg": _rgba("1b1c20", 0.90),
+        "badge-border": _rgba("3c3f47"),
+        "live-dot": _rgba("39c275"),
+        "dock-bg": _rgba("1f2024"),
+        "dock-border": _rgba("34363c"),
+        "dock-tile": _rgba("26272c"),
+        "dock-tile-border": _rgba("3a3c44"),
+        "dock-tile-hot": _rgba("31333a"),
     }
 )
 
@@ -143,30 +151,31 @@ def _draw_soft_shadow(p: clip_browser.Painter, r: ab.Rect, s: float, radius: flo
         )
 
 
-def _draw_radial_glow(
-    p: clip_browser.Painter,
-    r: ab.Rect,
-    rgb: tuple[float, float, float],
-    *,
-    alpha: float = 0.13,
-    radius_frac: float = 0.50,
-) -> None:
-    """Draw a subtle radial spotlight glow behind an icon on a dark preview stage."""
-    if r.w <= 2 or r.h <= 2 or alpha <= 0.0:
+def _draw_live_texture_fitted(r: ab.Rect, texture, *, pad: float = 0.0) -> None:
+    """Draw a GPUOffScreen color texture aspect-fitted inside `r` over pure black (zero vignette)."""
+    if r.w <= 0 or r.h <= 0 or texture is None:
         return
-    cx = r.x + r.w * 0.5
-    cy = r.y + r.h * 0.5
-    rx = r.w * radius_frac
-    ry = r.h * radius_frac
-    center_col = (rgb[0], rgb[1], rgb[2], alpha)
-    edge_col = (rgb[0], rgb[1], rgb[2], 0.0)
-    steps = 20
-    prev = (cx + rx, cy)
-    for i in range(1, steps + 1):
-        ang = (2.0 * math.pi * i) / steps
-        curr = (cx + rx * math.cos(ang), cy + ry * math.sin(ang))
-        p._tri((cx, cy), prev, curr, center_col, edge_col, edge_col)
-        prev = curr
+    avail_w = max(1.0, r.w - 2.0 * pad)
+    avail_h = max(1.0, r.h - 2.0 * pad)
+    tex_w = max(1.0, float(getattr(texture, "width", 1) or 1))
+    tex_h = max(1.0, float(getattr(texture, "height", 1) or 1))
+    aspect = tex_w / tex_h
+    if avail_w / avail_h >= aspect:
+        dh = avail_h
+        dw = dh * aspect
+    else:
+        dw = avail_w
+        dh = dw / aspect
+    dx = r.x + (r.w - dw) * 0.5
+    dy = r.y + (r.h - dh) * 0.5
+    shader = gpu.shader.from_builtin("IMAGE")
+    pos = [(dx, dy), (dx + dw, dy), (dx + dw, dy + dh), (dx, dy + dh)]
+    uvs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    batch = batch_for_shader(shader, "TRI_FAN", {"pos": pos, "texCoord": uvs})
+    gpu.state.blend_set("ALPHA")
+    shader.bind()
+    shader.uniform_sampler("image", texture)
+    batch.draw(shader)
 
 
 def _draw_icon_fitted(r: ab.Rect, texture, *, pad: float = 4.0) -> None:
@@ -715,7 +724,7 @@ class AssetBrowser:
     rail_scroll: float = 0.0
     grid_scroll: float = 0.0
     hover: tuple[str, int] = ("outside", -1)
-    dragging: tuple[str, float] | None = None  # ("rail"|"grid"|"wear"|"seed", grab)
+    dragging: tuple[str, Any] | None = None  # ("rail"|"grid"|"wear"|"seed"|"orbit", payload)
     focus: int = 0
     shown: ab.AssetItem | None = None
     selected_slot: int = -1
@@ -724,6 +733,14 @@ class AssetBrowser:
     loadout_slots: list[ab.LoadoutSlot] = field(default_factory=ab.default_loadout_slots)
     preset_items: list[ab.AssetItem] = field(default_factory=list)
     message: str = ""
+    preview_mode: str = "3d"  # "3d" (live GPUOffScreen agent loadout) | "icon" (selected 2D econ icon)
+    orbit_yaw: float = 24.0
+    orbit_pitch: float = 6.0
+    orbit_zoom: float = 1.0
+    _preview_dirty: bool = True
+    _preview_has_3d: bool = False
+    _offscreen: Any = None
+    _offscreen_size: tuple[int, int] = (0, 0)
     _last_click_time: float = 0.0
     _last_click_key: tuple[str, int] = ("", -1)
     _icon_images: OrderedDict[str, bpy.types.Image | None] = field(default_factory=OrderedDict)
@@ -742,8 +759,14 @@ class AssetBrowser:
         """Sync active Loadout Board slots and active weapon key from the live Blender scene."""
         self.loadout_slots = inspect_scene_loadout(context, self.sess, self.icon_index)
         target = importer.find_weapon_target(context)
+        if target is not None and attachments.HOLSTER_SLOT_PROP in target.keys():
+            rig = importer.find_character_rig(context)
+            held = importer.held_weapon_root(rig) if rig is not None else None
+            if held is not None:
+                target = held
         self.active_weapon_key = importer.weapon_key(target) if target is not None else ""
         self.refresh_presets()
+        self.invalidate_3d_preview()
         if self.tab == ab.TAB_LOADOUT:
             self.counts["active"] = sum(1 for s in self.loadout_slots if s.occupied)
             self.counts["presets"] = len(self.preset_items)
@@ -865,12 +888,18 @@ class AssetBrowser:
 
     def pending_holster_slot(self) -> str:
         """Return 'primary', 'pistol', or 'knife' when picking weapons for a Loadout holster slot."""
-        if self.tab == ab.TAB_WEAPONS and self.return_to_loadout:
+        if self.tab == ab.TAB_WEAPONS and self.return_slot_id:
             return _HOLSTER_SLOT_BY_ID.get(self.return_slot_id, "")
         return ""
 
-    def open_slot_picker(self, context: bpy.types.Context, slot: ab.LoadoutSlot) -> bool:
-        """Jump from a Loadout board slot into its matching showcase tab with smart filters."""
+    def open_slot_picker(
+        self,
+        context: bpy.types.Context,
+        slot: ab.LoadoutSlot,
+        *,
+        return_to_loadout: bool = True,
+    ) -> bool:
+        """Jump from a Loadout slot into its matching showcase tab with smart filters."""
         target_tab = ab.slot_target_tab(slot.slot_id)
         if not target_tab:
             return False
@@ -881,7 +910,8 @@ class AssetBrowser:
                 self.skins_mode = importer.find_character_rig(context) is not None
             elif slot.slot_id == "held" and slot.occupied:
                 self.skins_mode = True
-        self.return_to_loadout = True
+                self.weapon_filter_only = bool(self.active_weapon_key)
+        self.return_to_loadout = bool(return_to_loadout)
         self.return_slot_id = slot.slot_id
         self.switch_tab(target_tab, reset_query=True)
         want_cat = _HOLSTER_SLOT_CATEGORIES.get(slot.slot_id, "")
@@ -892,7 +922,7 @@ class AssetBrowser:
         hslot = self.pending_holster_slot()
         if hslot:
             loc = _HOLSTER_SLOT_LABELS.get(hslot, hslot.title())
-            self.message = f"Picking {slot.label.title()} ({loc}) — click any weapon or skin to holster"
+            self.message = f"Picking {slot.label.title()} ({loc}) — double-click any weapon or skin to holster"
         return True
 
     def show_sliders(self) -> bool:
@@ -902,8 +932,8 @@ class AssetBrowser:
         return kind in ("skin", "glove", "sticker", "charm")
 
     def show_gen_button(self) -> bool:
-        """Hide redundant clipboard paste button on Loadout active board (already in top toolbar)."""
-        return not (self.tab == ab.TAB_LOADOUT and self.loadout_mode == "active")
+        """Top-bar Paste button is always active across every tab."""
+        return True
 
     def primary_label(self) -> str:
         if self.tab == ab.TAB_LOADOUT and self.loadout_mode == "active":
@@ -1008,8 +1038,181 @@ class AssetBrowser:
             except ReferenceError:
                 pass
 
+    def invalidate_3d_preview(self) -> None:
+        self._preview_dirty = True
+
+    def reset_3d_orbit(self) -> None:
+        self.orbit_yaw = 24.0
+        self.orbit_pitch = 6.0
+        self.orbit_zoom = 1.0
+        self._preview_dirty = True
+
+    def _free_offscreen(self) -> None:
+        off = self._offscreen
+        self._offscreen = None
+        self._offscreen_size = (0, 0)
+        if off is not None:
+            try:
+                off.free()
+            except Exception:
+                pass
+
+    def update_3d_preview(
+        self,
+        context: bpy.types.Context,
+        area: bpy.types.Area | None,
+        region: bpy.types.Region | None,
+        stage_w: float,
+        stage_h: float,
+    ) -> bool:
+        """Render the active scene agent (+ weapon, skin, gloves, holsters) into a live GPUOffScreen."""
+        if self.preview_mode != "3d" or area is None or region is None:
+            return False
+        agent = importer.find_character_rig(context)
+        if agent is None:
+            agent = next(
+                (
+                    o
+                    for o in bpy.data.objects
+                    if o.type == "ARMATURE" and importer.AGENT_KEY_PROP in o.keys() and not importer.is_viewmodel_arms(o)
+                ),
+                None,
+            )
+        if agent is None:
+            self._preview_has_3d = False
+            self._preview_dirty = False
+            return False
+
+        w = max(128, min(768, int(round(stage_w))))
+        h = max(128, min(768, int(round(stage_h))))
+        if not self._preview_dirty and self._offscreen is not None and self._offscreen_size == (w, h):
+            return self._preview_has_3d
+
+        space = getattr(area.spaces, "active", None)
+        if space is None or space.type != "VIEW_3D":
+            return False
+
+        try:
+            from mathutils import Matrix, Vector
+        except ImportError:
+            return False
+
+        # Collect evaluated world-space bounds of the agent + visible equipment meshes.
+        try:
+            depsgraph = context.evaluated_depsgraph_get()
+        except Exception:
+            return False
+        pts: list[Vector] = []
+        for obj in [agent, *agent.children_recursive]:
+            if obj.type != "MESH" or obj.hide_viewport or obj.hide_render:
+                continue
+            try:
+                ev = obj.evaluated_get(depsgraph)
+                mw = ev.matrix_world
+                for corner in ev.bound_box:
+                    pts.append(mw @ Vector(corner))
+            except Exception:
+                continue
+        if not pts:
+            self._preview_has_3d = False
+            self._preview_dirty = False
+            return False
+
+        lo = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+        hi = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+        center = (lo + hi) * 0.5
+        height = max(0.45, hi.z - lo.z)
+        radius = max(0.35, 0.5 * (hi - lo).length)
+
+        zoom = max(0.45, min(1.85, float(self.orbit_zoom)))
+        # Shift framing target smoothly toward chest/weapon/head when zooming in closely.
+        zoom_focus = max(0.0, min(1.0, (1.0 - zoom) / 0.52))
+        target_z = lo.z + height * (0.54 + 0.14 * zoom_focus)
+        target = Vector((center.x, center.y, target_z))
+
+        # Orbit relative to the agent's facing yaw so rotated agents still open facing forward.
+        agent_rot = agent.matrix_world.to_3x3().normalized()
+        yaw = math.radians(self.orbit_yaw)
+        pitch = math.radians(max(-35.0, min(45.0, self.orbit_pitch)))
+        local_dir = Vector((math.sin(yaw) * math.cos(pitch), -math.cos(yaw) * math.cos(pitch), math.sin(pitch)))
+        cam_dir = (agent_rot @ local_dir).normalized()
+        dist = max(height * 1.62, radius * 2.25) * zoom
+        cam_pos = target + cam_dir * dist
+
+        rot_mat = (target - cam_pos).to_track_quat("-Z", "Y").to_matrix().to_4x4()
+        view_mat = (Matrix.Translation(cam_pos) @ rot_mat).inverted()
+
+        fov = math.radians(38.0)
+        near = max(0.04, dist - max(radius * 1.6, 1.2))
+        far = dist + max(radius * 1.5, 1.2)
+        f = 1.0 / math.tan(fov * 0.5)
+        aspect = w / float(h)
+        proj_mat = Matrix(
+            (
+                (f / aspect, 0.0, 0.0, 0.0),
+                (0.0, f, 0.0, 0.0),
+                (0.0, 0.0, (far + near) / (near - far), (2.0 * far * near) / (near - far)),
+                (0.0, 0.0, -1.0, 0.0),
+            )
+        )
+
+        if self._offscreen is None or self._offscreen_size != (w, h):
+            self._free_offscreen()
+            try:
+                self._offscreen = gpu.types.GPUOffScreen(w, h)
+                self._offscreen_size = (w, h)
+            except Exception:
+                self._offscreen = None
+                self._preview_has_3d = False
+                self._preview_dirty = False
+                return False
+
+        # Ensure fast full-texture preview even when viewport is in Solid, Wireframe, or Cycles Rendered.
+        orig_shading = space.shading.type
+        orig_overlays = space.overlay.show_overlays
+        changed_shading = False
+        try:
+            if orig_shading != "MATERIAL":
+                space.shading.type = "MATERIAL"
+                changed_shading = True
+            if orig_overlays:
+                space.overlay.show_overlays = False
+            with self._offscreen.bind():
+                fb = gpu.state.active_framebuffer_get()
+                fb.clear(color=(0.0, 0.0, 0.0, 0.0), depth=1.0)
+                self._offscreen.draw_view3d(
+                    context.scene,
+                    context.view_layer,
+                    space,
+                    region,
+                    view_mat,
+                    proj_mat,
+                    do_color_management=True,
+                    draw_background=False,
+                )
+            self._preview_has_3d = True
+            self._preview_dirty = False
+            return True
+        except Exception:
+            log_mod.logger.debug("live 3D loadout preview render skipped", exc_info=True)
+            self._preview_has_3d = False
+            self._preview_dirty = False
+            return False
+        finally:
+            if orig_overlays:
+                try:
+                    space.overlay.show_overlays = True
+                except Exception:
+                    pass
+            if changed_shading:
+                try:
+                    space.shading.type = orig_shading
+                except Exception:
+                    pass
+
     def cleanup_icons(self) -> None:
-        """Stop background icon extraction and free every temporary icon image (0 orphans)."""
+        """Stop background icon extraction and free every temporary icon image & offscreen (0 orphans)."""
+        self._free_offscreen()
         if self.worker is not None:
             self.worker.cancel()
             self.worker = None
@@ -1108,6 +1311,26 @@ def _draw_header(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout, 
         p.text(sx, _baseline(sr, lay.small), p.fit(placeholder, lay.small, room), lay.small, COLORS["faint"])
     if now % 1.0 < 0.6:
         p.rect(ab.Rect(sx, sr.y + 5 * s, max(1, round(1.2 * s)), sr.h - 10 * s), COLORS["ct"])
+
+    # Top-bar Copy CS2L1 & Paste pills (always 1-click from every tab).
+    copy_hot = b.hover[0] == "header_copy"
+    _draw_button(
+        p,
+        lay.header_copy_btn,
+        "Copy CS2L1",
+        lay,
+        bg=COLORS["btn-hot"] if copy_hot else COLORS["btn-sec"],
+        border=COLORS["btn-border"] if copy_hot else COLORS["btn-sec-border"],
+    )
+    paste_hot = b.hover[0] == "header_paste"
+    _draw_button(
+        p,
+        lay.header_paste_btn,
+        "Paste",
+        lay,
+        bg=COLORS["btn-sec-hot"] if paste_hot else COLORS["btn-sec"],
+        border=COLORS["card-hover-border"] if paste_hot else COLORS["btn-sec-border"],
+    )
 
     # Close button.
     hot = b.hover[0] == "close"
@@ -1307,7 +1530,6 @@ def _draw_loadout_board(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetL
             tex = b.icon_texture(slot.icon_vtex, priority=True) if slot.icon_vtex else None
             if tex is not None:
                 _draw_bordered_rect(p, icon_box, COLORS["card-well"], COLORS["stage-border"], 5 * s, max(1.0, round(s)))
-                _draw_radial_glow(p, icon_box.inset(1 * s), slot.accent_rgb, alpha=0.14 if slot.occupied else 0.08)
                 icon_draws.append((icon_box, tex))
             else:
                 _draw_bordered_rect(p, icon_box, COLORS["slot-well-empty"], COLORS["slot-well-border"], 5 * s, max(1.0, round(s)))
@@ -1409,24 +1631,46 @@ def _draw_icon_grid(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
                     bg, border, bw = COLORS["card-bg"], COLORS["card-border"], max(1.0, round(s))
                 _draw_bordered_rect(p, card, bg, border, 6 * s, bw)
 
-                # Pure-black (#000000) icon stage inside the card with subtle rarity radial spotlight.
+                # Clean flat dark icon stage inside the card (zero radial vignette).
                 label_h = round(35 * s)
                 stage_r = ab.Rect(card.x + 4 * s, card.y + label_h, card.w - 8 * s, max(1.0, card.h - label_h - 4 * s))
                 p.rect(stage_r, COLORS["card-well"], 4 * s)
-                _draw_radial_glow(p, stage_r, item.accent_rgb, alpha=0.14 if (selected or hovered) else 0.09)
 
                 # Crisp rarity/side accent bar along the bottom edge of the icon well.
                 p.rect(ab.Rect(card.x + 5 * s, card.y + label_h - 2 * s, card.w - 10 * s, 2.2 * s), (*item.accent_rgb, 1.0), 1.0 * s)
 
+                # Modern top-right Rarity/Type pill + top-left EQUIPPED badge (when active).
+                badge_sz = max(8, round(lay.small * 0.82))
+                badge_h = round(14 * s)
+                badge_y = stage_r.top - badge_h - round(4 * s)
+                rbadge = ab.item_badge(item)
+                if rbadge and stage_r.w >= 76 * s:
+                    rbw = min(stage_r.w * 0.56, p.width(rbadge, badge_sz) + 10 * s)
+                    rbr = ab.Rect(stage_r.right - rbw - 4 * s, badge_y, rbw, badge_h)
+                    _draw_bordered_rect(p, rbr, COLORS["badge-bg"], (*item.accent_rgb, 0.55), 3 * s, max(1.0, round(s)))
+                    p.text(rbr.x + 5 * s, _baseline(rbr, badge_sz), p.fit(rbadge, badge_sz, rbw - 8 * s), badge_sz, COLORS["dim"])
+                if ab.is_item_equipped(item, b.loadout_slots):
+                    eq_txt = "EQUIPPED"
+                    eqw = min(stage_r.w * 0.52, p.width(eq_txt, badge_sz) + 10 * s)
+                    eqr = ab.Rect(stage_r.x + 4 * s, badge_y, eqw, badge_h)
+                    _draw_bordered_rect(p, eqr, COLORS["slot-held"], COLORS["btn-hold-border"], 3 * s, max(1.0, round(s)))
+                    p.text(eqr.x + 5 * s, _baseline(eqr, badge_sz), p.fit(eq_txt, badge_sz, eqw - 8 * s), badge_sz, COLORS["text"])
+
                 tex = b.icon_texture(item.icon_vtex, priority=True) if item.icon_vtex else None
+                icon_stage = ab.Rect(
+                    stage_r.x,
+                    stage_r.y,
+                    stage_r.w,
+                    max(1.0, stage_r.h - (badge_h + 4 * s if stage_r.h > 44 * s else 0.0)),
+                )
                 if tex is not None:
-                    icon_draws.append((stage_r, tex))
+                    icon_draws.append((icon_stage, tex))
                 else:
                     initials = "".join(w[:1] for w in item.title.split()[:2]).upper() or "?"
                     iw = p.width(initials, lay.title)
                     p.text(
-                        stage_r.x + (stage_r.w - iw) * 0.5,
-                        _baseline(stage_r, lay.title),
+                        icon_stage.x + (icon_stage.w - iw) * 0.5,
+                        _baseline(icon_stage, lay.title),
                         initials,
                         lay.title,
                         COLORS["faint"],
@@ -1494,6 +1738,95 @@ def _draw_slider(
     p.text(r.right - 8 * s - vw, _baseline(r, lay.small), value_text, lay.small, COLORS["text"], mono=True)
 
 
+def _draw_loadout_dock(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) -> None:
+    """Draw the always-visible compact 7-slot Loadout Dock at the bottom of the right pane."""
+    s, dock = lay.scale, lay.dock
+    if dock.w <= 0 or dock.h <= 0:
+        return
+    _draw_bordered_rect(p, dock, COLORS["dock-bg"], COLORS["dock-border"], 6 * s, max(1.0, round(s)))
+
+    # Compact dock header row: side-aware label on left + active slot counter on right.
+    occ_count = sum(1 for sl in b.loadout_slots if sl.occupied)
+    agent_slot = b.loadout_slots[0] if b.loadout_slots else None
+    dock_hdr = "LOADOUT DOCK"
+    if agent_slot is not None and agent_slot.occupied:
+        if "CT" in agent_slot.subtitle.split():
+            dock_hdr = "CT LOADOUT DOCK"
+        elif "T" in agent_slot.subtitle.split():
+            dock_hdr = "T LOADOUT DOCK"
+    hdr_sz = max(8, round(lay.small * 0.88))
+    hdr_y = dock.top - round(15 * s)
+    p.text(dock.x + 8 * s, hdr_y, dock_hdr, hdr_sz, COLORS["dim"])
+    cnt_txt = f"{occ_count}/{len(b.loadout_slots)} Active"
+    cw = p.width(cnt_txt, hdr_sz)
+    p.text(dock.right - 8 * s - cw, hdr_y, cnt_txt, hdr_sz, COLORS["text"] if occ_count else COLORS["faint"])
+
+    tile_lbl_sz = max(7, round(lay.small * 0.76))
+    dock_icons: list[tuple[ab.Rect, Any]] = []
+    for idx, (slot, trect) in enumerate(zip(b.loadout_slots, lay.dock_slots)):
+        hovered = b.hover == ("dock_slot", idx)
+        selected = b.tab == ab.TAB_LOADOUT and b.loadout_mode == "active" and idx == b.selected_slot
+        is_held = slot.is_held and slot.occupied
+        if selected:
+            bg, border, bw = COLORS["card-sel"], COLORS["card-sel-border"], max(1.5, round(1.5 * s))
+        elif hovered:
+            bg, border, bw = COLORS["dock-tile-hot"], COLORS["card-sel-border"], max(1.0, round(s))
+        elif is_held:
+            bg, border, bw = COLORS["dock-tile"], COLORS["btn-hold-border"], max(1.2, round(1.2 * s))
+        elif slot.occupied:
+            bg, border, bw = COLORS["dock-tile"], COLORS["dock-tile-border"], max(1.0, round(s))
+        else:
+            bg, border, bw = COLORS["slot-empty-bg"], COLORS["slot-empty-border"], max(1.0, round(s))
+        _draw_bordered_rect(p, trect, bg, border, 4 * s, bw)
+
+        # Crisp bottom accent bar (rarity or side color).
+        p.rect(
+            ab.Rect(trect.x + 2 * s, trect.y + 1.5 * s, max(1.0, trect.w - 4 * s), 2.0 * s),
+            (*slot.accent_rgb, 1.0 if slot.occupied else 0.30),
+            1.0 * s,
+        )
+
+        # Short slot title along bottom edge.
+        short_lbl = ab.dock_slot_short_title(slot)
+        fitted = p.fit(short_lbl, tile_lbl_sz, max(8.0, trect.w - 4 * s))
+        lw = p.width(fitted, tile_lbl_sz)
+        p.text(
+            trect.x + (trect.w - lw) * 0.5,
+            trect.y + 4.5 * s,
+            fitted,
+            tile_lbl_sz,
+            COLORS["text"] if (slot.occupied or hovered) else COLORS["faint"],
+        )
+
+        # Upper icon well (clean flat dark well, zero vignette).
+        lbl_band = round(14 * s)
+        icon_box = ab.Rect(trect.x + 2 * s, trect.y + lbl_band, max(1.0, trect.w - 4 * s), max(1.0, trect.h - lbl_band - 3 * s))
+        tex = b.icon_texture(slot.icon_vtex, priority=True) if slot.icon_vtex else None
+        if tex is not None:
+            dock_icons.append((icon_box, tex))
+        else:
+            tag = ab.slot_placeholder_tag(slot.slot_id)
+            tag_sz = max(7, round(lay.small * 0.80))
+            tw = p.width(tag, tag_sz)
+            p.text(
+                icon_box.x + (icon_box.w - tw) * 0.5,
+                _baseline(icon_box, tag_sz),
+                tag,
+                tag_sz,
+                COLORS["dim"] if slot.occupied else COLORS["faint"],
+            )
+
+        # Live green dot on currently held slot.
+        if is_held:
+            dot = round(5 * s)
+            p.rect(ab.Rect(trect.right - dot - 3 * s, trect.top - dot - 3 * s, dot, dot), COLORS["live-dot"], dot * 0.5)
+
+    if dock_icons:
+        p.flush()
+        for box, tex in dock_icons:
+            _draw_icon_fitted(box, tex, pad=2.0 * s)
+
+
 def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) -> None:
     s, pane, stage, meta = lay.scale, lay.inspector, lay.stage, lay.meta
     _draw_bordered_rect(p, pane, COLORS["pane"], COLORS["pane-border"], 6 * s, max(1.0, round(s)))
@@ -1541,14 +1874,49 @@ def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
         elif pl.get("preset_name"):
             detail_line = "Saved Loadout Preset · Click Load Preset to apply"
 
-    if has_sel:
+    show_live_3d = (
+        b.preview_mode == "3d"
+        and b._preview_has_3d
+        and b._offscreen is not None
+        and stage.w > 0
+        and stage.h > 0
+    )
+
+    top_clear = round(30 * s) if stage.h >= 64 * s else 0.0
+    bot_clear = round(18 * s) if stage.h >= 120 * s else round(6 * s)
+    stage_content = ab.Rect(
+        stage.x + max(1.0, round(s)),
+        stage.y + bot_clear,
+        max(1.0, stage.w - 2.0 * max(1.0, round(s))),
+        max(1.0, stage.h - top_clear - bot_clear),
+    )
+
+    if show_live_3d:
+        # Pure-black (#000000), zero-grid, zero-vignette Live 3D Loadout Preview.
+        _draw_bordered_rect(p, stage, STAGE_BG, COLORS["stage-border"], 6 * s, max(1.0, round(s)))
+        p.flush()
+        _draw_live_texture_fitted(stage_content, b._offscreen.texture_color, pad=2.0 * s)
+
+        # Bottom-right subtle orbit hint.
+        if stage.h >= 120 * s:
+            hint = "Drag orbit · Scroll zoom · 2x reset"
+            hsz = max(8, round(lay.small * 0.85))
+            hw = p.width(hint, hsz)
+            if hw < stage.w - 16 * s:
+                p.text(
+                    stage.right - hw - 8 * s,
+                    stage.y + 5 * s,
+                    hint,
+                    hsz,
+                    COLORS["dim"] if b.hover[0] == "stage" else COLORS["faint"],
+                )
+    elif has_sel:
         tex = b.icon_texture(vtex, priority=True) if vtex else None
         if tex is not None:
             _draw_bordered_rect(p, stage, STAGE_BG, COLORS["stage-border"], 6 * s, max(1.0, round(s)))
-            _draw_radial_glow(p, stage.inset(1 * s), accent, alpha=0.16, radius_frac=0.52)
             p.rect(ab.Rect(stage.x + 8 * s, stage.y + 4 * s, stage.w - 16 * s, 2.5 * s), (*accent, 1.0), 1.0 * s)
             p.flush()
-            _draw_icon_fitted(stage, tex, pad=12.0 * s)
+            _draw_icon_fitted(stage_content, tex, pad=10.0 * s)
         elif empty_slot_tag:
             _draw_bordered_rect(p, stage, COLORS["slot-well-empty"], COLORS["slot-well-border"], 6 * s, max(1.0, round(s)))
             tw = p.width(empty_slot_tag, lay.title)
@@ -1563,20 +1931,85 @@ def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
             sw = p.width(status, lay.small)
             p.text(stage.x + (stage.w - sw) * 0.5, _baseline(stage, lay.small), status, lay.small, COLORS["dim"])
             p.rect(ab.Rect(stage.x + 8 * s, stage.y + 4 * s, stage.w - 16 * s, 2.5 * s), (*accent, 1.0), 1.0 * s)
+    else:
+        _draw_bordered_rect(p, stage, STAGE_BG, COLORS["stage-border"], 6 * s, max(1.0, round(s)))
+        msg = "Import an agent for Live 3D Preview"
+        mw = p.width(msg, lay.small)
+        p.text(stage.x + (stage.w - mw) * 0.5, _baseline(stage, lay.small), msg, lay.small, COLORS["dim"])
 
-        # Metadata text block snug below the preview stage.
+    # Overlay status pill + "3D | Icon" mode switch pills cleanly inside top of stage.
+    if stage.h >= 64 * s:
+        p_sz = max(8, round(lay.small * 0.85))
+        if stage.w >= 170 * s:
+            status_lbl = "LIVE 3D LOADOUT" if show_live_3d else "ITEM PREVIEW"
+            dot_space = (10 * s) if show_live_3d else 0.0
+            pill_w = min(
+                max(40.0 * s, lay.preview_3d_btn.x - stage.x - 14 * s),
+                p.width(status_lbl, p_sz) + 14 * s + dot_space,
+            )
+            pill_r = ab.Rect(stage.x + 8 * s, lay.preview_3d_btn.y, pill_w, lay.preview_3d_btn.h)
+            _draw_bordered_rect(p, pill_r, COLORS["badge-bg"], COLORS["badge-border"], 4 * s, max(1.0, round(s)))
+            tx = pill_r.x + 7 * s
+            if show_live_3d:
+                dot = round(6 * s)
+                p.rect(ab.Rect(tx, pill_r.y + (pill_r.h - dot) * 0.5, dot, dot), COLORS["live-dot"], dot * 0.5)
+                tx += dot + 5 * s
+            p.text(
+                tx,
+                _baseline(pill_r, p_sz),
+                p.fit(status_lbl, p_sz, max(12.0, pill_r.right - tx - 5 * s)),
+                p_sz,
+                COLORS["text"] if show_live_3d else COLORS["dim"],
+            )
+
+        is_3d = b.preview_mode == "3d"
+        hot_3d = b.hover[0] == "preview_3d"
+        hot_ic = b.hover[0] == "preview_icon"
+        _draw_button(
+            p,
+            lay.preview_3d_btn,
+            "3D",
+            lay,
+            bg=COLORS["tab-active"] if is_3d else (COLORS["hover"] if hot_3d else COLORS["badge-bg"]),
+            border=COLORS["tab-active-border"] if is_3d else (COLORS["card-hover-border"] if hot_3d else COLORS["badge-border"]),
+            text_color=COLORS["text"] if (is_3d or hot_3d) else COLORS["dim"],
+            size=p_sz,
+        )
+        _draw_button(
+            p,
+            lay.preview_icon_btn,
+            "Icon",
+            lay,
+            bg=COLORS["tab-active"] if not is_3d else (COLORS["hover"] if hot_ic else COLORS["badge-bg"]),
+            border=COLORS["tab-active-border"] if not is_3d else (COLORS["card-hover-border"] if hot_ic else COLORS["badge-border"]),
+            text_color=COLORS["text"] if (not is_3d or hot_ic) else COLORS["dim"],
+            size=p_sz,
+        )
+
+    # Metadata text block snug below the preview stage.
+    if has_sel and meta.h >= 16 * s:
         y = meta.top - lay.title
         p.text(meta.x, y, p.fit(title, lay.title, meta.w), lay.title, COLORS["text"])
-        y -= 18 * s
-        if subtitle:
+        y -= 17 * s
+        if subtitle and y >= meta.y:
             p.text(meta.x, y, p.fit(subtitle, lay.small, meta.w), lay.small, (*accent, 1.0))
-            y -= 16 * s
-        if detail_line:
+            y -= 15 * s
+        if detail_line and y >= meta.y:
             p.text(meta.x, y, p.fit(detail_line, lay.small, meta.w), lay.small, COLORS["dim"])
-    else:
-        _draw_bordered_rect(p, stage, COLORS["slot-well-empty"], COLORS["slot-well-border"], 6 * s, max(1.0, round(s)))
-        msg = "Select an asset to inspect"
-        p.text(stage.x + (stage.w - p.width(msg, lay.text)) * 0.5, _baseline(stage, lay.text), msg, lay.text, COLORS["dim"])
+    elif show_live_3d and meta.h >= 16 * s and b.loadout_slots:
+        agent_sl = b.loadout_slots[0]
+        held_sl = next((sl for sl in b.loadout_slots if sl.slot_id == "held"), None)
+        glv_sl = next((sl for sl in b.loadout_slots if sl.slot_id == "gloves"), None)
+        y = meta.top - lay.title
+        p.text(meta.x, y, p.fit(agent_sl.title, lay.title, meta.w), lay.title, COLORS["text"])
+        y -= 17 * s
+        parts = []
+        if held_sl is not None and held_sl.occupied:
+            parts.append(held_sl.title)
+        if glv_sl is not None and glv_sl.occupied:
+            parts.append(glv_sl.title)
+        if parts and y >= meta.y:
+            p.text(meta.x, y, p.fit(" · ".join(parts), lay.small, meta.w), lay.small, COLORS["dim"])
 
     # Quick Wear / Seed sliders when applicable.
     if b.show_sliders():
@@ -1601,18 +2034,6 @@ def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
             seed_val / float(smax),
             lay,
             hot=b.hover[0] == "seed_slider" or (b.dragging is not None and b.dragging[0] == "seed"),
-        )
-
-    # Quick Inspect Link / !gen button (hidden on Loadout active board since toolbar already has Copy/Paste Code).
-    if b.show_gen_button():
-        gen_hot = b.hover[0] == "gen_btn"
-        _draw_button(
-            p,
-            lay.gen_btn,
-            "Paste !gen / Inspect / CS2L1:",
-            lay,
-            bg=COLORS["btn-sec-hot"] if gen_hot else COLORS["btn-sec"],
-            border=COLORS["card-hover-border"] if gen_hot else COLORS["btn-sec-border"],
         )
 
     # Primary & Secondary action buttons.
@@ -1651,14 +2072,28 @@ def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
             size=lay.text,
         )
 
+    # Always-visible compact 7-slot Loadout Dock underneath action buttons.
+    _draw_loadout_dock(p, b, lay)
+
 
 def _draw_footer(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) -> None:
     s, f = lay.scale, lay.footer
     p.rect(ab.Rect(f.x + lay.pad, f.top - 1, f.w - 2 * lay.pad, max(1, round(s))), COLORS["rule"])
     if b.message:
         p.text(f.x + lay.pad + 4 * s, _baseline(f, lay.small), p.fit(b.message, lay.small, f.w * 0.62), lay.small, COLORS["warn"])
+    elif b.hover[0] == "dock_slot" and 0 <= b.hover[1] < len(b.loadout_slots):
+        sl = b.loadout_slots[b.hover[1]]
+        if sl.can_hold and sl.holster_slot and sl.occupied:
+            tip = f"{sl.label}: {sl.title} — click to swap into hands"
+        elif sl.slot_id == "gear":
+            tip = f"{sl.label}: {sl.title} — click to equip Defuse Kit / C4"
+        elif sl.occupied:
+            tip = f"{sl.label}: {sl.title} — click to change"
+        else:
+            tip = f"{sl.label}: Empty — click to pick from showcase"
+        p.text(f.x + lay.pad + 4 * s, _baseline(f, lay.small), p.fit(tip, lay.small, f.w * 0.62), lay.small, COLORS["text"])
     else:
-        hint = "Click to inspect · Double-click or Enter to apply · Type anywhere to search"
+        hint = "Double-click or Enter to apply · Drag 3D stage to orbit · Click Loadout Dock to swap"
         p.text(f.x + lay.pad + 4 * s, _baseline(f, lay.small), p.fit(hint, lay.small, f.w * 0.62), lay.small, COLORS["dim"])
     keys = "1-6 Tabs · Arrows · Enter · Esc"
     p.text(f.right - lay.pad - 4 * s - p.width(keys, lay.small), _baseline(f, lay.small), keys, lay.small, COLORS["faint"])
@@ -1696,9 +2131,9 @@ def _finish_slot_pick(
     b: AssetBrowser,
     default_slot_id: str,
     *,
-    always_return_if_rig: bool = True,
+    always_return_if_rig: bool = False,
 ) -> None:
-    """Refresh scene state and auto-return to Loadout after equipping into a rig or Loadout slot."""
+    """Refresh live scene state (and 3D preview), returning to Loadout only when picking a Loadout slot."""
     should_return = bool(b.return_to_loadout) or (
         always_return_if_rig and importer.find_character_rig(context) is not None
     )
@@ -1712,6 +2147,7 @@ def _finish_slot_pick(
         idx = next((i for i, sl in enumerate(b.loadout_slots) if sl.slot_id == slot_id), 0)
         b.selected_slot = idx if b.loadout_slots else -1
     else:
+        b.return_slot_id = ""
         b.refresh_scene_state(context)
     _sync_n_panel(context)
 
@@ -1768,10 +2204,9 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
             wm = getattr(context, "window_manager", None)
             if wm is not None and bool(getattr(wm, "cs2rig_auto_rig", True)):
                 rig_mod.build(armature)
+            b.preview_mode = "3d"
             b.message = f"Imported agent: {item.title}"
-            b.return_to_loadout = True
-            b.return_slot_id = "agent"
-            _finish_slot_pick(context, b, "agent", always_return_if_rig=True)
+            _finish_slot_pick(context, b, "agent", always_return_if_rig=False)
             return True
 
         if b.tab == ab.TAB_WEAPONS:
@@ -2138,6 +2573,32 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
     def poll(cls, context):
         return context.area is not None and context.area.type == "VIEW_3D"
 
+    def _refresh_3d(
+        self,
+        context: bpy.types.Context,
+        browser: AssetBrowser,
+        lay: ab.AssetLayout | None = None,
+    ) -> None:
+        if browser.preview_mode != "3d":
+            return
+        region = self._region
+        if region is None or context.area is None:
+            return
+        if lay is None:
+            lay = ab.compute_layout(
+                region.width,
+                region.height,
+                clip_browser._ui_scale(context),
+                clip_browser._covered(context.area, region),
+            )
+        target_sz = (
+            max(128, min(768, int(round(lay.stage.w)))),
+            max(128, min(768, int(round(lay.stage.h)))),
+        )
+        if not browser._preview_dirty and browser._offscreen is not None and browser._offscreen_size == target_sz:
+            return
+        browser.update_3d_preview(context, context.area, region, lay.stage.w, lay.stage.h)
+
     def invoke(self, context, event):
         clip_browser.close_all_browsers()
 
@@ -2157,6 +2618,7 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
             timer=wm.event_timer_add(_TIMER_INTERVAL, window=context.window),
         )
         self._region = clip_browser._window_region(context.area)
+        self._refresh_3d(context, browser)
         wm.modal_handler_add(self)
         context.area.tag_redraw()
         log_mod.logger.info("asset showcase browser opened (%s)", browser.tab)
@@ -2175,6 +2637,7 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
             return {"CANCELLED"}
         if event.type in _PASS:
             if event.type == "TIMER":
+                self._refresh_3d(context, browser)
                 context.area.tag_redraw()
             return {"PASS_THROUGH"}
         lay = ab.compute_layout(
@@ -2200,20 +2663,32 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
             show_skins_toggle=(browser.tab == ab.TAB_WEAPONS),
             show_weapon_filter=(browser.tab == ab.TAB_WEAPONS and browser.skins_mode and bool(browser.active_weapon_key)),
             has_secondary=bool(browser.secondary_label()),
-            show_gen_btn=browser.show_gen_button(),
+            show_gen_btn=True,
+            show_preview_toggle=True,
+            show_dock=True,
         )
-        context.area.tag_redraw()
-        return self._handle(context, event, browser, lay, target, x, y)
+        res = self._handle(context, event, browser, lay, target, x, y)
+        if _open.get("browser") is browser:
+            self._refresh_3d(context, browser, lay)
+            context.area.tag_redraw()
+        return res
 
     def _total_grid_height(self, browser: AssetBrowser, lay: ab.AssetLayout) -> float:
         if browser.tab == ab.TAB_LOADOUT and browser.loadout_mode == "active":
             return ab.loadout_total_height(lay, len(browser.loadout_slots))
         return ab.grid_total_height(lay, len(browser.visible))
 
-    def _drag(self, event, browser: AssetBrowser, lay: ab.AssetLayout, x: float, y: float):
+    def _drag(self, context: bpy.types.Context, event, browser: AssetBrowser, lay: ab.AssetLayout, x: float, y: float):
         name, grab = browser.dragging
         if event.type == "LEFTMOUSE" and event.value == "RELEASE":
             browser.dragging = None
+            return {"RUNNING_MODAL"}
+        if name == "orbit":
+            start_x, start_y, start_yaw, start_pitch = grab
+            browser.orbit_yaw = (start_yaw - (x - start_x) * 0.55) % 360.0
+            browser.orbit_pitch = max(-35.0, min(45.0, start_pitch - (y - start_y) * 0.35))
+            browser.invalidate_3d_preview()
+            self._refresh_3d(context, browser, lay)
             return {"RUNNING_MODAL"}
         if name == "wear":
             browser.wear = round(ab.slider_fraction(lay.wear_slider, x), 3)
@@ -2242,10 +2717,20 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
         kind, index = target
         browser.hover = target
         if browser.dragging is not None:
-            return self._drag(event, browser, lay, x, y)
+            return self._drag(context, event, browser, lay, x, y)
         if event.type in {"MOUSEMOVE", "INBETWEEN_MOUSEMOVE"}:
             return {"RUNNING_MODAL"}
         if event.type in {"WHEELUPMOUSE", "WHEELDOWNMOUSE", "TRACKPADPAN"}:
+            if kind == "stage" and browser.preview_mode == "3d" and browser._preview_has_3d:
+                if event.type == "WHEELUPMOUSE":
+                    browser.orbit_zoom = max(0.48, browser.orbit_zoom * 0.90)
+                elif event.type == "WHEELDOWNMOUSE":
+                    browser.orbit_zoom = min(1.80, browser.orbit_zoom * 1.11)
+                else:
+                    dy = event.mouse_prev_y - event.mouse_y
+                    browser.orbit_zoom = max(0.48, min(1.80, browser.orbit_zoom * (1.0 + dy * 0.004)))
+                browser.invalidate_3d_preview()
+                return {"RUNNING_MODAL"}
             step = (lay.card_h * 0.55) * (-1 if event.type == "WHEELUPMOUSE" else 1)
             if event.type == "TRACKPADPAN":
                 step = event.mouse_prev_y - event.mouse_y
@@ -2271,13 +2756,75 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
                 if browser.tab == ab.TAB_LOADOUT:
                     browser.refresh_scene_state(context)
                 return {"RUNNING_MODAL"}
+            if kind == "header_copy":
+                try:
+                    code = copy_loadout_share_code(context, sess=browser.sess)
+                    browser.message = f"Copied CS2L1: loadout code ({len(code)} chars)"
+                except Exception as exc:
+                    browser.message = str(exc).splitlines()[0]
+                return {"RUNNING_MODAL"}
+            if kind == "header_paste":
+                try:
+                    applied = paste_loadout_share_code(context, sess=browser.sess)
+                    browser.message = f"Applied code: {applied.summary}"
+                    browser.refresh_scene_state(context)
+                    _sync_n_panel(context)
+                except Exception as exc:
+                    browser.message = str(exc).splitlines()[0]
+                return {"RUNNING_MODAL"}
+            if kind == "preview_3d":
+                browser.preview_mode = "3d"
+                browser.invalidate_3d_preview()
+                return {"RUNNING_MODAL"}
+            if kind == "preview_icon":
+                browser.preview_mode = "icon"
+                return {"RUNNING_MODAL"}
+            if kind == "stage":
+                if browser.preview_mode == "3d" and browser._preview_has_3d:
+                    now = time.monotonic()
+                    click_key = ("stage", 0)
+                    is_double = click_key == browser._last_click_key and (now - browser._last_click_time) <= _DOUBLE_CLICK_SEC
+                    browser._last_click_time = now
+                    browser._last_click_key = click_key
+                    if is_double:
+                        browser.reset_3d_orbit()
+                    else:
+                        browser.dragging = ("orbit", (x, y, browser.orbit_yaw, browser.orbit_pitch))
+                return {"RUNNING_MODAL"}
+            if kind == "dock_slot" and 0 <= index < len(browser.loadout_slots):
+                sl = browser.loadout_slots[index]
+                browser.selected_slot = index
+                try:
+                    sess = browser.sess if browser.sess is not None else session.get()
+                    if sl.can_hold and sl.holster_slot and sl.occupied:
+                        browser.message = swap_held_weapon(
+                            context,
+                            sl.holster_slot,
+                            instance_id=sl.instance_id,
+                            sess=sess,
+                        )
+                        browser.refresh_scene_state(context)
+                        _sync_n_panel(context)
+                    elif sl.slot_id == "gear":
+                        browser.message = _equip_gear_slot(context, sess)
+                        browser.refresh_scene_state(context)
+                        _sync_n_panel(context)
+                    else:
+                        browser.open_slot_picker(
+                            context,
+                            sl,
+                            return_to_loadout=(browser.tab == ab.TAB_LOADOUT),
+                        )
+                except Exception as exc:
+                    browser.message = str(exc).splitlines()[0]
+                return {"RUNNING_MODAL"}
             if kind == "rail_bar":
                 total_h = len(browser.categories) * lay.row
                 bar = ab.thumb(lay.rail, total_h, browser.rail_scroll, lay.scale)
                 if bar is not None:
                     grab = bar.top - y if bar.y <= y <= bar.top else bar.h / 2
                     browser.dragging = ("rail", grab)
-                    return self._drag(event, browser, lay, x, y)
+                    return self._drag(context, event, browser, lay, x, y)
                 return {"RUNNING_MODAL"}
             if kind == "grid_bar":
                 total_h = self._total_grid_height(browser, lay)
@@ -2285,7 +2832,7 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
                 if bar is not None:
                     grab = bar.top - y if bar.y <= y <= bar.top else bar.h / 2
                     browser.dragging = ("grid", grab)
-                    return self._drag(event, browser, lay, x, y)
+                    return self._drag(context, event, browser, lay, x, y)
                 return {"RUNNING_MODAL"}
             if kind == "rail" and 0 <= index < len(browser.categories):
                 cat_key = browser.categories[index].key
@@ -2441,7 +2988,7 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
                 browser.focus = 0
                 browser.shown = browser.visible[0]
             return {"RUNNING_MODAL"}
-        if event.ctrl and event.type == "C" and browser.tab == ab.TAB_LOADOUT:
+        if event.ctrl and event.type == "C" and (browser.tab == ab.TAB_LOADOUT or not browser.query):
             try:
                 code = copy_loadout_share_code(context, sess=browser.sess)
                 browser.message = f"Copied CS2L1: loadout code ({len(code)} chars)"
@@ -2478,13 +3025,19 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
 _atexit_registered = False
 
 
+def _atexit_cancel() -> None:
+    """Process-exit guard that only stops background workers (never touches freed bpy.data)."""
+    _open.clear()
+    econ_icons.cancel_all()
+
+
 def register() -> None:
     global _atexit_registered
     bpy.utils.register_class(CS2RIG_OT_browse_assets)
     if _on_load_pre not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_on_load_pre)
     if not _atexit_registered:
-        atexit.register(close_browser)
+        atexit.register(_atexit_cancel)
         _atexit_registered = True
 
 
@@ -2493,7 +3046,7 @@ def unregister() -> None:
     close_browser()
     econ_icons.cancel_all()
     if _atexit_registered:
-        atexit.unregister(close_browser)
+        atexit.unregister(_atexit_cancel)
         _atexit_registered = False
     if _on_load_pre in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_on_load_pre)

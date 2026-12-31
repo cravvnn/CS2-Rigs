@@ -1127,7 +1127,16 @@ class CS2RIG_OT_browse_world_props(bpy.types.Operator):
         return {"RUNNING_MODAL"}
 
 
-atexit.register(close_browser)
+def _atexit_cancel() -> None:
+    """Safe interpreter-exit hook: only cancels OS preview subprocesses (never touches bpy.data)."""
+    try:
+        prop_previews.cancel_all()
+    except Exception:
+        pass
+    _open.clear()
+
+
+atexit.register(_atexit_cancel)
 
 
 def register() -> None:
@@ -1139,7 +1148,7 @@ def register() -> None:
 def unregister() -> None:
     close_browser()
     try:
-        atexit.unregister(close_browser)
+        atexit.unregister(_atexit_cancel)
     except Exception:
         pass
     if _on_load_pre in bpy.app.handlers.load_pre:

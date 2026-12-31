@@ -1097,7 +1097,12 @@ class CS2RIG_OT_browse_maps(bpy.types.Operator):
         return {"RUNNING_MODAL"}
 
 
-atexit.register(close_browser)
+def _atexit_cancel() -> None:
+    """Safe interpreter-exit hook: never touches bpy.data after WM_exit."""
+    _open.clear()
+
+
+atexit.register(_atexit_cancel)
 
 
 def register() -> None:
@@ -1109,7 +1114,7 @@ def register() -> None:
 def unregister() -> None:
     close_browser()
     try:
-        atexit.unregister(close_browser)
+        atexit.unregister(_atexit_cancel)
     except Exception:
         pass
     if _on_load_pre in bpy.app.handlers.load_pre:

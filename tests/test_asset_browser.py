@@ -210,67 +210,77 @@ def _make_browser_and_context(browser_mod):
     return browser, ctx
 
 
-def test_direct_tab_equip_auto_returns_to_loadout_for_agent_gloves_weapons_skins_holster_charms(monkeypatch):
+def test_direct_tab_equip_stays_for_live_3d_audition_and_marks_preview_dirty(monkeypatch):
     browser_mod, state = _load_asset_browser(monkeypatch)
     b, ctx = _make_browser_and_context(browser_mod)
 
-    # 1. Import Agent -> always returns to Loadout with agent slot (index 0) selected.
+    # 1. Import Agent directly on Agents tab -> stays on Agents for live 3D auditioning, updates Loadout Dock, enables 3D preview.
     b.switch_tab(ab.TAB_AGENTS)
     b.shown = b.agent_items[0]
     b.return_to_loadout = False
+    b._preview_dirty = False
     assert browser_mod._run_primary_action(ctx, b) is True
-    assert b.tab == ab.TAB_LOADOUT
-    assert b.loadout_mode == "active"
-    assert b.loadout_slots[b.selected_slot].slot_id == "agent"
-    assert b.selected_slot == 0
+    assert b.tab == ab.TAB_AGENTS
+    assert b.preview_mode == "3d"
+    assert b._preview_dirty is True
+    assert b.loadout_slots[0].occupied and b.loadout_slots[0].slot_id == "agent"
 
-    # 2. Manually click Gloves top tab (return_to_loadout=False) -> Put On Gloves -> auto-returns to Loadout (gloves slot).
-    b.return_to_loadout = False
-    b.return_slot_id = ""
+    # 2. Direct Gloves tab -> Put On Gloves -> stays on Gloves, updates Loadout Dock & dirties 3D preview.
     b.switch_tab(ab.TAB_GLOVES)
+    b.shown = b.glove_items[0]
+    b._preview_dirty = False
+    assert browser_mod._run_primary_action(ctx, b) is True
+    assert b.tab == ab.TAB_GLOVES
+    assert b._preview_dirty is True
+    assert state["worn_glove"] is not None
+
+    # 3. Direct Weapons tab -> Hold Weapon -> stays on Weapons, updates Loadout Dock & dirties 3D preview.
+    b.skins_mode = False
+    b.switch_tab(ab.TAB_WEAPONS)
+    b.shown = b.weapon_items[0]
+    b._preview_dirty = False
+    assert browser_mod._run_primary_action(ctx, b) is True
+    assert b.tab == ab.TAB_WEAPONS
+    assert b._preview_dirty is True
+    assert state["held_weapon"] == {"weapon_key": "ak47"}
+
+    # 4. Direct Weapons tab (Skins mode) -> Apply Skin -> stays on Weapons so user can audition skins live.
+    b.skins_mode = True
+    b.switch_tab(ab.TAB_WEAPONS)
+    b.shown = b.skin_items[0]
+    b._preview_dirty = False
+    assert browser_mod._run_primary_action(ctx, b) is True
+    assert b.tab == ab.TAB_WEAPONS
+    assert b._preview_dirty is True
+    assert state["skin"] is not None and state["skin"][0] == "cu_ak47_cobra"
+
+    # 5. Direct Weapons tab -> Holster Weapon (secondary) -> stays on Weapons & updates Back slot.
+    b.skins_mode = False
+    b.switch_tab(ab.TAB_WEAPONS)
+    b.shown = b.weapon_items[0]
+    b._preview_dirty = False
+    assert browser_mod._run_secondary_action(ctx, b) is True
+    assert b.tab == ab.TAB_WEAPONS
+    assert b._preview_dirty is True
+    assert any(h["cs2rig_holster_slot"] == "primary" for h in state["holstered"])
+
+    # 6. Direct Charms tab -> Attach Charm -> stays on Charms & updates 3D preview.
+    b.switch_tab(ab.TAB_CHARMS)
+    b.shown = b.charm_items[0]
+    b._preview_dirty = False
+    assert browser_mod._run_primary_action(ctx, b) is True
+    assert b.tab == ab.TAB_CHARMS
+    assert b._preview_dirty is True
+    assert len(state["charms"]) == 1
+
+    # 7. Picking via Loadout Board slot (return_to_loadout=True) still cleanly returns to Loadout tab.
+    glove_slot = next(sl for sl in b.loadout_slots if sl.slot_id == "gloves")
+    assert b.open_slot_picker(ctx, glove_slot, return_to_loadout=True) is True
+    assert b.tab == ab.TAB_GLOVES
     b.shown = b.glove_items[0]
     assert browser_mod._run_primary_action(ctx, b) is True
     assert b.tab == ab.TAB_LOADOUT
     assert b.loadout_slots[b.selected_slot].slot_id == "gloves"
-
-    # 3. Manually click Weapons top tab -> Hold Weapon -> auto-returns to Loadout (held slot).
-    b.return_to_loadout = False
-    b.return_slot_id = ""
-    b.skins_mode = False
-    b.switch_tab(ab.TAB_WEAPONS)
-    b.shown = b.weapon_items[0]
-    assert browser_mod._run_primary_action(ctx, b) is True
-    assert b.tab == ab.TAB_LOADOUT
-    assert b.loadout_slots[b.selected_slot].slot_id == "held"
-
-    # 4. Manually click Weapons top tab (Skins mode) -> Apply Skin -> auto-returns to Loadout (held slot).
-    b.return_to_loadout = False
-    b.return_slot_id = ""
-    b.skins_mode = True
-    b.switch_tab(ab.TAB_WEAPONS)
-    b.shown = b.skin_items[0]
-    assert browser_mod._run_primary_action(ctx, b) is True
-    assert b.tab == ab.TAB_LOADOUT
-    assert b.loadout_slots[b.selected_slot].slot_id == "held"
-
-    # 5. Manually click Weapons top tab -> Holster Weapon (secondary) -> auto-returns to Loadout (holster_primary slot).
-    b.return_to_loadout = False
-    b.return_slot_id = ""
-    b.skins_mode = False
-    b.switch_tab(ab.TAB_WEAPONS)
-    b.shown = b.weapon_items[0]
-    assert browser_mod._run_secondary_action(ctx, b) is True
-    assert b.tab == ab.TAB_LOADOUT
-    assert b.loadout_slots[b.selected_slot].slot_id == "holster_primary"
-
-    # 6. Manually click Charms top tab -> Attach Charm -> auto-returns to Loadout (held slot).
-    b.return_to_loadout = False
-    b.return_slot_id = ""
-    b.switch_tab(ab.TAB_CHARMS)
-    b.shown = b.charm_items[0]
-    assert browser_mod._run_primary_action(ctx, b) is True
-    assert b.tab == ab.TAB_LOADOUT
-    assert b.loadout_slots[b.selected_slot].slot_id == "held"
 
 
 def test_stickers_stays_on_stickers_tab_unless_return_to_loadout_set(monkeypatch):
