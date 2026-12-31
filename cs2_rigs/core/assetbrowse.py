@@ -1246,14 +1246,23 @@ def compute_layout(
     pill_gap = round(6 * s)
 
     close_w = round(28 * s)
-    close = Rect(header.right - close_w - round(10 * s), pill_y, close_w, pill_h)
-    paste_w = min(round(68 * s), max(round(46 * s), header.w * 0.055))
-    copy_w = min(round(104 * s), max(round(66 * s), header.w * 0.085))
+    close = Rect(header.right - pad - close_w, pill_y, close_w, pill_h)
+    paste_w = min(round(60 * s), max(round(44 * s), header.w * 0.048))
+    copy_w = min(round(92 * s), max(round(62 * s), header.w * 0.075))
     header_paste_btn = Rect(max(header.x + pad, close.x - paste_w - round(8 * s)), pill_y, paste_w, pill_h)
     header_copy_btn = Rect(max(header.x + pad, header_paste_btn.x - copy_w - pill_gap), pill_y, copy_w, pill_h)
 
-    search_w = min(round(236 * s), max(round(104 * s), header.w * 0.185))
-    search = Rect(max(header.x + pad, header_copy_btn.x - search_w - round(10 * s)), pill_y, search_w, pill_h)
+    # Pre-compute right inspector X so the top-right controls (`Search | Copy CS2L1 | Paste | ×`) align cleanly above it.
+    insp_w_hdr = min(round(408 * s), max(round(268 * s), panel.w * 0.31))
+    insp_x_hdr = panel.x + max(0.0, panel.w - insp_w_hdr - gap) + gap
+    search_right = header_copy_btn.x - round(8 * s)
+    search_x = min(insp_x_hdr + pad, max(header.x + pad, search_right - round(156 * s)))
+    search = Rect(
+        max(header.x + pad, search_x),
+        pill_y,
+        max(48.0, search_right - max(header.x + pad, search_x)),
+        pill_h,
+    )
 
     tabs_avail_w = max(0.0, search.x - (header.x + pad) - round(12 * s))
     n_tabs = len(TABS)

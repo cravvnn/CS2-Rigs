@@ -429,21 +429,12 @@ def compute_layout(
     close = Rect(header.right - pad - close_sz, header.y + round((header.h - close_sz) / 2), close_sz, close_sz)
 
     bp_h = min(round(26 * s), max(16.0, header.h - round(12 * s)))
-    bp_w = min(round(138 * s), max(0.0, header.w * 0.20))
+    bp_w = min(round(132 * s), max(0.0, header.w * 0.20))
     build_preview_btn = Rect(
         max(header.x + pad, close.x - bp_w - round(8 * s)),
         header.y + round((header.h - bp_h) / 2),
         bp_w,
         bp_h,
-    )
-
-    search_h = bp_h
-    search_w = min(round(300 * s), max(round(110 * s), header.w * 0.26))
-    search = Rect(
-        max(header.x + pad, build_preview_btn.x - search_w - round(8 * s)),
-        header.y + round((header.h - search_h) / 2),
-        search_w,
-        search_h,
     )
 
     mid_y = footer.top + footer_gap
@@ -452,6 +443,17 @@ def compute_layout(
     main_w = max(0.0, panel.w - preview_w - gap)
     main = Rect(panel.x, mid_y, main_w, mid_h)
     preview = Rect(main.right + gap, mid_y, preview_w, mid_h)
+
+    # Align header search left edge cleanly with the right preview stage (`preview.x + pad`).
+    search_h = bp_h
+    search_right = build_preview_btn.x - round(8 * s)
+    search_x = min(preview.x + pad, max(header.x + pad, search_right - round(130 * s)))
+    search = Rect(
+        max(header.x + pad, search_x),
+        header.y + round((header.h - search_h) / 2),
+        max(40.0, search_right - max(header.x + pad, search_x)),
+        search_h,
+    )
 
     inner_y = main.y + pad
     inner_h = max(0.0, main.h - 2 * pad)

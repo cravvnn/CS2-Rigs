@@ -484,16 +484,6 @@ def layout(width: float, height: float, scale: float, covered: tuple[float, floa
     close_sz = min(round(28 * s), max(16.0, header.h - round(10 * s)))
     close = Rect(header.right - pad - close_sz, header.y + round((header.h - close_sz) / 2), close_sz, close_sz)
 
-    # Integrated header search bar (right-aligned cleanly beside the close button).
-    search_h = min(round(26 * s), max(16.0, header.h - round(12 * s)))
-    search_w = min(round(320 * s), max(round(120 * s), header.w * 0.30))
-    search = Rect(
-        max(header.x + pad, close.x - search_w - round(10 * s)),
-        header.y + round((header.h - search_h) / 2),
-        search_w,
-        search_h,
-    )
-
     # Two detached middle islands (main list island + right preview island) with symmetric 12px inner padding.
     mid_y = footer.top + gap
     mid_h = max(0.0, header.y - gap - mid_y)
@@ -501,6 +491,17 @@ def layout(width: float, height: float, scale: float, covered: tuple[float, floa
     main_w = max(0.0, panel.w - preview_w - gap)
     main = Rect(panel.x, mid_y, main_w, mid_h)
     preview = Rect(main.right + gap, mid_y, preview_w, mid_h)
+
+    # Align header search left edge cleanly with the right preview stage (`preview.x + pad`).
+    search_h = min(round(26 * s), max(16.0, header.h - round(12 * s)))
+    search_right = close.x - round(10 * s)
+    search_x = min(preview.x + pad, max(header.x + pad, search_right - round(140 * s)))
+    search = Rect(
+        max(header.x + pad, search_x),
+        header.y + round((header.h - search_h) / 2),
+        max(40.0, search_right - max(header.x + pad, search_x)),
+        search_h,
+    )
 
     inner_y = main.y + pad
     inner_h = max(0.0, main.h - 2 * pad)
