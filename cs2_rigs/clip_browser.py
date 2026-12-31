@@ -997,6 +997,7 @@ class CS2RIG_OT_browse_clips(bpy.types.Operator):
                     clip.path,
                     mask="upper",
                     blend_frames=wm.cs2rig_blend_frames,
+                    influence=float(getattr(wm, "cs2rig_nla_layer_influence", 1.0)),
                 )
         except (RuntimeError, ValueError) as exc:
             browser.message = str(exc)

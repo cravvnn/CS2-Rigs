@@ -107,7 +107,8 @@ def eye_override(ob) -> bool:
     """True when eye controls stay active even while playing a Clip Mode animation."""
     if not has_rig(ob):
         return False
-    return bool(ob.get(EYE_OVERRIDE_PROP, True))
+    default_on = int(ob.get(RIG_VERSION_PROP, 0)) >= RIG_VERSION
+    return bool(ob.get(EYE_OVERRIDE_PROP, default_on))
 
 
 def set_eye_override(ob, enabled: bool) -> bool:
@@ -728,16 +729,31 @@ def build(ob, ik_default=True, make_widgets=True):
         except Exception as exc:
             print(f"[cs2rig] widget setup skipped: {exc}")
 
-    bound = bind_eyes(ob)
-    if bound:
-        print("[cs2rig] eyeballs bound:", bound)
+    has_shader_eye_frames = (
+        len(
+            {
+                child.get("cs2rig_eye_frame")
+                for child in ob.children
+                if child.type == "EMPTY" and child.get("cs2rig_eye_frame") in ("L", "R")
+            }
+        )
+        == 2
+    )
+    if has_shader_eye_frames:
+        # CS2 agents use csgo_eyeball.vfx with bone-parented shader projection
+        # frames over shallow front-cap eyeball meshes. Rotating those caps off
+        # head_0 opens dark/white socket voids on vertical pitch; keeping the
+        # mesh seated on head_0 while driving the look_up/look_down eyelid
+        # morphs from MCH_eye_aim_r matches the game's CBoneConstraintDotToMorph
+        # seamlessly across every gaze angle.
+        bound = {}
+    else:
+        bound = bind_eyes(ob)
+        if bound:
+            print("[cs2rig] eyeballs bound:", bound)
     if eyes_core.eyes_bound(bound):
         set_eye_look_keys(ob, True)
     else:
-        # No separate eyeball island could be bound: the eyes are welded into
-        # the face mesh, so the game's look morphs are the only way the eyes and
-        # lids can move. Keep them live and drive them from the eye aim bone,
-        # the way the game's CBoneConstraintDotToMorph does.
         set_eye_look_keys(ob, False)
         driven = drive_eye_look_keys(ob)
         if driven:

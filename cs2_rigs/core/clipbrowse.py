@@ -143,8 +143,15 @@ def clip_matches_action(clip: Clip, action_key: str) -> bool:
     if not keywords:
         return False
     name = clip.name.lower()
+    is_melee_strike = "heavy_hit" in name or "light_hit" in name
     if key == "defuse":
         return "defuse" in name or ("plant" in name and "planted" not in name)
+    if key == "flinch":
+        if is_melee_strike:
+            return False
+        return any(word in name for word in keywords)
+    if key == "combat":
+        return is_melee_strike or any(word in name for word in keywords)
     return any(word in name for word in keywords)
 
 

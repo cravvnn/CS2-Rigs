@@ -314,3 +314,14 @@ def test_footer_button_hit_testing():
     assert cb.hit(lay, lay.layer_btn.x + 4, lay.layer_btn.y + 4, 10, 0, 50, 0) == ("layer", -1)
     assert cb.hit(lay, lay.layer_btn.x + 4, lay.layer_btn.y + 4, 10, 0, 50, 0, can_layer=False) == ("panel", -1)
     assert cb.hit(lay, lay.load_btn.x + 4, lay.load_btn.y + 4, 10, 0, 50, 0, footer_actions=False) == ("panel", -1)
+
+
+def test_shadow_daggers_melee_hits_route_to_combat_not_flinch():
+    heavy = cb.Clip("animation/anims/world/knife/knife_push/heavy_hit1_push")
+    light = cb.Clip("animation/anims/world/knife/knife_push/light_hit1_crouch_push")
+    flinch = cb.Clip("animation/anims/world/shared/flinch_head_hit")
+    assert cb.clip_matches_action(heavy, "action/combat")
+    assert not cb.clip_matches_action(heavy, "action/flinch")
+    assert cb.clip_matches_action(light, "action/combat")
+    assert not cb.clip_matches_action(light, "action/flinch")
+    assert cb.clip_matches_action(flinch, "action/flinch")

@@ -671,6 +671,16 @@ def _has_bound_or_morph_eyes(armature: bpy.types.Object) -> bool:
     return False
 
 
+def eye_override(armature) -> bool:
+    """True when eye posing stays active over Clip Mode clips on a rigged agent."""
+    return rig.eye_override(armature)
+
+
+def set_eye_override(armature, enabled: bool) -> bool:
+    """Toggle whether eye posing stays active over Clip Mode clips on a rigged agent."""
+    return rig.set_eye_override(armature, enabled)
+
+
 def has_posable_eyes(armature) -> bool:
     """True when `armature` is a third-person agent with eyeball bones and posable eye frames, bound eyes, or morphs."""
     if armature is None or armature.type != "ARMATURE" or importer.is_viewmodel_arms(armature):
@@ -678,7 +688,7 @@ def has_posable_eyes(armature) -> bool:
     bones = armature.data.bones
     if EYE_BONES["L"] not in bones or EYE_BONES["R"] not in bones:
         return False
-    return _has_eye_frames(armature) or _has_bound_or_morph_eyes(armature) or rig.has_rig(armature)
+    return _has_eye_frames(armature) or _has_bound_or_morph_eyes(armature)
 
 
 def eye_gaze(armature) -> tuple[float, float]:

@@ -1096,7 +1096,7 @@ def _sync_eye_controls(context) -> None:
             if isinstance(res, (tuple, list)) and len(res) >= 2:
                 wm.cs2rig_eye_yaw = max(-35.0, min(35.0, float(res[0])))
                 wm.cs2rig_eye_pitch = max(-25.0, min(25.0, float(res[1])))
-        ov_fn = getattr(eyes, "eye_override", None) or getattr(eyes, "get_eye_override", None)
+        ov_fn = getattr(rig, "eye_override", None) or getattr(eyes, "eye_override", None)
         if callable(ov_fn):
             wm.cs2rig_eye_override = bool(ov_fn(arm))
     except Exception:
@@ -1137,7 +1137,7 @@ def _on_eye_override_changed(self, context) -> None:
     arm = importer.find_agent_armature(context)
     if arm is None:
         return
-    fn = getattr(eyes, "set_eye_override", None)
+    fn = getattr(rig, "set_eye_override", None) or getattr(eyes, "set_eye_override", None)
     if not callable(fn):
         return
     on = bool(self.cs2rig_eye_override)
@@ -2462,16 +2462,17 @@ class CS2RIG_OT_eye_look_at_camera(_AgentOperator):
             self.report({"INFO"}, "Eye look-at camera is not available on this eyes runtime.")
             return {"FINISHED"}
         res = fn(context, arm)
-        if isinstance(res, (tuple, list)) and len(res) >= 2:
-            global _syncing_eyes
-            _syncing_eyes = True
-            try:
-                context.window_manager.cs2rig_eye_yaw = max(-35.0, min(35.0, float(res[0])))
-                context.window_manager.cs2rig_eye_pitch = max(-25.0, min(25.0, float(res[1])))
-            finally:
-                _syncing_eyes = False
-        else:
+        if not (isinstance(res, (tuple, list)) and len(res) >= 2):
             _sync_eye_controls(context)
+            self.report({"WARNING"}, "No active camera or posable eyes on this agent.")
+            return {"CANCELLED"}
+        global _syncing_eyes
+        _syncing_eyes = True
+        try:
+            context.window_manager.cs2rig_eye_yaw = max(-35.0, min(35.0, float(res[0])))
+            context.window_manager.cs2rig_eye_pitch = max(-25.0, min(25.0, float(res[1])))
+        finally:
+            _syncing_eyes = False
         self.report({"INFO"}, "Aimed eyes at the active camera.")
         return {"FINISHED"}
 

@@ -325,14 +325,82 @@ def _defuser_owner(root) -> str:
     return importer.instance_id(root)
 
 
+def _defuser_linked_rig_objects(root: bpy.types.Object, owner: str) -> list[bpy.types.Object]:
+    """Collect only the rig helpers wired to this specific `root` (safe under Shift+D shared owner IDs)."""
+    linked: list[bpy.types.Object] = []
+    seen: set[int] = set()
+
+    def _add(obj: bpy.types.Object | None) -> None:
+        if obj is None or obj is root or obj.as_pointer() in seen:
+            return
+        seen.add(obj.as_pointer())
+        linked.append(obj)
+
+    root_family = {root, *root.children_recursive}
+    for child in root.children_recursive:
+        if child.get(DEFUSER_RIG_PROP) == owner:
+            _add(child)
+
+    # Cable Spline IK helper armature referenced by root's COPY_TRANSFORMS constraints.
+    helper_arms: list[bpy.types.Object] = []
+    if root.type == "ARMATURE" and root.pose is not None:
+        for pbone in root.pose.bones:
+            for con in pbone.constraints:
+                if con.type == "COPY_TRANSFORMS" and con.target is not None and con.target.get(DEFUSER_RIG_PROP) == owner:
+                    _add(con.target)
+                    helper_arms.append(con.target)
+
+    # Bezier cable curves wired via SPLINE_IK from helper_arms or Start HOOK referencing root.
+    curves: list[bpy.types.Object] = []
+    for h_arm in helper_arms:
+        if h_arm.type == "ARMATURE" and h_arm.pose is not None:
+            for pbone in h_arm.pose.bones:
+                for con in pbone.constraints:
+                    if con.type == "SPLINE_IK" and con.target is not None and con.target.get(DEFUSER_RIG_PROP) == owner:
+                        _add(con.target)
+                        curves.append(con.target)
+    for obj in bpy.data.objects:
+        if obj.type != "CURVE" or obj.get(DEFUSER_RIG_PROP) != owner:
+            continue
+        if any(mod.type == "HOOK" and getattr(mod, "object", None) in root_family for mod in obj.modifiers):
+            _add(obj)
+            if obj not in curves:
+                curves.append(obj)
+
+    # End target empties referenced by curve End HOOK modifiers.
+    targets_set: set[bpy.types.Object] = set()
+    for curve_obj in curves:
+        for mod in curve_obj.modifiers:
+            hook_obj = getattr(mod, "object", None) if mod.type == "HOOK" else None
+            if hook_obj is not None and hook_obj not in root_family and hook_obj.get(DEFUSER_RIG_PROP) == owner:
+                _add(hook_obj)
+                targets_set.add(hook_obj)
+
+    # Mid-span sag empties whose COPY_LOCATION constraints reference root's ports or target.
+    anchor_objs = root_family | targets_set
+    for obj in bpy.data.objects:
+        if obj.as_pointer() in seen or obj.get(DEFUSER_RIG_PROP) != owner:
+            continue
+        if any(getattr(con, "target", None) in anchor_objs for con in obj.constraints):
+            _add(obj)
+    return linked
+
+
 def defuser_rig_objects(root) -> list[bpy.types.Object]:
     """Every helper object (empties, curves and the cable armature) made for this defuser."""
     if root is None:
         return []
-    owner = root.get(importer.INSTANCE_PROP, "")
+    owner = str(root.get(importer.INSTANCE_PROP, "") or "")
     if not owner:
         return []
-    return [obj for obj in bpy.data.objects if obj.get(DEFUSER_RIG_PROP) == owner]
+    peers = [
+        other
+        for other in bpy.data.objects
+        if other is not root and defuser_is(other) and other.get(importer.INSTANCE_PROP) == owner
+    ]
+    if not peers:
+        return [obj for obj in bpy.data.objects if obj.get(DEFUSER_RIG_PROP) == owner]
+    return _defuser_linked_rig_objects(root, owner)
 
 
 def _defuser_part(root, part: str) -> bpy.types.Object | None:
@@ -1675,9 +1743,24 @@ def remove_prop(target) -> bool:
         return False
     if root.get(PROP_KEY_PROP) == "c4":
         release_c4_targets(root)
-    owner = importer.instance_id(root)
+    # Read INSTANCE_PROP without mutating it (importer.instance_id() would mint a fresh UUID
+    # when a Shift+D peer exists, breaking rig helper lookup and leaking unparented helpers).
+    owner = str(root.get(importer.INSTANCE_PROP, "") or "")
     group = [root, *root.children_recursive]
     rig_objects = defuser_rig_objects(root)
+    if owner and defuser_is(root):
+        peers = [
+            other
+            for other in bpy.data.objects
+            if other is not root and defuser_is(other) and other.get(importer.INSTANCE_PROP) == owner
+        ]
+        if peers:
+            # Never delete shared rig helpers that a surviving Shift+D duplicate still references.
+            peer_refs: set[int] = set()
+            for peer in peers:
+                for obj in _defuser_linked_rig_objects(peer, owner):
+                    peer_refs.add(obj.as_pointer())
+            rig_objects = [obj for obj in rig_objects if obj.as_pointer() not in peer_refs]
     group.extend(obj for obj in rig_objects if obj not in group)
     collections = {collection for obj in group for collection in obj.users_collection}
     meshes = {obj.data for obj in group if obj.type == "MESH" and obj.data is not None}

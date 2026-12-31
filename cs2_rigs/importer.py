@@ -1068,7 +1068,7 @@ def load_clip(
     # Reuse a clip already loaded for this rig type / agent. Names are not reliable for this:
     # two rigs with the same clip get "name" and "name.001".
     for existing in bpy.data.actions:
-        if existing.get(CLIP_KEY_PROP) != clip:
+        if existing.get(CLIP_KEY_PROP) != clip or existing.get("cs2rig_layer_mask"):
             continue
         if fp and existing.get(ROLE_PROP) == VIEWMODEL_ARMS_ROLE:
             _assign_action(armature, existing)

@@ -87,9 +87,12 @@ def check_agent(key, driven):
         animation = body.data.shape_keys.animation_data
         # Default eye_override=True keeps eye posing live even in Clip Mode.
         assert not any(fcurve.mute for fcurve in animation.drivers if rig._is_look_driver(fcurve))
-        rig.set_eye_override(armature, False)
+        wm.cs2rig_eye_override = False
+        assert not rig.eye_override(armature)
         assert all(fcurve.mute for fcurve in animation.drivers if rig._is_look_driver(fcurve))
-        rig.set_eye_override(armature, True)
+        wm.cs2rig_eye_override = True
+        assert rig.eye_override(armature)
+        assert not any(fcurve.mute for fcurve in animation.drivers if rig._is_look_driver(fcurve))
     rig.set_clip_mode(armature, False)
     if driven:
         animation = body.data.shape_keys.animation_data
@@ -112,5 +115,5 @@ def check_agent(key, driven):
 
 check_agent("ctm_diver/ctm_diver_variantb", True)  # welded eye, no island
 check_agent("ctm_gendarmerie/ctm_gendarmerie_varianta", True)  # welded eye, only a 3-vertex speck
-check_agent("ctm_diver/ctm_diver_varianta", False)  # normal bound eyeball island
+check_agent("ctm_diver/ctm_diver_varianta", True)  # CS2 shader-eye agent: cap stays seated, look morphs driven
 print("EYES OK")

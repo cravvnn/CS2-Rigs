@@ -365,6 +365,10 @@ def _mask_action(source: bpy.types.Action, mask: str, clip: str) -> bpy.types.Ac
     masked[LAYER_MASK_PROP] = mask
     masked[LAYER_SOURCE_PROP] = clip
     masked[importer.CLIP_KEY_PROP] = clip
+    if importer.AGENT_KEY_PROP in masked.keys():
+        del masked[importer.AGENT_KEY_PROP]
+    if importer.ROLE_PROP in masked.keys():
+        del masked[importer.ROLE_PROP]
     masked.use_fake_user = False
 
     f_start, f_end = source.frame_range
@@ -722,6 +726,37 @@ def clear_layers(armature: bpy.types.Object) -> int:
     return removed
 
 
+def _remove_mask_layer_tracks(obj: bpy.types.Object | None, mask: str) -> None:
+    """Remove existing bone-masked layer tracks for `mask` on `obj` and purge 0-user masked actions."""
+    if obj is None or obj.animation_data is None:
+        return
+    anim = obj.animation_data
+    prefix = nla_core.layer_track_name(mask, 1)
+    prefix_sp = prefix + " "
+    freed_actions: list[bpy.types.Action] = []
+    for track in list(layer_tracks(obj)):
+        matches_mask = (
+            track.name == prefix
+            or track.name.startswith(prefix_sp)
+            or any(
+                strip.action is not None and strip.action.get(LAYER_MASK_PROP) == mask
+                for strip in track.strips
+            )
+        )
+        if not matches_mask:
+            continue
+        for strip in list(track.strips):
+            if strip.action is not None and strip.action.get(LAYER_MASK_PROP):
+                freed_actions.append(strip.action)
+        anim.nla_tracks.remove(track)
+    for act in freed_actions:
+        try:
+            if act.users == 0 and not act.use_fake_user:
+                bpy.data.actions.remove(act)
+        except ReferenceError:
+            pass
+
+
 def layer_clip(
     context: bpy.types.Context,
     session: Session,
@@ -733,6 +768,7 @@ def layer_clip(
     blend_frames: int = DEFAULT_BLEND_FRAMES,
     influence: float = 1.0,
     match_base_length: bool = True,
+    replace: bool = True,
 ) -> bpy.types.Action:
     """Layer a bone-masked clip on a dedicated NLA track above the base locomotion chain."""
     if mask not in nla_core.VALID_LAYER_MASKS:
@@ -787,6 +823,11 @@ def layer_clip(
     repeat = nla_core.compute_layer_repeat(base_span, layer_length, match_base=should_repeat)
     total_length = max(1, int(round(layer_length * repeat)))
     blend = nla_core.clamp_layer_blend(blend_frames, total_length)
+
+    if replace:
+        _remove_mask_layer_tracks(armature, mask)
+        if mask in (nla_core.MASK_UPPER, nla_core.MASK_ARMS) and weapon is not None:
+            _remove_mask_layer_tracks(weapon, mask)
 
     track = _new_layer_track(armature, mask)
     strip = _place_layer_strip(

@@ -28,6 +28,7 @@ VFX_PART_PROP = vfx_core.VFX_PART_PROP
 VFX_OWNER_PROP = vfx_core.VFX_OWNER_PROP
 VFX_RECOIL_PROP = "cs2rig_vfx_recoil"
 VFX_RECOIL_ACTION_PROP = "cs2rig_vfx_recoil_action"
+VFX_RECOIL_TRACK_NAME = "CS2 Rigs Recoil"
 MODE_FREEZE = vfx_core.MODE_FREEZE
 MODE_BURST = vfx_core.MODE_BURST
 
@@ -1667,6 +1668,15 @@ def _keyframe_burst_tracer(
     _tag_action(tracer_obj, owner)
 
 
+def _is_recoil_track(track: bpy.types.NlaTrack) -> bool:
+    if track.name == VFX_RECOIL_TRACK_NAME or track.name.startswith(VFX_RECOIL_TRACK_NAME + "."):
+        return True
+    return any(
+        strip.action is not None and VFX_RECOIL_ACTION_PROP in strip.action.keys()
+        for strip in track.strips
+    )
+
+
 def _keyframe_burst_recoil(
     root: bpy.types.Object,
     events: list[vfx_core.RpmShotEvent],
@@ -1674,51 +1684,108 @@ def _keyframe_burst_recoil(
     fps: float,
     owner: str,
 ) -> None:
-    """Keyframe procedural recoil kickback & muzzle climb on `root`'s delta transforms.
+    """Keyframe procedural recoil kickback & muzzle climb on a dedicated isolated NLA track.
 
-    Uses `delta_location` and `delta_rotation_euler` so user transforms and bone clips
-    are never disturbed, working identically on standalone and held weapons.
+    Always isolates `delta_location` and `delta_rotation_euler` keyframes inside a
+    dedicated `VFX_RECOIL_ACTION_PROP` action mounted on a `"CS2 Rigs Recoil"` NLA
+    track so shared weapon clip actions (e.g. `reload_ak (ak47)`) are never mutated.
     """
+    _clear_recoil_kick(root, owner)
     samples = vfx_core.recoil_curve_samples(events, cycle_time=eff.cycle_time, fps=fps)
     if not samples:
         return
-    had_action = root.animation_data is not None and root.animation_data.action is not None
-    for frame, pitch_rad, yaw_rad, kick_y_m in samples:
-        root.delta_location = Vector((0.0, kick_y_m, 0.0))
-        root.delta_rotation_euler = Euler((-pitch_rad, 0.0, yaw_rad), "XYZ")
-        root.keyframe_insert("delta_location", frame=frame)
-        root.keyframe_insert("delta_rotation_euler", frame=frame)
+
+    anim = root.animation_data or root.animation_data_create()
+    prev_action = anim.action
+    prev_slot = getattr(anim, "action_slot", None) if prev_action is not None else None
+
+    recoil_act = bpy.data.actions.new(_unique_name(f"CS2 VFX Recoil {owner[:6]}", bpy.data.actions))
+    recoil_act[VFX_RECOIL_ACTION_PROP] = owner
+    recoil_act[VFX_OWNER_PROP] = owner
+    recoil_act.use_fake_user = False
+
+    recoil_slot = None
+    if hasattr(recoil_act, "slots"):
+        recoil_slot = recoil_act.slots.new(id_type="OBJECT", name=root.name)
+
+    try:
+        anim.action = recoil_act
+        if recoil_slot is not None and hasattr(anim, "action_slot"):
+            anim.action_slot = recoil_slot
+        for frame, pitch_rad, yaw_rad, kick_y_m in samples:
+            root.delta_location = Vector((0.0, kick_y_m, 0.0))
+            root.delta_rotation_euler = Euler((-pitch_rad, 0.0, yaw_rad), "XYZ")
+            root.keyframe_insert("delta_location", frame=frame)
+            root.keyframe_insert("delta_rotation_euler", frame=frame)
+    finally:
+        anim.action = prev_action
+        if prev_action is not None and prev_slot is not None and hasattr(anim, "action_slot"):
+            try:
+                anim.action_slot = prev_slot
+            except (TypeError, ValueError, RuntimeError):
+                pass
+        root.delta_location = Vector((0.0, 0.0, 0.0))
+        root.delta_rotation_euler = Euler((0.0, 0.0, 0.0), "XYZ")
+
+    f_start, f_end = recoil_act.frame_range
+    recoil_act.use_frame_range = True
+    recoil_act.frame_start = float(f_start)
+    recoil_act.frame_end = float(f_end)
+
+    anim.use_nla = True
+    track = anim.nla_tracks.new()
+    track.name = VFX_RECOIL_TRACK_NAME
+    strip = track.strips.new(VFX_RECOIL_TRACK_NAME, int(round(f_start)), recoil_act)
+    if recoil_slot is not None and hasattr(strip, "action_slot"):
+        try:
+            strip.action_slot = recoil_slot
+        except (TypeError, ValueError, RuntimeError):
+            pass
+    strip.action_frame_start = float(f_start)
+    strip.action_frame_end = max(float(f_start) + 1.0, float(f_end))
+    strip.frame_start = float(f_start)
+    strip.frame_end = max(float(f_start) + 1.0, float(f_end))
+    strip.blend_type = "REPLACE"
+    strip.extrapolation = "NOTHING"
+    strip.use_animated_influence = False
+    strip.influence = 1.0
 
     root[VFX_RECOIL_PROP] = owner
-    if not had_action and root.animation_data is not None and root.animation_data.action is not None:
-        root.animation_data.action[VFX_RECOIL_ACTION_PROP] = owner
-        root.animation_data.action[VFX_OWNER_PROP] = owner
 
 
 def _clear_recoil_kick(root: bpy.types.Object, owner: str) -> bool:
-    """Strip procedural recoil delta F-curves/action from `root` and zero its deltas cleanly."""
+    """Remove any dedicated procedural recoil NLA track/action from `root` and zero its deltas cleanly."""
     had_recoil = VFX_RECOIL_PROP in root.keys()
     anim = root.animation_data
-    act = anim.action if anim is not None else None
-    if act is not None:
-        is_own_recoil_act = act.get(VFX_RECOIL_ACTION_PROP) == owner
-        if is_own_recoil_act:
+    discarded: list[bpy.types.Action] = []
+
+    if anim is not None:
+        for track in [t for t in list(anim.nla_tracks) if _is_recoil_track(t)]:
             had_recoil = True
+            for strip in list(track.strips):
+                if strip.action is not None:
+                    discarded.append(strip.action)
+            anim.nla_tracks.remove(track)
+
+        act = anim.action
+        if act is not None and (
+            act.get(VFX_RECOIL_ACTION_PROP) == owner or VFX_RECOIL_ACTION_PROP in act.keys()
+        ):
+            had_recoil = True
+            discarded.append(act)
             anim.action = None
-            try:
-                if act.users == 0:
-                    bpy.data.actions.remove(act)
-            except ReferenceError:
-                pass
-        elif root.get(VFX_RECOIL_PROP) == owner and act.users == 1:
-            remaining = _remove_action_fcurves(act, {"delta_location", "delta_rotation_euler"})
-            if remaining == 0:
-                anim.action = None
-                try:
-                    if act.users == 0:
-                        bpy.data.actions.remove(act)
-                except ReferenceError:
-                    pass
+
+    for act in list(bpy.data.actions):
+        if act.get(VFX_RECOIL_ACTION_PROP) == owner and act not in discarded:
+            discarded.append(act)
+
+    for act in discarded:
+        try:
+            if act.users == 0:
+                bpy.data.actions.remove(act)
+        except ReferenceError:
+            pass
+
     if had_recoil:
         root.delta_location = Vector((0.0, 0.0, 0.0))
         root.delta_rotation_euler = Euler((0.0, 0.0, 0.0), "XYZ")
