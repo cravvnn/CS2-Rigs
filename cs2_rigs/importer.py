@@ -1083,6 +1083,10 @@ def load_clip(
                 _fit_frame_range(context, existing)
             _enter_clip_mode(armature)
             load_weapon_clip(context, session, armature)
+            if armature.get("cs2rig_in_place"):
+                from . import nla as nla_mod
+                context.view_layer.update()
+                nla_mod.sync_in_place(armature)
             return existing
 
     info = session.clip_info(clip)
@@ -1114,6 +1118,10 @@ def load_clip(
 
     _enter_clip_mode(armature)
     load_weapon_clip(context, session, armature)
+    if not fp and armature.get("cs2rig_in_place"):
+        from . import nla as nla_mod
+        context.view_layer.update()
+        nla_mod.sync_in_place(armature)
 
     _make_active(context, armature)
 

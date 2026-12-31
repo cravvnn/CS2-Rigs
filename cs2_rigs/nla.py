@@ -30,6 +30,7 @@ LAYER_MASK_PROP = nla_core.LAYER_MASK_PROP
 LAYER_SOURCE_PROP = nla_core.LAYER_SOURCE_PROP
 LAYER_MASKS = nla_core.LAYER_MASKS
 IN_PLACE_CONSTRAINT = nla_core.IN_PLACE_CONSTRAINT
+IN_PLACE_WEAPON_CONSTRAINT = nla_core.IN_PLACE_WEAPON_CONSTRAINT
 IN_PLACE_PROP = nla_core.IN_PLACE_PROP
 DEFAULT_BLEND_FRAMES = nla_core.DEFAULT_BLEND_FRAMES
 
@@ -242,11 +243,12 @@ def append_clip(
 
     # The active body and weapon actions belong together: push both from the
     # same frame, then place the new pair after whichever one ends later.
-    start = max(start, _push_active(armature, start))
+    push_start = max(0, int(cursor))
+    start = max(push_start, _push_active(armature, push_start))
 
     weapon = held_weapon_root(armature)
     if weapon is not None and weapon.type == "ARMATURE":
-        start = max(start, _push_active(weapon, start))
+        start = max(start, _push_active(weapon, push_start))
 
     action = importer.load_clip(context, session, armature, clip, fit_range=False)
     action_slot = anim.action_slot
@@ -273,10 +275,17 @@ def append_clip(
         weapon_track = _new_track(weapon)
         _place_strip(weapon_track, weapon_action, start, weapon_slot)
 
+    if weapon is not None and weapon_rig.has_rig(weapon):
+        has_weapon_clip = bool(chain_tracks(weapon) or layer_tracks(weapon))
+        weapon_rig.set_clip_mode(weapon, has_weapon_clip)
+
     _apply_blends(armature, blend_frames)
     if weapon is not None:
         _apply_blends(weapon, blend_frames)
     _fit_chain_scene(context.scene, armature)
+    if armature.get(IN_PLACE_PROP):
+        sync_in_place(armature)
+    context.view_layer.update()
     return action
 
 
@@ -533,6 +542,7 @@ def _align_chained_action(
     saved_action = anim.action
     saved_slot = anim.action_slot
     saved_mutes = [(track, track.mute) for track in anim.nla_tracks]
+    saved_ip = _mute_in_place_constraints(obj)
 
     try:
         anim.action = None
@@ -545,6 +555,7 @@ def _align_chained_action(
             for pb in obj.pose.bones
         }
     finally:
+        _restore_in_place_constraints(saved_ip)
         for track, was_muted in saved_mutes:
             track.mute = was_muted
         anim.action = saved_action
@@ -632,6 +643,7 @@ def _compensate_and_align_layer(
     saved_action = anim.action
     saved_slot = anim.action_slot
     saved_nla_states = [(track, track.mute) for track in anim.nla_tracks]
+    saved_ip = _mute_in_place_constraints(armature)
 
     if has_pelvis_spine0:
         rest_pelvis = bones["pelvis"].matrix_local
@@ -802,6 +814,7 @@ def _compensate_and_align_layer(
                         new_wpn_locs.append((w_loc.x, w_loc.y, w_loc.z))
                         new_wpn_rots.append((w_q.w, w_q.x, w_q.y, w_q.z))
     finally:
+        _restore_in_place_constraints(saved_ip)
         for track, was_muted in saved_nla_states:
             track.mute = was_muted
         anim.action = saved_action
@@ -1143,6 +1156,8 @@ def layer_clip(
 
     context.scene.frame_start = min(context.scene.frame_start, math.floor(strip.frame_start))
     context.scene.frame_end = max(context.scene.frame_end, math.ceil(strip.frame_end))
+    if armature.get(IN_PLACE_PROP):
+        sync_in_place(armature)
     armature.update_tag()
     context.scene.frame_set(context.scene.frame_current, subframe=context.scene.frame_subframe)
     context.view_layer.update()
@@ -1166,6 +1181,32 @@ def in_place_constraint(armature: bpy.types.Object) -> bpy.types.Constraint | No
     if bone is None:
         return None
     return next((item for item in bone.constraints if item.name == IN_PLACE_CONSTRAINT), None)
+
+
+def in_place_weapon_constraint(armature: bpy.types.Object) -> bpy.types.Constraint | None:
+    if armature is None or armature.type != "ARMATURE":
+        return None
+    wpn_pivot = armature.pose.bones.get("wpnPivot")
+    if wpn_pivot is None:
+        return None
+    return next((item for item in wpn_pivot.constraints if item.name == IN_PLACE_WEAPON_CONSTRAINT), None)
+
+
+def _mute_in_place_constraints(armature: bpy.types.Object) -> list[tuple[bpy.types.Constraint, bool]]:
+    saved: list[tuple[bpy.types.Constraint, bool]] = []
+    for con in (in_place_constraint(armature), in_place_weapon_constraint(armature)):
+        if con is not None:
+            saved.append((con, bool(con.mute)))
+            con.mute = True
+    return saved
+
+
+def _restore_in_place_constraints(saved: list[tuple[bpy.types.Constraint, bool]]) -> None:
+    for con, was_muted in saved:
+        try:
+            con.mute = was_muted
+        except ReferenceError:
+            pass
 
 
 def in_place_on(armature: bpy.types.Object) -> bool:
@@ -1193,18 +1234,98 @@ def _set_anchor(constraint: bpy.types.Constraint, x: float, y: float) -> None:
         setattr(constraint, name, value)
 
 
+def _install_weapon_in_place_drivers(
+    armature: bpy.types.Object,
+    con: bpy.types.Constraint,
+) -> None:
+    """Drive `wpnPivot`'s `In-Place Weapon Offset` by `anchor_xy - unconstrained_pelvis_xy`.
+
+    In CS2's worldmodel skeleton, `wpnPivot` is a sibling of `pelvis` under
+    `root_motion` rather than a child of `pelvis`. Shifting `wpnPivot` by the
+    exact horizontal delta `LIMIT_LOCATION` applies to `pelvis` keeps the held
+    weapon locked to the hands to 0.000 mm across locomotion clips, NLA chains,
+    and layers — using pure-arithmetic C++ simple expressions that evaluate even
+    when Blender's Auto-Run Python Scripts is disabled.
+    """
+    bones = armature.data.bones
+    pose_bones = armature.pose.bones
+    if "pelvis" not in bones or "root_motion" not in bones or "root_motion" not in pose_bones:
+        return
+    pr = pose_bones["root_motion"]
+    m_eff = pr.matrix @ bones["root_motion"].matrix_local.inverted() @ bones["pelvis"].matrix_local
+    expr_x, cols_x = nla_core.in_place_axis_expression(m_eff[0], "ax")
+    expr_y, cols_y = nla_core.in_place_axis_expression(m_eff[1], "ay")
+
+    for prop_name, expr, anchor_var, anchor_attr, used_cols in (
+        ("to_min_x", expr_x, "ax", "min_x", cols_x),
+        ("to_min_y", expr_y, "ay", "min_y", cols_y),
+    ):
+        try:
+            con.driver_remove(prop_name)
+        except (TypeError, RuntimeError):
+            pass
+        fc = con.driver_add(prop_name)
+        drv = fc.driver
+        drv.type = "SCRIPTED"
+        v_anchor = drv.variables.new()
+        v_anchor.name = anchor_var
+        v_anchor.type = "SINGLE_PROP"
+        v_anchor.targets[0].id = armature
+        v_anchor.targets[0].data_path = (
+            f'pose.bones["pelvis"].constraints["{IN_PLACE_CONSTRAINT}"].{anchor_attr}'
+        )
+        for col in used_cols:
+            v_loc = drv.variables.new()
+            v_loc.name = f"p{col}"
+            v_loc.type = "SINGLE_PROP"
+            v_loc.targets[0].id = armature
+            v_loc.targets[0].data_path = f'pose.bones["pelvis"].location[{col}]'
+        drv.expression = expr
+
+
+def _sync_weapon_in_place(armature: bpy.types.Object, bone: bpy.types.PoseBone, on: bool) -> None:
+    """Keep `wpnPivot` synchronized with `pelvis`'s In-Place horizontal lock on third-person rigs."""
+    wpn_pivot = armature.pose.bones.get("wpnPivot")
+    if wpn_pivot is None or bone.name != "pelvis" or "root_motion" not in armature.pose.bones:
+        return
+    con = in_place_weapon_constraint(armature)
+    if not on:
+        if con is not None:
+            con.mute = True
+            con.influence = 0.0
+        return
+    if con is None:
+        con = wpn_pivot.constraints.new("TRANSFORM")
+        con.name = IN_PLACE_WEAPON_CONSTRAINT
+        con.target = armature
+        con.subtarget = "root_motion"
+        con.target_space = "POSE"
+        con.owner_space = "POSE"
+        con.map_from = "LOCATION"
+        con.map_to = "LOCATION"
+        con.mix_mode = "ADD"
+        con.use_motion_extrapolate = False
+        # Place above any RIG_COPY constraint so Rig Mode controls override it cleanly.
+        if len(wpn_pivot.constraints) > 1:
+            wpn_pivot.constraints.move(len(wpn_pivot.constraints) - 1, 0)
+    _install_weapon_in_place_drivers(armature, con)
+    con.mute = False
+    con.influence = 1.0
+
+
 def set_in_place(context: bpy.types.Context, armature: bpy.types.Object, on: bool) -> bool:
-    """Lock the rig's horizontal root translation without touching its vertical bob.
+    """Lock the rig's horizontal root translation (and held weapon pivot) without touching its vertical bob.
 
     The anchor is the root bone's current armature-space X/Y, so switching it on
-    never moves the character. The constraining itself is a muted/unmuted Limit
-    Location constraint: turning it off restores every channel immediately and
-    the constraint stays on the rig for the next toggle.
+    never moves the character. On third-person agents, `wpnPivot` gets a paired
+    additive Pose-space offset driven by `anchor_xy - unconstrained_pelvis_xy`
+    so the held weapon stays locked in both hands across every clip and NLA strip.
     """
     bone = in_place_bone(armature)
     if bone is None:
         raise RuntimeError(f"{armature.name} has no pelvis or root_motion bone to hold in place.")
     constraint = next((item for item in bone.constraints if item.name == IN_PLACE_CONSTRAINT), None)
+    wpn_con = in_place_weapon_constraint(armature)
     already_on = bool(armature.get(IN_PLACE_PROP, False)) and constraint is not None and not constraint.mute
 
     if on:
@@ -1212,22 +1333,27 @@ def set_in_place(context: bpy.types.Context, armature: bpy.types.Object, on: boo
             constraint = _new_constraint(bone)
         if not already_on:
             constraint.mute = True  # read the unconstrained pose at this frame
+            if wpn_con is not None:
+                wpn_con.mute = True
             context.view_layer.update()
             _set_anchor(constraint, bone.head.x, bone.head.y)
         constraint.mute = False
         constraint.influence = 1.0
+        _sync_weapon_in_place(armature, bone, True)
         armature[IN_PLACE_PROP] = True
     else:
         if constraint is not None:
             constraint.mute = True
             constraint.influence = 0.0
+        _sync_weapon_in_place(armature, bone, False)
         armature[IN_PLACE_PROP] = False
+    armature.update_tag()
     context.view_layer.update()
     return on
 
 
 def sync_in_place(armature: bpy.types.Object) -> bool:
-    """Make the saved In-Place state match its constraint after a file is opened."""
+    """Make the saved In-Place state match its pelvis and weapon constraints after a file is opened."""
     on = bool(armature.get(IN_PLACE_PROP, False))
     bone = in_place_bone(armature)
     constraint = in_place_constraint(armature)
@@ -1239,6 +1365,7 @@ def sync_in_place(armature: bpy.types.Object) -> bool:
         if constraint is not None:
             constraint.mute = True
             constraint.influence = 0.0
+        _sync_weapon_in_place(armature, bone, False)
         return False
     if constraint is None:
         rest = armature.data.bones[bone.name].head_local
@@ -1246,4 +1373,5 @@ def sync_in_place(armature: bpy.types.Object) -> bool:
         _set_anchor(constraint, rest.x, rest.y)
     constraint.mute = False
     constraint.influence = 1.0
+    _sync_weapon_in_place(armature, bone, True)
     return True

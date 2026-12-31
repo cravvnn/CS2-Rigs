@@ -143,6 +143,17 @@ def test_horizontal_lock_returns_identical_min_and_max_values():
     assert limits == {"min_x": 0.07, "max_x": 0.07, "min_y": 0.11, "max_y": 0.11}
 
 
+def test_in_place_axis_expression_matches_cs2_pelvis_mapping():
+    assert nla.IN_PLACE_WEAPON_CONSTRAINT == "In-Place Weapon Offset"
+    # Real CS2 worldmodel M_eff rows: Pose X = 1.08775 + p0, Pose Y = -p2.
+    expr_x, cols_x = nla.in_place_axis_expression((1.0, 0.0, 0.0, 1.08775), "ax")
+    expr_y, cols_y = nla.in_place_axis_expression((0.0, 0.0, -1.0, 0.0), "ay")
+    assert cols_x == (0,)
+    assert cols_y == (2,)
+    assert eval(expr_x, {}, {"ax": 0.137, "p0": -0.9414}) == pytest.approx(0.137 - (1.08775 - 0.9414), abs=1e-6)
+    assert eval(expr_y, {}, {"ay": 0.094, "p2": -0.3704}) == pytest.approx(0.094 - 0.3704, abs=1e-6)
+
+
 # --- Bone-masked NLA layering ------------------------------------------------
 
 

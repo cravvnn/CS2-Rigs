@@ -16,6 +16,7 @@ LAYER_TRACK_PREFIX = "CS2 Rigs Layer"
 LAYER_MASK_PROP = "cs2rig_layer_mask"
 LAYER_SOURCE_PROP = "cs2rig_layer_source"
 IN_PLACE_CONSTRAINT = "In-Place Root Motion"
+IN_PLACE_WEAPON_CONSTRAINT = "In-Place Weapon Offset"
 IN_PLACE_PROP = "cs2rig_in_place"
 DEFAULT_BLEND_FRAMES = 4
 
@@ -264,6 +265,29 @@ def root_motion_channels(bone: str) -> dict[str, tuple[int, ...]]:
 def horizontal_lock(x: float, y: float) -> dict[str, float]:
     """Limit Location values that pin a bone's armature-space head to (x, y), leaving Z free."""
     return {"min_x": float(x), "max_x": float(x), "min_y": float(y), "max_y": float(y)}
+
+
+def in_place_axis_expression(row, anchor_var: str) -> tuple[str, tuple[int, ...]]:
+    """Build a pure-arithmetic Blender C++ simple driver expression for `anchor - unconstrained_pelvis_axis`.
+
+    Given row `r = (m0, m1, m2, c0)` of the effective pelvis-local-to-armature-pose
+    matrix `M_eff = M_root_pose @ M_root_rest^-1 @ M_pelvis_rest`, the unconstrained
+    pelvis head along that axis is `c0 + m0*p0 + m1*p1 + m2*p2`. Returning
+    `anchor_var - c0 - m0*p0 - m1*p1 - m2*p2` shifts `wpnPivot` by the exact XY
+    delta `LIMIT_LOCATION` applies to `pelvis`, keeping held weapons locked in hand
+    even when Blender's Auto-Run Python Scripts is disabled.
+    """
+    parts = [anchor_var]
+    c0 = float(row[3])
+    if abs(c0) > 1e-6:
+        parts.append(f"{-c0:+.8f}")
+    used: list[int] = []
+    for col in range(3):
+        coef = float(row[col])
+        if abs(coef) > 1e-4:
+            parts.append(f"{-coef:+.8f}*p{col}")
+            used.append(col)
+    return "".join(parts), tuple(used)
 
 
 # --- Bone-masked NLA layering -----------------------------------------------
