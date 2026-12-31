@@ -826,6 +826,45 @@ def test_interior_tuck_shifts_never_pinch_visible_forearm_and_tuck_short_stubs()
     stub_shifts = gloves.interior_tuck_shifts(stub_t, stub_u, stub_v, flat_gt, flat_gu, flat_gv)
     assert stub_shifts[0] == 0.0
     assert stub_shifts[1] == 0.0
-    # Full containment at t=0.945..0.950 -> shifted all the way down to r_wall - 0.0045 = 0.0355 m.
+    # Full containment at t=0.945..0.950 -> shifted all the way down to r_wall - clearance.
     assert 0.041 + stub_shifts[2] == pytest.approx(0.040 - gloves.TUCK_WALL_CLEARANCE, abs=5e-4)
     assert 0.041 + stub_shifts[3] == pytest.approx(0.040 - gloves.TUCK_WALL_CLEARANCE, abs=5e-4)
+
+
+def test_barycentric_triangle_weight_transfer_and_bvh_tuck_math():
+    # Exact barycentric coords at triangle vertices, edge midpoint, and centroid.
+    p0, p1, p2 = (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)
+    assert gloves.triangle_barycentric(p0, p0, p1, p2) == pytest.approx((1.0, 0.0, 0.0), abs=1e-6)
+    assert gloves.triangle_barycentric((0.5, 0.5, 0.0), p0, p1, p2) == pytest.approx((0.0, 0.5, 0.5), abs=1e-6)
+    assert gloves.triangle_barycentric((1.0 / 3.0, 1.0 / 3.0, 0.5), p0, p1, p2) == pytest.approx(
+        (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0), abs=1e-6
+    )
+
+    # Interpolated sleeve triangle weights drop foreign torso bones and normalize strictly to side's arm/hand.
+    w0 = {"arm_lower_L": 0.6, "arm_lower_L_TWIST1": 0.4}
+    w1 = {"arm_lower_L_TWIST1": 0.5, "hand_L": 0.3, "pelvis": 0.2}
+    w2 = {"hand_L": 1.0}
+    interp = gloves.interpolate_triangle_weights(w0, w1, w2, (0.5, 0.25, 0.25), "L")
+    assert "pelvis" not in interp
+    assert all(gloves.is_cuff_harmonize_bone(b, "L") for b in interp)
+    assert sum(interp.values()) == pytest.approx(1.0)
+    assert interp["arm_lower_L"] == pytest.approx(0.3 / 0.95, abs=1e-4)
+
+    # radial_tuck_shift: zero outside t_start, zero when safely inside wall - clearance,
+    # smooth ramp inside, and floored at min_ratio * r_vert.
+    assert gloves.radial_tuck_shift(0.038, 0.036, 0.900, 0.910, 0.025) == 0.0
+    assert gloves.radial_tuck_shift(0.028, 0.036, 0.960, 0.910, 0.025) == 0.0
+    full = gloves.radial_tuck_shift(0.038, 0.036, 0.960, 0.910, 0.025, clearance=0.0055, min_ratio=0.65)
+    assert 0.038 + full == pytest.approx(0.0305, abs=1e-6)
+    floored = gloves.radial_tuck_shift(0.038, 0.022, 0.960, 0.910, 0.025, clearance=0.0055, min_ratio=0.65)
+    assert 0.038 + floored == pytest.approx(0.038 * 0.65, abs=1e-6)
+
+    # per_angle_rim_table recovers slanted collar rim periodically around 360 degrees.
+    angles = np.linspace(-math.pi, math.pi, 48, endpoint=False)
+    gt = np.array([0.89 - 0.03 * math.cos(a) for a in angles])
+    gu = np.array([0.038 * math.cos(a) for a in angles])
+    gv = np.array([0.038 * math.sin(a) for a in angles])
+    tbl = gloves.per_angle_rim_table(gt, gu, gv, percentile=5.0)
+    assert tbl is not None
+    assert float(np.interp(0.0, tbl[0], tbl[1])) == pytest.approx(0.86, abs=0.005)
+    assert float(np.interp(math.pi, tbl[0], tbl[1])) == pytest.approx(0.92, abs=0.005)

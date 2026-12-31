@@ -8,6 +8,7 @@ Eevee. Checks that each finish shows on exactly one set of gloves and that
 removing it brings the default gloves back.
 """
 
+import math
 import sys
 import time
 from pathlib import Path
@@ -18,7 +19,7 @@ from mathutils import Matrix, Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cs2_rigs  # noqa: E402
-from cs2_rigs import gloves, importer  # noqa: E402
+from cs2_rigs import gloves, importer, rig  # noqa: E402
 from cs2_rigs.core import gloves as gloves_mod  # noqa: E402
 
 args = sys.argv[sys.argv.index("--") + 1:]
@@ -42,7 +43,12 @@ NATIVE_HAND_ATTACH_BONES = {"attachHand_L", "attachHand_R", "weapon_hand_L", "we
 
 
 def verify_cuff_invariants(armature, glove_obj, agent_key: str) -> None:
-    """Assert bone-weight hygiene, sleeve protection, and watch/bracelet preservation."""
+    """Assert Valve twist shares, bone-weight hygiene, sleeve protection, and watch/bracelet preservation."""
+    for side in ("L", "R"):
+        c1 = armature.pose.bones[f"arm_lower_{side}_TWIST1"].constraints.get(rig.TWIST_CONSTRAINT)
+        assert c1 is not None and abs(abs(c1.to_max_x_rot) - math.pi) < 1e-3, (
+            f"{agent_key} [{side}]: expected arm_lower_{side}_TWIST1 share 1.0 (pi rad), got {c1.to_max_x_rot if c1 else None}"
+        )
     for v in glove_obj.data.vertices:
         for g in v.groups:
             if g.weight <= 1e-4:

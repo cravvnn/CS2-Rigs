@@ -24,7 +24,7 @@ Built offline from your own Steam install — zero external asset packs, zero te
 
 Browse 14,300+ real assets and 13,000+ world props across 7 unified floating in-viewport popout browsers, pose full-body or first-person rigs with always-posable 3D eyes, chain and layer game clips, and drop everything into official or Steam Workshop CS2 maps with calibrated lighting and radar cropping.
 
-**Current release: 0.13.0-alpha · Windows x64 · Blender 5.3**
+**Current release: 0.13.1-alpha · Windows x64 · Blender 5.3**
 
 > **Alpha.** Expect rough edges and report what breaks. CS2 Rigs only reads game files on disk — it never opens, injects into, or talks to the running game. Not affiliated with or endorsed by Valve.
 

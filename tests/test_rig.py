@@ -73,9 +73,12 @@ def test_chains_reference_game_bones_only():
 
 def test_twist_shares_match_the_shipped_rig():
     shares = {name: share for name, _source, share in rigdata.TWISTS}
-    assert shares["arm_lower_{side}_TWIST"] == 0.4
-    assert shares["arm_lower_{side}_TWIST1"] == 0.8
-    assert shares["arm_upper_{side}_TWIST"] + shares["arm_upper_{side}_TWIST1"] == -1.0
+    assert shares["arm_lower_{side}_TWIST"] == 0.5
+    assert shares["arm_lower_{side}_TWIST1"] == 1.0
+    assert shares["arm_upper_{side}_TWIST"] == -1.0
+    assert shares["arm_upper_{side}_TWIST1"] == -0.5
+    assert shares["leg_upper_{side}_TWIST"] == -1.0
+    assert shares["leg_upper_{side}_TWIST1"] == -0.5
     for _name, source, _share in rigdata.TWISTS:
         assert source.format(side="L") in {
             "hand_L",

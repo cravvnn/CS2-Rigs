@@ -277,7 +277,7 @@ assert worst_skin < 0.06, worst_skin
 print("RIG worst on snaps: joint %.3f mm, skin mean %.3f mm, max %.1f mm" % (
     worst_joint * 1000, worst_mean * 1000, worst_skin * 1000))
 
-# 8. Twist bones share the wrist twist (the same shares as 0.4.x).
+# 8. Twist bones share the wrist twist (Valve's exact AnimConstraintTiltTwist shares: 0.5 / 1.0).
 reset_controls()
 rig.snap_fk_to_ik(context, armature, "arm", "L")
 wrist = armature.pose.bones["CTL_hand_L"]
@@ -288,7 +288,7 @@ hand = local_twist("hand_L", "X")
 shares = {name: local_twist(name, "X") for name in ("arm_lower_L_TWIST", "arm_lower_L_TWIST1")}
 print("RIG wrist twist: hand %.1f -> %s" % (hand, {key: round(value, 1) for key, value in shares.items()}))
 assert hand > 20
-for name, share in (("arm_lower_L_TWIST", 0.4), ("arm_lower_L_TWIST1", 0.8)):
+for name, share in (("arm_lower_L_TWIST", 0.5), ("arm_lower_L_TWIST1", 1.0)):
     assert abs(shares[name] - hand * share) < 2.0, (name, shares[name], hand * share)
 
 # 9. Eyes track the target exactly.

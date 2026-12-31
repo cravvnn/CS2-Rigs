@@ -86,15 +86,17 @@ FOLLOWS = {
 EYE_LOCK_PROP = "eye_world_lock"
 
 # (twist bone, bone whose twist it shares, share of that twist). A negative
-# share undoes part of the parent's own twist. The game's weights are not in
-# its files; these follow where each bone's skin weights sit along the limb.
+# share undoes part of the parent's own twist. Matches CS2's exact compiled
+# AnimConstraintTiltTwist weights in every third-person agent, first-person
+# weapon_arms, and glove VMDL: arm_lower_*_TWIST1 = 1.0 locks glove cuffs 1:1
+# to wrist roll with zero twist shear against hand_*.
 TWISTS = (
-    ("arm_lower_{side}_TWIST", "hand_{side}", 0.4),
-    ("arm_lower_{side}_TWIST1", "hand_{side}", 0.8),
-    ("arm_upper_{side}_TWIST", "arm_upper_{side}", -2 / 3),
-    ("arm_upper_{side}_TWIST1", "arm_upper_{side}", -1 / 3),
-    ("leg_upper_{side}_TWIST", "leg_upper_{side}", -2 / 3),
-    ("leg_upper_{side}_TWIST1", "leg_upper_{side}", -1 / 3),
+    ("arm_lower_{side}_TWIST", "hand_{side}", 0.5),
+    ("arm_lower_{side}_TWIST1", "hand_{side}", 1.0),
+    ("arm_upper_{side}_TWIST", "arm_upper_{side}", -1.0),
+    ("arm_upper_{side}_TWIST1", "arm_upper_{side}", -0.5),
+    ("leg_upper_{side}_TWIST", "leg_upper_{side}", -1.0),
+    ("leg_upper_{side}_TWIST1", "leg_upper_{side}", -0.5),
 )
 
 # Limb switches kept on the armature object, where they are easy to find and

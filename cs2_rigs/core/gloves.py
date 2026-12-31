@@ -1507,21 +1507,138 @@ MIN_CUFF_SCALE = 0.74
 MAX_CUFF_SCALE = 1.05  # snug cap so muscular bare cuffs never puff out bloated
 MAX_CUFF_STRETCH = 1.05
 CUFF_CLEARANCE = 0.0012  # metres (~1.2 mm) of snug gap outside the bare wrist's radial contour
-SLEEVE_CUFF_CLEARANCE = 0.0065  # metres (6.5 mm) clearance inside a sleeve's inner radial contour
-SLEEVE_CUFF_MAX_T = 1.090  # covers extended dress-shirt cuffs (e.g. Number K / Sally ~1.08) while staying proximal of hand/knuckles
+SLEEVE_CUFF_CLEARANCE = 0.0075  # metres (7.5 mm) clearance inside a sleeve's true 3D outer wall
+SLEEVE_CUFF_MAX_T = 1.125  # covers extended dress-shirt & SWAT tactical cuffs while protecting knuckles/thumb
 BARE_WRIST_MAX_RADIUS = 0.044  # metres: bare wrist skin threshold (sleeves sit at or above 4.4 cm)
 ARM_WEIGHT_MIN = 0.50  # minimum combined arm/hand bone weight for a body vertex to count as arm geometry
 BARE_ARM_ISLAND_T_MIN = 0.55  # forearm skin tubes extend proximally below t=0.55; watches/bracelets sit above
 SLEEVE_MAX_T_BARE = 1.12  # sleeves extending far past the wrist (e.g. SWAT R t=1.23) are never bare arms
 TUCK_COLLAR_MARGIN_T = 0.006  # axial margin strictly past local per-angle cuff lip
-TUCK_RAMP_SPAN_T = 0.032  # maximum smooth axial ramp width inside the glove interior cavity
-TUCK_WALL_CLEARANCE = 0.0045  # keep interior bare-arm stub at least 4.5 mm inside the fitted glove inner wall
-TUCK_MIN_RADIUS_RATIO = 0.72  # never collapse any tucked interior vertex below 72% of its rest radius
+TUCK_RAMP_SPAN_T = 0.030  # maximum smooth axial ramp width inside the glove interior cavity
+TUCK_WALL_CLEARANCE = 0.0055  # keep interior bare-arm stub at least 5.5 mm inside the exact 3D glove inner wall
+TUCK_MIN_RADIUS_RATIO = 0.65  # never collapse any tucked interior vertex below 65% of its rest radius
 CUFF_INNER_MIN_RADIUS = 0.015  # metres: ignore tiny inner-hand/thumb-loop vertices (e.g. Hand Wraps)
 CUFF_ARM_ORDER = 4  # Fourier harmonics of the smooth wrist contour
 CUFF_SHAPE_ORDER = 4  # Fourier harmonics of the cuff's smooth inner contour
 CUFF_PROFILE_SAMPLES = 360
 CUFF_INNER_SECTORS = 24
+
+
+def triangle_barycentric(p, p0, p1, p2) -> tuple[float, float, float]:
+    """Clamped barycentric coordinates `(b0, b1, b2)` of 3D point `p` projected onto triangle `(p0, p1, p2)`."""
+    a = np.asarray(p0, dtype=np.float64)
+    b = np.asarray(p1, dtype=np.float64)
+    c = np.asarray(p2, dtype=np.float64)
+    q = np.asarray(p, dtype=np.float64)
+    v0 = b - a
+    v1 = c - a
+    v2 = q - a
+    d00 = float(np.dot(v0, v0))
+    d01 = float(np.dot(v0, v1))
+    d11 = float(np.dot(v1, v1))
+    d20 = float(np.dot(v2, v0))
+    d21 = float(np.dot(v2, v1))
+    denom = d00 * d11 - d01 * d01
+    if abs(denom) < 1e-12:
+        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+    w1 = (d11 * d20 - d01 * d21) / denom
+    w2 = (d00 * d21 - d01 * d20) / denom
+    w0 = 1.0 - w1 - w2
+    w0 = max(0.0, w0)
+    w1 = max(0.0, w1)
+    w2 = max(0.0, w2)
+    total = w0 + w1 + w2
+    if total <= 1e-12:
+        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+    return (w0 / total, w1 / total, w2 / total)
+
+
+def interpolate_triangle_weights(
+    w0: dict[str, float],
+    w1: dict[str, float],
+    w2: dict[str, float],
+    bary: tuple[float, float, float],
+    side: str,
+) -> dict[str, float]:
+    """Barycentrically interpolate arm/hand bone weights across a triangle and filter strictly to `side`."""
+    b0, b1, b2 = bary
+    merged: dict[str, float] = {}
+    for w_dict, factor in ((w0, b0), (w1, b1), (w2, b2)):
+        if factor <= 1e-6 or not w_dict:
+            continue
+        for name, val in w_dict.items():
+            merged[name] = merged.get(name, 0.0) + float(val) * factor
+    return filter_cuff_weights(merged, side)
+
+
+def radial_tuck_shift(
+    r_vert: float,
+    r_wall: float,
+    t_vert: float,
+    t_start: float,
+    ramp_span: float,
+    *,
+    clearance: float = TUCK_WALL_CLEARANCE,
+    min_ratio: float = TUCK_MIN_RADIUS_RATIO,
+) -> float:
+    """Compute a strictly-inward (`<= 0`) radial shift in metres for a hidden interior bare-arm vertex."""
+    if t_vert <= t_start or r_vert <= 1e-6 or not math.isfinite(r_wall):
+        return 0.0
+    r_limit = float(r_wall) - float(clearance)
+    if r_vert <= r_limit:
+        return 0.0
+    span = max(1e-4, float(ramp_span))
+    if t_vert >= t_start + span:
+        ramp = 1.0
+    else:
+        u = (t_vert - t_start) / span
+        ramp = u * u * (3.0 - 2.0 * u)
+    r_goal = max(r_vert * float(min_ratio), r_limit)
+    if r_goal >= r_vert:
+        return 0.0
+    return (r_goal - r_vert) * ramp
+
+
+def per_angle_rim_table(
+    t_vals: np.ndarray,
+    u_vals: np.ndarray,
+    v_vals: np.ndarray,
+    *,
+    center: tuple[float, float] = (0.0, 0.0),
+    percentile: float = 5.0,
+    n_sectors: int = CUFF_INNER_SECTORS,
+    min_radius: float = CUFF_INNER_MIN_RADIUS,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Build periodic `(ext_angles, ext_t)` lookup table of a cuff/sleeve boundary around `center`."""
+    t_arr = np.asarray(t_vals, dtype=np.float64)
+    du = np.asarray(u_vals, dtype=np.float64) - float(center[0])
+    dv = np.asarray(v_vals, dtype=np.float64) - float(center[1])
+    r_arr = np.hypot(du, dv)
+    valid = np.isfinite(t_arr) & np.isfinite(r_arr) & (r_arr >= float(min_radius))
+    if int(np.sum(valid)) < 8:
+        return None
+    t_v = t_arr[valid]
+    ang = np.arctan2(dv[valid], du[valid])
+    edges = np.linspace(-math.pi, math.pi, n_sectors + 1)
+    centres = 0.5 * (edges[:-1] + edges[1:])
+    sec = np.clip(np.floor((ang + math.pi) / (2.0 * math.pi) * n_sectors).astype(np.int32), 0, n_sectors - 1)
+    sec_t = np.full(n_sectors, np.nan, dtype=np.float64)
+    for s in range(n_sectors):
+        vals = t_v[sec == s]
+        if len(vals) > 0:
+            sec_t[s] = float(np.percentile(vals, percentile))
+    ok = np.isfinite(sec_t)
+    if int(np.sum(ok)) < 4:
+        return None
+    if not np.all(ok):
+        va = centres[ok]
+        vt = sec_t[ok]
+        ext_a = np.concatenate((va - 2.0 * math.pi, va, va + 2.0 * math.pi))
+        ext_t = np.concatenate((vt, vt, vt))
+        sec_t = np.interp(centres, ext_a, ext_t)
+    ext_centres = np.concatenate((centres - 2.0 * math.pi, centres, centres + 2.0 * math.pi))
+    ext_vals = np.concatenate((sec_t, sec_t, sec_t))
+    return ext_centres, ext_vals
 
 
 def sleeved_cuff_bounds(t_sleeve_end: float) -> tuple[float, float, float, float]:
