@@ -17,12 +17,13 @@ from bpy.app.handlers import persistent
 from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
-from . import clip_browser, importer, mapcrop, mapnav, maps
+from . import clip_browser, importer, mapcrop, mapnav, maps, ui_kit
 from .core import log as log_mod
 from .core import mapradar as mr
+from .core import uitheme as ut
 
 # Pure black, zero-grid preview canvas matching clip/prop/studio popouts.
-STAGE_BG: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
+STAGE_BG: tuple[float, float, float, float] = ut.STAGE_BG
 _RADAR_IMG_PROP = "cs2rig_map_radar_preview"
 _DRAG_THRESHOLD_PX = 8.0
 _RAYCAST_TOP_Z = 500.0
@@ -33,24 +34,18 @@ _RAYCAST_MAX_STEPS = 16
 _RAYCAST_STEP_EPS = 0.02
 _WALKABLE_NORMAL_Z = 0.25
 
-COLORS = dict(clip_browser.COLORS)
-COLORS.update(
-    {
+COLORS = ut.noir_palette(
+    **{
         "stage": STAGE_BG,
-        "btn": (0.18, 0.18, 0.20, 1.0),
-        "btn-hot": (0.26, 0.26, 0.30, 1.0),
-        "btn-active": (0.22, 0.38, 0.66, 1.0),
-        "btn-warn": (0.44, 0.22, 0.18, 1.0),
-        "btn-warn-hot": (0.58, 0.28, 0.22, 1.0),
         "pin-ct": (0.36, 0.64, 0.96, 1.0),
         "pin-t": (0.94, 0.68, 0.24, 1.0),
         "pin-bomb": (0.92, 0.28, 0.24, 1.0),
         "pin-callout": (0.76, 0.78, 0.82, 0.85),
         "marker-cam": (0.28, 0.92, 0.66, 1.0),
         "marker-agent": (0.96, 0.84, 0.28, 1.0),
-        "crop-fill": (0.24, 0.64, 1.0, 0.16),
-        "crop-edge": (0.34, 0.78, 1.0, 0.92),
-        "crosshair": (1.0, 1.0, 1.0, 0.32),
+        "crop-fill": (1.0, 1.0, 1.0, 0.12),
+        "crop-edge": (0.94, 0.96, 1.0, 0.90),
+        "crosshair": (1.0, 1.0, 1.0, 0.30),
     }
 )
 
@@ -388,25 +383,33 @@ def draw_radar(
     scale: float,
     covered: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0),
 ) -> mr.RadarLayout:
-    """Draw the pure-black gridless CS2 Radar Minimap overlay."""
+    """Draw the CS2 Radar Minimap as tightly unified Floating Editorial Noir islands."""
     lay = mr.layout(width, height, scale, has_lower=state.overview.has_lower, covered=covered)
     s = lay.scale
-    ov = state.overview
 
-    # Dim backdrop + elevated panel.
+    # Softly dimmed Blender viewport + 3 tightly spaced floating Noir islands (controls bar | radar stage | status pill).
     p.rect(mr.Rect(0.0, 0.0, width, height), COLORS["shade"])
-    p.rect(
-        mr.Rect(lay.panel.x - 2 * s, lay.panel.y - 4 * s, lay.panel.w + 4 * s, lay.panel.h + 4 * s),
-        (0.0, 0.0, 0.0, 0.42),
-        10 * s,
+
+    top_island = mr.Rect(lay.panel.x, lay.toolbar.y + 3 * s, lay.panel.w, max(32 * s, lay.header.top - (lay.toolbar.y + 3 * s)))
+    ui_kit.draw_island(p, top_island, s)
+    p.rect(mr.Rect(top_island.x + lay.pad, lay.header.y, max(0.0, top_island.w - 2 * lay.pad), max(1.0, round(s))), COLORS["rule"])
+
+    radar_island = mr.Rect(
+        lay.panel.x,
+        lay.footer.top + 5 * s,
+        lay.panel.w,
+        max(40 * s, (lay.toolbar.y - 3 * s) - (lay.footer.top + 5 * s)),
     )
-    p.rect(lay.panel, COLORS["panel"], 8 * s)
+    ui_kit.draw_island(p, radar_island, s)
+
+    ftr_island = mr.Rect(lay.panel.x, lay.footer.y, lay.panel.w, max(22 * s, lay.footer.h - 1 * s))
+    ui_kit.draw_island(p, ftr_island, s, radius=min(ftr_island.h * 0.42, 11 * s))
 
     _draw_header(p, state, lay)
     _draw_toolbar(p, state, lay)
 
     # Pure-black (#000000) gridless radar stage.
-    p.rect(lay.stage, STAGE_BG, 6 * s)
+    ui_kit.draw_stage(p, lay.stage, s)
     p.flush()
 
     tex = state.texture_for_level(state.level)
@@ -434,10 +437,6 @@ def draw_radar(
 
 def _draw_header(p: clip_browser.Painter, state: RadarState, lay: mr.RadarLayout) -> None:
     s, h = lay.scale, lay.header
-    p.rect(h, COLORS["header"], 8 * s)
-    p.rect(mr.Rect(h.x, h.y, h.w, h.h * 0.5), COLORS["header"])
-    p.rect(mr.Rect(h.x, h.y, h.w, max(1.0, round(s))), COLORS["rule"])
-
     x = h.x + lay.pad + 2 * s
     title = f"CS2 Radar · {state.map_name}"
     p.text(x, _baseline(h, lay.title), title, lay.title, COLORS["text"])
@@ -445,48 +444,48 @@ def _draw_header(p: clip_browser.Painter, state: RadarState, lay: mr.RadarLayout
     level_note = "Lower Level" if state.level == mr.LEVEL_LOWER else "Upper Level"
     if state.overview.has_lower:
         p.text(x, _baseline(h, lay.small), level_note, lay.small, COLORS["dim"])
-
-    hot = state.hover[0] == "close"
-    c = lay.close
-    if hot:
-        p.rect(c.inset(5 * s), COLORS["hover"], 4 * s)
-    arm = 5 * s
-    colour = COLORS["text"] if hot else COLORS["dim"]
-    cx, cy = c.x + c.w * 0.5, c.y + c.h * 0.5
-    p.segment((cx - arm, cy - arm), (cx + arm, cy + arm), 1.6 * s, colour)
-    p.segment((cx - arm, cy + arm), (cx + arm, cy - arm), 1.6 * s, colour)
+    ui_kit.draw_close_button(p, lay.close.inset(4 * s), hot=state.hover[0] == "close", scale=s)
 
 
 def _draw_toolbar(p: clip_browser.Painter, state: RadarState, lay: mr.RadarLayout) -> None:
-    s, tb = lay.scale, lay.toolbar
-    p.rect(tb, COLORS["pane"])
-    p.rect(mr.Rect(tb.x, tb.y, tb.w, max(1.0, round(s))), COLORS["rule"])
-
+    s = lay.scale
     labels = dict(mr.MODES)
     for mode_key, rect in lay.mode_buttons:
-        active = state.mode == mode_key
-        hot = state.hover == ("mode", mode_key)
-        bg = COLORS["btn-active"] if active else (COLORS["btn-hot"] if hot else COLORS["btn"])
-        p.rect(rect, bg, 4 * s)
-        lbl = labels[mode_key]
-        tw = p.width(lbl, lay.small)
-        p.text(rect.x + (rect.w - tw) * 0.5, _baseline(rect, lay.small), lbl, lay.small, COLORS["text"])
+        ui_kit.draw_pill(
+            p,
+            rect,
+            labels[mode_key],
+            lay.small,
+            variant="sec",
+            active=state.mode == mode_key,
+            hot=state.hover == ("mode", mode_key),
+            scale=s,
+            radius=6 * s,
+        )
 
     for level_key, rect in lay.level_buttons:
-        active = state.level == level_key
-        hot = state.hover == ("level", level_key)
-        bg = COLORS["btn-active"] if active else (COLORS["btn-hot"] if hot else COLORS["btn"])
-        p.rect(rect, bg, 4 * s)
-        lbl = "Upper" if level_key == mr.LEVEL_UPPER else "Lower"
-        tw = p.width(lbl, lay.small)
-        p.text(rect.x + (rect.w - tw) * 0.5, _baseline(rect, lay.small), lbl, lay.small, COLORS["text"])
+        ui_kit.draw_pill(
+            p,
+            rect,
+            "Upper" if level_key == mr.LEVEL_UPPER else "Lower",
+            lay.small,
+            variant="sec",
+            active=state.level == level_key,
+            hot=state.hover == ("level", level_key),
+            scale=s,
+            radius=6 * s,
+        )
 
-    hot_reset = state.hover[0] == "reset_crop"
-    rb = lay.reset_crop_btn
-    p.rect(rb, COLORS["btn-warn-hot"] if hot_reset else COLORS["btn-warn"], 4 * s)
-    lbl = "Reset Crop"
-    tw = p.width(lbl, lay.small)
-    p.text(rb.x + (rb.w - tw) * 0.5, _baseline(rb, lay.small), lbl, lay.small, COLORS["text"])
+    ui_kit.draw_pill(
+        p,
+        lay.reset_crop_btn,
+        "Reset Crop",
+        lay.small,
+        variant="warn",
+        hot=state.hover[0] == "reset_crop",
+        scale=s,
+        radius=6 * s,
+    )
 
 
 def _draw_crop_overlay(
@@ -634,9 +633,6 @@ def _draw_footer(
     lay: mr.RadarLayout,
 ) -> None:
     s, f = lay.scale, lay.footer
-    p.rect(f, COLORS["header"], 8 * s)
-    p.rect(mr.Rect(f.x, f.y + f.h * 0.5, f.w, f.h * 0.5), COLORS["header"])
-    p.rect(mr.Rect(f.x, f.top - max(1.0, round(s)), f.w, max(1.0, round(s))), COLORS["rule"])
 
     left_text = state.message
     if state.hover_uv is not None and state.hover[0] == "radar":

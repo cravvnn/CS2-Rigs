@@ -20,15 +20,16 @@ import gpu
 from bpy.app.handlers import persistent
 from gpu_extras.batch import batch_for_shader
 
-from . import clip_browser, econ_icons, maps as maps_rt, session
+from . import clip_browser, econ_icons, maps as maps_rt, session, ui_kit
 from .core import catalog as catalog_mod
 from .core import log as log_mod
 from .core import mapbrowse as mb
 from .core import maplib
+from .core import uitheme as ut
 from .core import vpk as vpk_mod
 
 # Pure black, zero-grid preview canvas.
-STAGE_BG: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
+STAGE_BG: tuple[float, float, float, float] = ut.STAGE_BG
 _SHOT_IMG_PROP = "cs2rig_map_browser_shot"
 _DOUBLE_CLICK_SEC = 0.38
 _SHOT_CACHE_MAX = 64
@@ -37,75 +38,25 @@ _TIMER_INTERVAL = 0.15
 
 
 def _rgba(hex_code: str, alpha: float = 1.0) -> tuple[float, float, float, float]:
-    h = hex_code.lstrip("#")
-    return (int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0, alpha)
+    return ut.hex_rgba(hex_code, alpha)
 
 
-COLORS = dict(clip_browser.COLORS)
-COLORS.update(
-    {
-        "shade": (0.0, 0.0, 0.0, 0.45),
-        "panel": _rgba("2b2b2b"),
-        "pane": _rgba("232323"),
-        "panel-border": _rgba("3f4147"),
-        "pane-border": _rgba("35373c"),
-        "field-border": _rgba("3d3f46"),
-        "selected": _rgba("334d80"),
+COLORS = ut.noir_palette(
+    **{
         "stage": STAGE_BG,
-        "stage-border": _rgba("34363c"),
         "card-well": STAGE_BG,
-        "card-bg": _rgba("2a2b2f"),
-        "card-border": _rgba("3a3c42"),
-        "card-hover": _rgba("32343a"),
-        "card-hover-border": _rgba("4c505a"),
-        "card-sel": _rgba("2b3a55"),
-        "card-sel-border": _rgba("5c84c8"),
-        "btn": _rgba("334d80"),
-        "btn-hot": _rgba("40609e"),
-        "btn-border": _rgba("4c70b4"),
-        "btn-sec": _rgba("2e3035"),
-        "btn-sec-border": _rgba("41444c"),
-        "btn-sec-hot": _rgba("393c42"),
-        "toggle-on": _rgba("334d80"),
-        "toggle-off": _rgba("1e1f23"),
         "badge-active": (0.36, 0.72, 0.94, 1.0),
         "badge-defusal": (0.50, 0.74, 0.56, 1.0),
         "badge-arms": (0.87, 0.62, 0.26, 1.0),
         "badge-vanity": (0.76, 0.54, 0.90, 1.0),
         "badge-workshop": (0.92, 0.74, 0.28, 1.0),
-        "badge-built": (0.34, 0.78, 0.52, 1.0),
+        "badge-built": (0.38, 0.84, 0.58, 1.0),
     }
 )
 
 
 def _baseline(r: mb.Rect, size: float) -> float:
     return r.y + (r.h - size * 0.72) / 2
-
-
-def _draw_bordered_rect(
-    p: clip_browser.Painter,
-    r: mb.Rect,
-    fill,
-    border,
-    radius: float,
-    thickness: float = 1.0,
-) -> None:
-    if r.w <= 0 or r.h <= 0:
-        return
-    t = max(1.0, thickness)
-    p.rect(r, border, radius)
-    p.rect(r.inset(t), fill, max(0.0, radius - t))
-
-
-def _draw_soft_shadow(p: clip_browser.Painter, r: mb.Rect, s: float, radius: float) -> None:
-    for spread, dy, alpha in ((10.0, 4.0, 0.06), (5.0, 2.0, 0.10), (2.0, 1.0, 0.14)):
-        sp = spread * s
-        oy = dy * s
-        p.rect(
-            mb.Rect(r.x - sp, r.y - sp - oy, r.w + 2.0 * sp, r.h + 2.0 * sp),
-            (0.0, 0.0, 0.0, alpha),
-            radius + sp * 0.5,
-        )
 
 
 def _draw_shot_fitted(r: mb.Rect, texture, *, pad: float = 0.0) -> None:
@@ -399,12 +350,29 @@ def draw_browser(
     now: float,
     covered: tuple[float, float, float, float] = (0, 0, 0, 0),
 ) -> mb.MapLayout:
-    """Draw the Visual 3D Map Browser into `(width, height)`."""
+    """Draw the Visual 3D Map Browser as tightly unified Floating Editorial Noir islands."""
     lay = mb.compute_layout(width, height, scale, covered)
     s = lay.scale
     p.rect(mb.Rect(0, 0, width, height), COLORS["shade"])
-    _draw_soft_shadow(p, lay.panel, s, 10 * s)
-    _draw_bordered_rect(p, lay.panel, COLORS["panel"], COLORS["panel-border"], 9 * s, max(1.0, round(s)))
+
+    gap = min(round(ut.ISLAND_GAP * s), max(4 * s, lay.inspector.x - lay.grid.right))
+    hdr_r = mb.Rect(lay.panel.x, lay.header.y + 4 * s, lay.panel.w, max(24 * s, lay.header.h - 2 * s))
+    ui_kit.draw_island(p, hdr_r, s, radius=min(hdr_r.h * 0.36, 12 * s))
+
+    pad_v = round(5 * s)
+    mid_y = lay.inspector.y - pad_v
+    mid_h = lay.inspector.h + 2 * pad_v
+    gallery_r = mb.Rect(
+        lay.panel.x,
+        mid_y,
+        max(40 * s, lay.inspector.x - lay.panel.x - gap),
+        mid_h,
+    )
+    ui_kit.draw_island(p, gallery_r, s)
+    div_x = lay.rail.right + (lay.grid.x - lay.rail.right) * 0.5
+    p.rect(mb.Rect(div_x, gallery_r.y + 10 * s, max(1.0, round(s)), max(0.0, gallery_r.h - 20 * s)), COLORS["rule"])
+
+    ui_kit.draw_island(p, mb.Rect(lay.inspector.x, mid_y, lay.inspector.w, mid_h), s)
 
     _draw_header(p, b, lay, now)
     _draw_rail(p, b, lay)
@@ -419,16 +387,6 @@ def draw_browser(
 
 def _draw_header(p: clip_browser.Painter, b: MapBrowser, lay: mb.MapLayout, now: float) -> None:
     s, h = lay.scale, lay.header
-    inner_h = mb.Rect(
-        h.x + max(1.0, round(s)),
-        h.y,
-        max(0.0, h.w - 2 * max(1.0, round(s))),
-        max(0.0, h.h - max(1.0, round(s))),
-    )
-    p.rect(inner_h, COLORS["header"], 8 * s)
-    p.rect(mb.Rect(inner_h.x, inner_h.y, inner_h.w, inner_h.h / 2), COLORS["header"])
-    p.rect(mb.Rect(inner_h.x, h.y, inner_h.w, max(1, round(s))), COLORS["rule"])
-
     x = h.x + lay.pad + 4 * s
     title = "CS2 Maps"
     p.text(x, _baseline(h, lay.title), title, lay.title, COLORS["text"])
@@ -438,63 +396,46 @@ def _draw_header(p: clip_browser.Painter, b: MapBrowser, lay: mb.MapLayout, now:
     summary = f"{total:,} maps" + (f" · {built_n} built" if built_n else "")
     p.text(x, _baseline(h, lay.small), summary, lay.small, COLORS["dim"])
 
-    # Search box inside top header bar.
-    sr = lay.search
-    _draw_bordered_rect(p, sr, COLORS["field"], COLORS["field-border"], 5 * s, max(1.0, round(s)))
-    cx, cy = sr.x + 12 * s, sr.y + sr.h / 2 + 1 * s
-    p.ring(cx, cy, 4.0 * s, 1.3 * s, COLORS["dim"])
-    p.segment((cx + 3.0 * s, cy - 3.0 * s), (cx + 6.0 * s, cy - 6.0 * s), 1.5 * s, COLORS["dim"])
-    sx = sr.x + 24 * s
-    room = max(10.0, sr.right - 8 * s - sx)
-    if b.query:
-        shown = p.fit(b.query, lay.small, room)
-        p.text(sx, _baseline(sr, lay.small), shown, lay.small, COLORS["text"])
-        sx += p.width(shown, lay.small) + 1 * s
-    else:
-        p.text(sx, _baseline(sr, lay.small), p.fit("Search CS2 & Workshop maps...", lay.small, room), lay.small, COLORS["faint"])
-    if now % 1.0 < 0.6:
-        p.rect(mb.Rect(sx, sr.y + 5 * s, max(1, round(1.2 * s)), sr.h - 10 * s), COLORS["ct"])
-
-    # Close button.
-    hot = b.hover[0] == "close"
-    c = lay.close
-    if hot:
-        _draw_bordered_rect(p, c.inset(5 * s), COLORS["hover"], COLORS["card-hover-border"], 4 * s, max(1.0, round(s)))
-    arm = 5 * s
-    colour = COLORS["text"] if hot else COLORS["dim"]
-    ccx, ccy = c.x + c.w / 2, c.y + c.h / 2
-    p.segment((ccx - arm, ccy - arm), (ccx + arm, ccy + arm), 1.6 * s, colour)
-    p.segment((ccx - arm, ccy + arm), (ccx + arm, ccy - arm), 1.6 * s, colour)
+    search_active = bool(b.query or b.hover[0] == "search")
+    ui_kit.draw_search_field(
+        p,
+        lay.search,
+        b.query,
+        "Search CS2 & Workshop maps...",
+        lay.small,
+        focused=search_active,
+        caret_visible=search_active and (now % 1.0 < 0.6),
+        scale=s,
+    )
+    ui_kit.draw_close_button(p, lay.close.inset(4 * s), hot=b.hover[0] == "close", scale=s)
 
 
 def _draw_rail(p: clip_browser.Painter, b: MapBrowser, lay: mb.MapLayout) -> None:
     s, view = lay.scale, lay.rail
-    _draw_bordered_rect(p, view, COLORS["pane"], COLORS["pane-border"], 6 * s, max(1.0, round(s)))
-    with p.clipped(view.inset(max(1.0, round(s)))):
+    with p.clipped(view):
         for idx, node in enumerate(b.categories):
             r = mb.rail_row_rect(view, lay.row, b.rail_scroll, idx)
             if r.top < view.y or r.y > view.top:
                 continue
             active = node.key == b.category
             if active:
-                p.rect(r.inset(3 * s, 1.5 * s), COLORS["selected"], 4 * s)
-                p.rect(mb.Rect(r.x + 3 * s, r.y + 5 * s, 2.5 * s, r.h - 10 * s), COLORS["ct"], 1.2 * s)
+                p.rect(r.inset(2 * s, 1.5 * s), COLORS["selected"], 7 * s)
             elif b.hover == ("rail", idx):
-                p.rect(r.inset(3 * s, 1.5 * s), COLORS["hover"], 4 * s)
+                p.rect(r.inset(2 * s, 1.5 * s), COLORS["hover"], 7 * s)
             count = b.counts.get(node.key, 0)
-            num = f"{count:,}"
-            num_w = p.width(num, lay.small)
-            num_col = COLORS["text"] if active else (COLORS["dim"] if count else COLORS["faint"])
-            p.text(r.right - 10 * s - num_w, _baseline(r, lay.small), num, lay.small, num_col)
-            tx = r.x + 12 * s
-            room = max(12.0, r.right - 14 * s - num_w - tx)
-            p.text(
-                tx,
-                _baseline(r, lay.text),
-                p.fit(node.label, lay.text, room),
-                lay.text,
-                COLORS["text"] if active or count else COLORS["dim"],
+            pill_left = ui_kit.draw_count_pill(
+                p,
+                r.right - 8 * s,
+                r.y + r.h * 0.5,
+                f"{count:,}",
+                max(8, round(lay.small * 0.90)),
+                active=active,
+                scale=s,
             )
+            tx = r.x + 10 * s
+            room = max(12.0, pill_left - 8 * s - tx)
+            txt_col = COLORS["selected-text"] if active else (COLORS["text"] if count else COLORS["dim"])
+            p.text(tx, _baseline(r, lay.text), p.fit(node.label, lay.text, room), lay.text, txt_col)
     _draw_scrollbar(p, b, lay, "rail", view, len(b.categories) * lay.row, b.rail_scroll)
 
 
@@ -510,68 +451,33 @@ def _draw_scrollbar(
     bar = mb.thumb(view, total_h, scroll, lay.scale)
     if bar is None:
         return
-    s = lay.scale
     hot = b.hover[0] == f"{name}_bar" or (b.dragging is not None and b.dragging[0] == name)
-    w = (6 if hot else 4) * s
-    p.rect(mb.Rect(view.right - w - 2 * s, bar.y, w, bar.h), COLORS["bar-hot" if hot else "bar"], w / 2)
-
-
-def _draw_button(
-    p: clip_browser.Painter,
-    r: mb.Rect,
-    label: str,
-    lay: mb.MapLayout,
-    *,
-    bg,
-    border=None,
-    text_color=None,
-    size: float | None = None,
-) -> None:
-    s = lay.scale
-    sz = lay.small if size is None else size
-    if border is not None:
-        _draw_bordered_rect(p, r, bg, border, 5 * s, max(1.0, round(s)))
-    else:
-        p.rect(r, bg, 5 * s)
-    fitted = p.fit(label, sz, max(10.0, r.w - 8 * s))
-    tw = p.width(fitted, sz)
-    p.text(r.x + (r.w - tw) * 0.5, _baseline(r, sz), fitted, sz, text_color or COLORS["text"])
+    ui_kit.draw_scrollbar(p, mb.Rect(view.right - 8 * lay.scale, view.y, 8 * lay.scale, view.h), bar, hot=hot, scale=lay.scale)
 
 
 def _draw_toggle(p: clip_browser.Painter, r: mb.Rect, label: str, active: bool, hot: bool, lay: mb.MapLayout) -> None:
-    s = lay.scale
-    _draw_bordered_rect(
+    ui_kit.draw_pill(
         p,
         r,
-        COLORS["hover"] if hot else COLORS["field"],
-        COLORS["card-hover-border"] if hot else COLORS["field-border"],
-        4 * s,
-        max(1.0, round(s)),
-    )
-    box_s = round(12 * s)
-    box = mb.Rect(r.x + 6 * s, r.y + (r.h - box_s) / 2, box_s, box_s)
-    p.rect(box, COLORS["toggle-on"] if active else COLORS["toggle-off"], 2.5 * s)
-    if active:
-        p.segment((box.x + 2.5 * s, box.y + box.h * 0.48), (box.x + box.w * 0.44, box.y + 2.5 * s), 1.6 * s, COLORS["text"])
-        p.segment((box.x + box.w * 0.44, box.y + 2.5 * s), (box.right - 2.2 * s, box.top - 2.5 * s), 1.6 * s, COLORS["text"])
-    tx = box.right + 6 * s
-    p.text(
-        tx,
-        _baseline(r, lay.small),
-        p.fit(label, lay.small, max(10.0, r.right - tx - 4 * s)),
+        label,
         lay.small,
-        COLORS["text"] if active else COLORS["dim"],
+        variant="chip",
+        active=active,
+        hot=hot,
+        scale=lay.scale,
+        radius=min(r.h * 0.5, 7 * lay.scale),
     )
 
 
 def _draw_grid(p: clip_browser.Painter, b: MapBrowser, lay: mb.MapLayout) -> None:
     s, view = lay.scale, lay.grid
-    _draw_bordered_rect(p, view, COLORS["pane"], COLORS["pane-border"], 6 * s, max(1.0, round(s)))
     count = len(b.visible)
     total_h = mb.grid_total_height(lay, count)
     shot_draws: list[tuple[mb.Rect, Any]] = []
+    built_wells: list[mb.Rect] = []
+    card_rad = ut.CARD_RADIUS * s
 
-    with p.clipped(view.inset(max(1.0, round(s)))):
+    with p.clipped(view):
         if count == 0:
             msg = f"No maps match '{b.query}'" if b.query else "No maps in this category"
             p.text(view.x + 14 * s, view.top - 30 * s, p.fit(msg, lay.text, view.w - 28 * s), lay.text, COLORS["dim"])
@@ -591,20 +497,16 @@ def _draw_grid(p: clip_browser.Painter, b: MapBrowser, lay: mb.MapLayout) -> Non
                 selected = idx == b.focus
                 hovered = b.hover == ("card", idx)
                 if selected:
-                    bg, border, bw = COLORS["card-sel"], COLORS["card-sel-border"], max(1.5, round(1.5 * s))
+                    ui_kit.draw_bordered_rect(p, card, COLORS["card-sel"], COLORS["card-sel-border"], card_rad, max(1.5, round(1.5 * s)))
                 elif hovered:
-                    bg, border, bw = COLORS["card-hover"], COLORS["card-hover-border"], max(1.0, round(s))
+                    ui_kit.draw_bordered_rect(p, card, COLORS["card-hover"], COLORS["card-hover-border"], card_rad, max(1.0, round(s)))
                 else:
-                    bg, border, bw = COLORS["card-bg"], COLORS["card-border"], max(1.0, round(s))
-                _draw_bordered_rect(p, card, bg, border, 6 * s, bw)
+                    p.rect(card, COLORS["card-bg"], card_rad)
 
-                # Pure-black (#000000) 16:9 screenshot well.
-                label_h = round(38 * s)
-                well = mb.Rect(card.x + 4 * s, card.y + label_h, card.w - 8 * s, max(1.0, card.h - label_h - 4 * s))
-                p.rect(well, STAGE_BG, 4 * s)
-
-                cat_col = _category_color(item.category)
-                p.rect(mb.Rect(card.x + 5 * s, card.y + label_h - 2 * s, card.w - 10 * s, 2.0 * s), cat_col, 1.0 * s)
+                # Pure-black (#000000) 16:9 screenshot well cleanly inset inside the borderless card.
+                label_h = round(40 * s)
+                well = mb.Rect(card.x + 5 * s, card.y + label_h, card.w - 10 * s, max(1.0, card.h - label_h - 5 * s))
+                p.rect(well, STAGE_BG, 6 * s)
 
                 vtex = item.primary_screenshot
                 tex = b.screenshot_texture(vtex, priority=True) if vtex else None
@@ -622,41 +524,31 @@ def _draw_grid(p: clip_browser.Painter, b: MapBrowser, lay: mb.MapLayout) -> Non
                         COLORS["faint"],
                     )
 
-                # Built status pill on top-right of card well.
                 if item.built:
-                    pill_txt = "BUILT"
-                    pw = p.width(pill_txt, round(lay.small * 0.85)) + 10 * s
-                    ph = round(15 * s)
-                    pr = mb.Rect(well.right - pw - 5 * s, well.top - ph - 5 * s, pw, ph)
-                    p.rect(pr, (0.08, 0.14, 0.10, 0.85), 3 * s)
-                    p.text(pr.x + 5 * s, _baseline(pr, round(lay.small * 0.85)), pill_txt, round(lay.small * 0.85), COLORS["badge-built"])
+                    built_wells.append(well)
 
-                # Card title & internal map name.
+                # Editorial card footer: crisp title + colored category dot & map ID.
+                cat_col = _category_color(item.category)
                 p.text(
-                    card.x + 8 * s,
-                    card.y + 19 * s,
-                    p.fit(item.label, lay.text, card.w - 16 * s),
+                    card.x + 10 * s,
+                    card.y + 21 * s,
+                    p.fit(item.label, lay.text, card.w - 20 * s),
                     lay.text,
                     COLORS["text"],
                 )
+                sub_sz = round(lay.small * 0.9)
                 sub_right = f"{len(item.screenshots)} shots" if len(item.screenshots) > 1 else item.source
-                sr_w = p.width(sub_right, round(lay.small * 0.9))
+                sr_w = p.width(sub_right, sub_sz)
+                p.text(card.right - 10 * s - sr_w, card.y + 6 * s, sub_right, sub_sz, COLORS["faint"])
+                ui_kit.draw_dot(p, card.x + 13 * s, card.y + 9.5 * s, cat_col, s, 2.8)
                 p.text(
-                    card.right - 8 * s - sr_w,
-                    card.y + 5 * s,
-                    sub_right,
-                    round(lay.small * 0.9),
-                    COLORS["faint"],
-                )
-                p.text(
-                    card.x + 8 * s,
-                    card.y + 5 * s,
-                    p.fit(item.name, round(lay.small * 0.9), max(20.0, card.w - 20 * s - sr_w)),
-                    round(lay.small * 0.9),
+                    card.x + 20 * s,
+                    card.y + 6 * s,
+                    p.fit(item.name, sub_sz, max(16.0, card.w - 34 * s - sr_w)),
+                    sub_sz,
                     COLORS["dim"],
                 )
 
-            # Prefetch next cards below the fold.
             if b.worker is not None:
                 pf_end = min(count, end_idx + _PREFETCH_CARDS)
                 for idx in range(end_idx, pf_end):
@@ -669,20 +561,32 @@ def _draw_grid(p: clip_browser.Painter, b: MapBrowser, lay: mb.MapLayout) -> Non
             for box, tex in shot_draws:
                 _draw_shot_fitted(box, tex, pad=0.0)
 
+        # Draw crisp emerald `● Built` pills ON TOP of the 16:9 screenshots.
+        if built_wells:
+            pill_txt = "Built"
+            psz = max(8, round(lay.small * 0.85))
+            pw = p.width(pill_txt, psz) + 18 * s
+            ph = round(16 * s)
+            for well in built_wells:
+                pr = mb.Rect(well.x + 6 * s, well.top - ph - 6 * s, pw, ph)
+                ui_kit.draw_bordered_rect(p, pr, COLORS["equipped-bg"], COLORS["equipped-border"], ph * 0.5, max(1.0, round(s)))
+                ui_kit.draw_dot(p, pr.x + 6.5 * s, pr.y + ph * 0.5, COLORS["live-dot"], s, 2.3)
+                p.text(pr.x + 12 * s, _baseline(pr, psz), pill_txt, psz, COLORS["equipped-text"])
+            p.flush()
+
     _draw_scrollbar(p, b, lay, "grid", view, total_h, b.grid_scroll)
 
 
 def _draw_inspector(p: clip_browser.Painter, b: MapBrowser, lay: mb.MapLayout) -> None:
-    s, pane, stage, meta = lay.scale, lay.inspector, lay.stage, lay.meta
-    _draw_bordered_rect(p, pane, COLORS["pane"], COLORS["pane-border"], 6 * s, max(1.0, round(s)))
+    s, stage, meta = lay.scale, lay.stage, lay.meta
 
     item = b.shown
     if item is None:
-        _draw_bordered_rect(p, stage, STAGE_BG, COLORS["stage-border"], 6 * s, max(1.0, round(s)))
+        ui_kit.draw_stage(p, stage, s)
         msg = "Select a CS2 map to preview"
         p.text(stage.x + (stage.w - p.width(msg, lay.text)) * 0.5, _baseline(stage, lay.text), msg, lay.text, COLORS["dim"])
     else:
-        _draw_bordered_rect(p, stage, STAGE_BG, COLORS["stage-border"], 6 * s, max(1.0, round(s)))
+        ui_kit.draw_stage(p, stage, s)
         vtex = b.current_screenshot_vtex()
         tex = b.screenshot_texture(vtex, priority=True) if vtex else None
         if tex is not None:
@@ -698,42 +602,21 @@ def _draw_inspector(p: clip_browser.Painter, b: MapBrowser, lay: mb.MapLayout) -
             sw = p.width(status, lay.small)
             p.text(stage.x + (stage.w - sw) * 0.5, _baseline(stage, lay.small), status, lay.small, COLORS["dim"])
 
-        # Angle cycler row when multiple screenshots exist.
         n_shots = len(item.screenshots)
         if n_shots > 1:
-            _draw_button(
-                p,
-                lay.prev_angle_btn,
-                "< Prev",
-                lay,
-                bg=COLORS["btn-sec-hot"] if b.hover[0] == "prev_angle" else COLORS["btn-sec"],
-                border=COLORS["card-hover-border"] if b.hover[0] == "prev_angle" else COLORS["btn-sec-border"],
-            )
+            ui_kit.draw_pill(p, lay.prev_angle_btn, "< Prev", lay.small, variant="sec", hot=b.hover[0] == "prev_angle", scale=s, radius=6 * s)
             angle_txt = f"Angle {(b.angle_index % n_shots) + 1} / {n_shots}"
             aw = p.width(angle_txt, lay.small)
-            p.text(
-                lay.angle_label.x + (lay.angle_label.w - aw) * 0.5,
-                _baseline(lay.angle_label, lay.small),
-                angle_txt,
-                lay.small,
-                COLORS["dim"],
-            )
-            _draw_button(
-                p,
-                lay.next_angle_btn,
-                "Next >",
-                lay,
-                bg=COLORS["btn-sec-hot"] if b.hover[0] == "next_angle" else COLORS["btn-sec"],
-                border=COLORS["card-hover-border"] if b.hover[0] == "next_angle" else COLORS["btn-sec-border"],
-            )
+            p.text(lay.angle_label.x + (lay.angle_label.w - aw) * 0.5, _baseline(lay.angle_label, lay.small), angle_txt, lay.small, COLORS["dim"])
+            ui_kit.draw_pill(p, lay.next_angle_btn, "Next >", lay.small, variant="sec", hot=b.hover[0] == "next_angle", scale=s, radius=6 * s)
 
-        # Metadata text block below angle cycler.
         y = meta.top - lay.title
-        p.text(meta.x, y, p.fit(item.label, lay.title, meta.w), lay.title, COLORS["text"])
-        y -= 18 * s
+        p.text(meta.x, y, p.fit(item.label, lay.title + 1 * s, meta.w), lay.title + 1 * s, COLORS["text"])
+        y -= 19 * s
         cat_col = _category_color(item.category)
         src_label = "Steam Workshop" if item.source == "workshop" else "Official CS2"
-        p.text(meta.x, y, p.fit(f"{item.category_label} · {src_label}", lay.small, meta.w), lay.small, cat_col)
+        ui_kit.draw_dot(p, meta.x + 3.5 * s, y + lay.small * 0.38, cat_col, s, 3.0)
+        p.text(meta.x + 11 * s, y, p.fit(f"{item.category_label} · {src_label}", lay.small, max(12.0, meta.w - 11 * s)), lay.small, COLORS["dim"])
         y -= 17 * s
         p.text(meta.x, y, p.fit(f"Map ID: {item.name}", lay.small, meta.w), lay.small, COLORS["dim"])
         y -= 17 * s
@@ -745,42 +628,23 @@ def _draw_inspector(p: clip_browser.Painter, b: MapBrowser, lay: mb.MapLayout) -
             status_col = COLORS["faint"]
         p.text(meta.x, y, p.fit(status_line, lay.small, meta.w), lay.small, status_col)
 
-    # Toggles row: Link & Map Sky & Lights.
     _draw_toggle(p, lay.link_toggle, "Link", b.link_map, b.hover[0] == "link_toggle", lay)
     _draw_toggle(p, lay.sky_toggle, "Map Sky & Lights", b.map_sky, b.hover[0] == "sky_toggle", lay)
 
-    # Action buttons: Env Only & Add Map.
     if item is not None:
-        _draw_button(
-            p,
-            lay.env_btn,
-            "Env Only",
-            lay,
-            bg=COLORS["btn-sec-hot"] if b.hover[0] == "env_btn" else COLORS["btn-sec"],
-            border=COLORS["card-hover-border"] if b.hover[0] == "env_btn" else COLORS["btn-sec-border"],
-            size=lay.text,
-        )
-        _draw_button(
-            p,
-            lay.add_btn,
-            "Add Map",
-            lay,
-            bg=COLORS["btn-hot"] if b.hover[0] == "add_btn" else COLORS["btn"],
-            border=COLORS["btn-border"],
-            size=lay.text,
-        )
+        ui_kit.draw_pill(p, lay.env_btn, "Env Only", lay.text, variant="sec", hot=b.hover[0] == "env_btn", scale=s, radius=8 * s)
+        ui_kit.draw_pill(p, lay.add_btn, "Add Map", lay.text, variant="primary", hot=b.hover[0] == "add_btn", scale=s, radius=8 * s)
 
 
 def _draw_footer(p: clip_browser.Painter, b: MapBrowser, lay: mb.MapLayout) -> None:
     s, f = lay.scale, lay.footer
-    p.rect(mb.Rect(f.x + lay.pad, f.top - 1, f.w - 2 * lay.pad, max(1, round(s))), COLORS["rule"])
     if b.message:
-        p.text(f.x + lay.pad + 4 * s, _baseline(f, lay.small), p.fit(b.message, lay.small, f.w * 0.58), lay.small, COLORS["warn"])
+        p.text(f.x + 6 * s, _baseline(f, lay.small), p.fit(b.message, lay.small, f.w * 0.58), lay.small, COLORS["warn"])
     else:
         hint = "Double-click a map or press Enter to Add Map · [ / ] cycles 1080p angles"
-        p.text(f.x + lay.pad + 4 * s, _baseline(f, lay.small), p.fit(hint, lay.small, f.w * 0.58), lay.small, COLORS["dim"])
+        p.text(f.x + 6 * s, _baseline(f, lay.small), p.fit(hint, lay.small, f.w * 0.58), lay.small, COLORS["hint"])
     keys = "Arrows · [ / ] · Enter · Esc"
-    p.text(f.right - lay.pad - 4 * s - p.width(keys, lay.small), _baseline(f, lay.small), keys, lay.small, COLORS["faint"])
+    p.text(f.right - 6 * s - p.width(keys, lay.small), _baseline(f, lay.small), keys, lay.small, COLORS["hint"])
 
 
 # --------------------------------------------------------------------------- #

@@ -217,19 +217,24 @@ def test_compute_layout_geometry_invariants(w: float, h: float, scale: float, co
     assert lay.search.right <= lay.header_copy_btn.x + 1.0
     assert lay.header_copy_btn.right <= lay.header_paste_btn.x + 1.0
     assert lay.header_paste_btn.right <= lay.close.x + 1.0
-    # Columns do not overlap horizontally.
+    # Floating 4-island geometry: tightly unified gap between header, gallery, inspector, and bottom dock.
+    assert lay.gallery.right <= lay.inspector.x + 1.0
+    assert abs((lay.inspector.x - lay.gallery.right) - lay.gap) <= 1.0
+    assert abs((lay.header.y - lay.gallery.top) - lay.gap) <= 1.0
+    assert abs((lay.gallery.y - lay.dock.top) - lay.gap) <= 1.0
     assert lay.rail.right <= lay.center.x + 1.0
-    assert lay.center.right <= lay.inspector.x + 1.0
-    # Inspector stage, preview mode toggles, sliders, buttons, and 7-slot dock stay inside inspector without overlap.
+    assert lay.center.right <= lay.gallery.right + 1.0
+    # Inspector stage, preview mode toggles, sliders, and action buttons stay inside inspector without overlap.
     assert lay.stage.h > 0 and lay.stage.w > 0
     assert lay.stage.contains(lay.preview_3d_btn.x + 1, lay.preview_3d_btn.y + 1)
     assert lay.stage.contains(lay.preview_icon_btn.x + 1, lay.preview_icon_btn.y + 1)
     assert lay.preview_3d_btn.right <= lay.preview_icon_btn.x + 1.0
-    assert lay.dock.y >= lay.inspector.y
     assert len(lay.dock_slots) == 7
-    assert lay.primary_btn.y >= lay.dock.top
+    assert lay.primary_btn.y >= lay.inspector.y
     assert lay.wear_slider.top <= lay.meta.y + 20 * lay.scale
     assert lay.grid_cols >= 2
+    # Clicking inside the tight gap between gallery and inspector stays inside the hull (no accidental dismiss).
+    assert ab.hit_test(lay, lay.gallery.right + lay.gap * 0.5, lay.gallery.y + lay.gallery.h * 0.5) == ("panel", -1)
 
 
 def test_hit_test_tabs_loadout_board_grid_and_inspector():
@@ -348,6 +353,8 @@ def test_item_badges_equipped_matching_and_dock_labels():
     )
     assert ab.item_badge(agent_it) == "CT"
     assert ab.item_badge(skin_it) == "COVERT"
+    assert ab.split_card_title("AK-47 | Bloodsport") == ("AK-47", "Bloodsport")
+    assert ab.split_card_title("Sir Bloody Darryl", "T") == ("T", "Sir Bloody Darryl")
     assert ab.item_badge(glove_it) == "GLOVES"
     assert ab.is_item_equipped(agent_it, slots)
     assert ab.is_item_equipped(skin_it, slots)

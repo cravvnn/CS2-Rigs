@@ -12,6 +12,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import uitheme as ut
+
 # --------------------------------------------------------------------------- #
 # Tabs & Categories
 # --------------------------------------------------------------------------- #
@@ -88,6 +90,17 @@ _WEAPON_CAT_BADGES: dict[str, str] = {
     "knives": "KNIFE",
     "gear": "GEAR",
 }
+
+
+def split_card_title(title: str, fallback_eyebrow: str = "") -> tuple[str, str]:
+    """Split `'AK-47 | Bloodsport'` into `('AK-47', 'Bloodsport')` for editorial card typography."""
+    text = str(title or "").strip()
+    if " | " in text:
+        head, tail = text.split(" | ", 1)
+        head, tail = head.strip(), tail.strip()
+        if head and tail:
+            return (head, tail)
+    return (str(fallback_eyebrow or "").strip(), text)
 
 
 def item_badge(item: AssetItem) -> str:
@@ -1161,6 +1174,7 @@ class AssetLayout:
     header_copy_btn: Rect
     header_paste_btn: Rect
     close: Rect
+    gallery: Rect  # floating left-center island wrapping rail + center
     rail: Rect
     center: Rect
     toolbar: Rect
@@ -1175,7 +1189,7 @@ class AssetLayout:
     card_w: float
     card_h: float
     card_gap: float
-    inspector: Rect
+    inspector: Rect  # floating right Live 3D Loadout inspector island
     stage: Rect  # pure-black (#000000), zero-grid live 3D / icon preview stage
     preview_3d_btn: Rect
     preview_icon_btn: Rect
@@ -1185,11 +1199,12 @@ class AssetLayout:
     gen_btn: Rect
     secondary_btn: Rect
     primary_btn: Rect
-    dock: Rect  # always-visible compact 7-slot loadout dock in right pane
+    dock: Rect  # centered floating 7-slot loadout dock anchored tightly below main islands
     dock_slots: tuple[Rect, ...]
     footer: Rect
     row: float
     pad: float
+    gap: float
     text: float
     small: float
     title: float
@@ -1201,17 +1216,18 @@ def compute_layout(
     scale: float = 1.0,
     covered: tuple[float, float, float, float] = (0, 0, 0, 0),
 ) -> AssetLayout:
-    """Compute the pure-black Asset Showcase & Live 3D Loadout Browser layout, dodging Region Overlap."""
+    """Compute the tightly unified 4-island Floating Editorial Noir Asset & Loadout Browser layout."""
     s = max(0.5, float(scale))
-    pad = round(10 * s)
+    pad = round(12 * s)
+    gap = round(ut.ISLAND_GAP * s)  # tight cohesive 10px island gutter
     margin = round(18 * s)
     left, bottom, right, top = covered
     if width - left - right < 720 * s:
         left = right = 0.0
     room_w = max(0.0, width - left - right)
     room_h = max(0.0, height - bottom - top)
-    panel_w = max(0.0, min(room_w - 2 * margin, round(1400 * s)))
-    panel_h = max(0.0, min(room_h - 2 * margin, round(780 * s)))
+    panel_w = max(0.0, min(room_w - 2 * margin, round(1380 * s)))
+    panel_h = max(0.0, min(room_h - 2 * margin, round(790 * s)))
     panel = Rect(
         round(left + (room_w - panel_w) / 2),
         round(bottom + (room_h - panel_h) / 2),
@@ -1219,59 +1235,83 @@ def compute_layout(
         panel_h,
     )
 
-    header_h = round(42 * s)
-    footer_h = round(26 * s)
+    # Island 1: Floating top pill navigation bar (exact width of the floating cluster).
+    header_h = round(46 * s)
+    footer_h = round(18 * s)
     header = Rect(panel.x, panel.top - header_h, panel.w, header_h)
     footer = Rect(panel.x, panel.y, panel.w, footer_h)
-    close = Rect(header.right - header_h, header.y, header_h, header_h)
 
-    # Top header bar: 6 tab pills on left | Search + Copy CS2L1 + Paste + Close on right.
-    pill_h = round(24 * s)
+    pill_h = round(28 * s)
     pill_y = header.y + (header.h - pill_h) / 2
-    pill_gap = round(5 * s)
+    pill_gap = round(6 * s)
 
+    close_w = round(28 * s)
+    close = Rect(header.right - close_w - round(10 * s), pill_y, close_w, pill_h)
     paste_w = min(round(68 * s), max(round(46 * s), header.w * 0.055))
-    copy_w = min(round(104 * s), max(round(64 * s), header.w * 0.085))
-    header_paste_btn = Rect(max(header.x + pad, close.x - paste_w - round(6 * s)), pill_y, paste_w, pill_h)
+    copy_w = min(round(104 * s), max(round(66 * s), header.w * 0.085))
+    header_paste_btn = Rect(max(header.x + pad, close.x - paste_w - round(8 * s)), pill_y, paste_w, pill_h)
     header_copy_btn = Rect(max(header.x + pad, header_paste_btn.x - copy_w - pill_gap), pill_y, copy_w, pill_h)
 
-    search_w = min(round(230 * s), max(round(100 * s), header.w * 0.175))
-    search = Rect(max(header.x + pad, header_copy_btn.x - search_w - round(8 * s)), pill_y, search_w, pill_h)
+    search_w = min(round(236 * s), max(round(104 * s), header.w * 0.185))
+    search = Rect(max(header.x + pad, header_copy_btn.x - search_w - round(10 * s)), pill_y, search_w, pill_h)
 
-    tabs_avail_w = max(0.0, search.x - (header.x + pad) - round(10 * s))
+    tabs_avail_w = max(0.0, search.x - (header.x + pad) - round(12 * s))
     n_tabs = len(TABS)
-    max_pill_w = min(round(88 * s), max(round(42 * s), (tabs_avail_w - pill_gap * (n_tabs - 1)) / max(1, n_tabs)))
+    max_pill_w = min(round(88 * s), max(round(44 * s), (tabs_avail_w - pill_gap * (n_tabs - 1)) / max(1, n_tabs)))
     tx = header.x + pad
     tab_rects_list: list[tuple[str, Rect]] = []
     for tab_id in TABS:
         tab_rects_list.append((tab_id, Rect(tx, pill_y, max_pill_w, pill_h)))
         tx += max_pill_w + pill_gap
 
-    # Three-column body: Slim left category rail | Center card grid | Wide right Live 3D Loadout Studio pane.
-    body_h = max(0.0, header.y - footer.top - pad)
-    body = Rect(panel.x + pad, footer.top, max(0.0, panel.w - 2 * pad), body_h)
+    # Island 4: Centered floating 7-slot Loadout Dock anchored tightly beneath the middle islands.
+    dock_h = round(78 * s) if panel_h >= round(580 * s) else round(64 * s)
+    dock_w = min(panel.w, max(min(panel.w, round(620 * s)), round(panel.w * 0.62)))
+    dock_x = round(panel.x + (panel.w - dock_w) * 0.5)
+    dock_y = footer.top + round(4 * s)
+    dock = Rect(dock_x, dock_y, dock_w, dock_h)
 
-    rail_w = min(round(168 * s), body.w * 0.165)
-    insp_w = min(round(416 * s), max(round(260 * s), body.w * 0.335))
-    center_w = max(0.0, body.w - rail_w - insp_w - 2 * pad)
+    n_dock = 7
+    dock_pad_x = round(10 * s)
+    dock_pad_y = round(8 * s)
+    dock_gap = round(8 * s)
+    dock_tile_h = max(24.0 * s, dock.h - 2 * dock_pad_y)
+    dock_tile_w = max(20.0 * s, (dock.w - 2 * dock_pad_x - dock_gap * (n_dock - 1)) / n_dock)
+    dock_slots_list: list[Rect] = []
+    dx = dock.x + dock_pad_x
+    for _ in range(n_dock):
+        dock_slots_list.append(Rect(dx, dock.y + dock_pad_y, dock_tile_w, dock_tile_h))
+        dx += dock_tile_w + dock_gap
 
-    rail = Rect(body.x, body.y, rail_w, body.h)
-    center = Rect(rail.right + pad, body.y, center_w, body.h)
-    inspector = Rect(center.right + pad, body.y, insp_w, body.h)
+    # Middle row: Island 2 (Gallery = sidebar + cards) | tight 10px gap | Island 3 (Live 3D Inspector).
+    mid_y = dock.top + gap
+    mid_h = max(0.0, header.y - gap - mid_y)
+    insp_w = min(round(408 * s), max(round(268 * s), panel.w * 0.31))
+    gallery_w = max(0.0, panel.w - insp_w - gap)
+
+    gallery = Rect(panel.x, mid_y, gallery_w, mid_h)
+    inspector = Rect(gallery.right + gap, mid_y, insp_w, mid_h)
+
+    # Inside Island 2 (Gallery): slim left category rail + clean editorial gallery grid.
+    rail_w = min(round(172 * s), max(round(124 * s), gallery.w * 0.205))
+    inner_y = gallery.y + pad
+    inner_h = max(0.0, gallery.h - 2 * pad)
+    rail = Rect(gallery.x + pad, inner_y, rail_w, inner_h)
+    center_x = rail.right + round(14 * s)
+    center_w = max(0.0, gallery.right - pad - center_x)
+    center = Rect(center_x, inner_y, center_w, inner_h)
 
     # Center toolbar (Skins toggle under Weapons, or Loadout action strip under Loadout).
     tb_h = round(28 * s)
-    tb_gap = round(6 * s)
+    tb_gap = round(10 * s)
     toolbar = Rect(center.x, center.top - tb_h, center.w, tb_h)
     grid = Rect(center.x, center.y, center.w, max(0.0, center.h - tb_h - tb_gap))
 
-    # Weapons toolbar pills: "Skins" toggle + "Active Weapon" filter toggle.
-    skins_w = min(round(104 * s), center.w * 0.34)
-    wfilt_w = min(round(148 * s), center.w * 0.44)
+    skins_w = min(round(98 * s), center.w * 0.34)
+    wfilt_w = min(round(144 * s), center.w * 0.44)
     skins_toggle = Rect(toolbar.x, toolbar.y, skins_w, tb_h)
     weapon_filter_toggle = Rect(skins_toggle.right + round(6 * s), toolbar.y, wfilt_w, tb_h)
 
-    # Loadout toolbar buttons: Copy Code, Paste Code, Save Preset, Load Preset.
     lo_gap = round(6 * s)
     lo_btn_w = max(0.0, (toolbar.w - 3 * lo_gap) / 4.0)
     copy_code_btn = Rect(toolbar.x, toolbar.y, lo_btn_w, tb_h)
@@ -1279,71 +1319,54 @@ def compute_layout(
     save_preset_btn = Rect(paste_code_btn.right + lo_gap, toolbar.y, lo_btn_w, tb_h)
     load_preset_btn = Rect(save_preset_btn.right + lo_gap, toolbar.y, lo_btn_w, tb_h)
 
-    # Grid card metrics (responsive 2-5 crisp cards).
-    card_gap = round(8 * s)
+    # Editorial card grid metrics (clean spacious 3x3 on standard screens, 4x3 on ultrawide).
+    card_gap = round(10 * s)
     usable_grid_w = max(1.0, grid.w - SCROLLBAR_GRAB * s - 2 * s)
-    target_card_w = round(148 * s)
-    grid_cols = max(2, min(5, int((usable_grid_w + card_gap) // max(1.0, target_card_w + card_gap))))
+    target_card_w = round(192 * s)
+    grid_cols = max(2, min(4, int((usable_grid_w + card_gap) // max(1.0, target_card_w + card_gap))))
     card_w = max(48.0 * s, (usable_grid_w - card_gap * (grid_cols - 1)) / grid_cols)
-    card_h = round(card_w * 0.88)
+    card_h = round(card_w * 0.86)
 
-    # Right Live Loadout Studio pane (bottom-up):
-    #   1. Compact always-visible 7-slot Loadout Dock
-    #   2. Primary / Secondary action buttons
-    #   3. Wear / Seed sliders (when applicable)
-    #   4. Compact metadata block
-    #   5. Pure-black (#000000) Live 3D Loadout / Item Preview stage with 3D|Icon pills
+    # Inside Island 3 (Right Live 3D Inspector, laid out cleanly bottom-up):
+    #   1. Secondary / Primary CTA buttons
+    #   2. Slim editorial Wear / Seed sliders (label + value above slim white thumb track)
+    #   3. Bold editorial metadata block (eyebrow / large title / rarity dot + detail)
+    #   4. Pure-black (#000000) Live 3D Loadout / Item Preview stage with 3D|Icon pills
     ix = inspector.x + pad
     iw = max(0.0, inspector.w - 2 * pad)
-    btn_h = round(26 * s)
-    btn_gap = round(6 * s)
-    slider_h = round(20 * s)
+    btn_h = round(32 * s)
+    btn_gap = round(8 * s)
+    slider_h = round(30 * s)
 
-    dock_h = round(86 * s) if body_h >= round(560 * s) else round(68 * s)
-    dock = Rect(ix, inspector.y + pad, iw, dock_h)
-    dock_hdr_h = round(18 * s)
-    dock_inner_y = dock.y + round(5 * s)
-    dock_tile_h = max(24.0 * s, dock.h - dock_hdr_h - round(8 * s))
-    dock_gap = round(4 * s)
-    n_dock = 7
-    dock_tile_w = max(16.0 * s, (iw - round(8 * s) - dock_gap * (n_dock - 1)) / n_dock)
-    dock_slots_list: list[Rect] = []
-    dx = dock.x + round(4 * s)
-    for _ in range(n_dock):
-        dock_slots_list.append(Rect(dx, dock_inner_y, dock_tile_w, dock_tile_h))
-        dx += dock_tile_w + dock_gap
-
-    primary_y = dock.top + round(8 * s)
-    sec_w = max(0.0, (iw - btn_gap) * 0.42)
+    primary_y = inspector.y + pad
+    sec_w = max(0.0, (iw - btn_gap) * 0.43)
     pri_w = max(0.0, iw - btn_gap - sec_w)
     secondary_btn = Rect(ix, primary_y, sec_w, btn_h)
     primary_btn = Rect(secondary_btn.right + btn_gap, primary_y, pri_w, btn_h)
 
-    # Alias gen_btn cleanly to header_paste_btn (Clipboard Paste !gen / Inspect / CS2L1 is always in the header).
     gen_btn = header_paste_btn
 
-    seed_y = primary_btn.top + btn_gap
+    seed_y = primary_btn.top + round(10 * s)
     seed_slider = Rect(ix, seed_y, iw, slider_h)
 
-    wear_y = seed_slider.top + round(4 * s)
+    wear_y = seed_slider.top + round(6 * s)
     wear_slider = Rect(ix, wear_y, iw, slider_h)
 
-    top_space_y = wear_slider.top + round(8 * s)
+    top_space_y = wear_slider.top + round(10 * s)
     avail_top = max(0.0, inspector.top - pad - top_space_y)
-    meta_h = min(avail_top * 0.28, round(54 * s))
-    stage_gap = round(8 * s) if avail_top > meta_h + round(40 * s) else 0.0
+    meta_h = min(avail_top * 0.30, round(68 * s))
+    stage_gap = round(10 * s) if avail_top > meta_h + round(44 * s) else 0.0
     max_stage_h = max(0.0, avail_top - meta_h - stage_gap)
     stage_h = min(max_stage_h, round(iw * 0.90))
     stage = Rect(ix, inspector.top - pad - stage_h, iw, stage_h)
     meta_y = max(top_space_y, stage.y - stage_gap - meta_h)
     meta = Rect(ix, meta_y, iw, max(0.0, stage.y - stage_gap - meta_y))
 
-    # Top-right "3D" | "Icon" toggle pills inside the live preview stage.
-    pt_h = round(20 * s)
+    pt_h = round(22 * s)
     pt_w = round(42 * s)
     pt_gap = round(4 * s)
-    pt_y = stage.top - pt_h - round(8 * s)
-    preview_icon_btn = Rect(stage.right - pt_w - round(8 * s), pt_y, pt_w, pt_h)
+    pt_y = stage.top - pt_h - round(9 * s)
+    preview_icon_btn = Rect(stage.right - pt_w - round(9 * s), pt_y, pt_w, pt_h)
     preview_3d_btn = Rect(preview_icon_btn.x - pt_w - pt_gap, pt_y, pt_w, pt_h)
 
     return AssetLayout(
@@ -1355,6 +1378,7 @@ def compute_layout(
         header_copy_btn=header_copy_btn,
         header_paste_btn=header_paste_btn,
         close=close,
+        gallery=gallery,
         rail=rail,
         center=center,
         toolbar=toolbar,
@@ -1382,11 +1406,12 @@ def compute_layout(
         dock=dock,
         dock_slots=tuple(dock_slots_list),
         footer=footer,
-        row=round(26 * s),
+        row=round(28 * s),
         pad=pad,
+        gap=gap,
         text=round(12 * s),
         small=round(10 * s),
-        title=round(14 * s),
+        title=round(16 * s),
     )
 
 
@@ -1550,7 +1575,7 @@ def hit_test(
     show_dock: bool = True,
 ) -> tuple[str, int]:
     """Identify the interactive UI target under `(x, y)` in the Asset & Loadout Browser."""
-    if not lay.panel.contains(x, y):
+    if not ut.point_in_hull(x, y, (lay.header, lay.gallery, lay.inspector, lay.dock)):
         return ("outside", -1)
     if lay.close.contains(x, y):
         return ("close", -1)

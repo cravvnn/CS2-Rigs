@@ -22,14 +22,15 @@ import gpu
 from bpy.app.handlers import persistent
 from gpu_extras.batch import batch_for_shader
 
-from . import clip_browser, props as props_rt, session, studio_browser, world_props
+from . import clip_browser, props as props_rt, session, studio_browser, ui_kit, world_props
 from .core import log as log_mod
 from .core import proc as proc_mod
 from .core import propbrowse as pb
 from .core import props as props_core
+from .core import uitheme as ut
 
 # Pure black, zero-grid preview canvas.
-STAGE_BG: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
+STAGE_BG: tuple[float, float, float, float] = ut.STAGE_BG
 _PREVIEW_IMG_PROP = "cs2rig_prop_browser_preview"
 _DOUBLE_CLICK_SEC = 0.38
 _THUMB_CACHE_MAX = 48
@@ -38,21 +39,14 @@ _PREFETCH_QUEUE_MAX = 12
 _PREFETCH_NEIGHBORS = 4
 _BUILD_SCRIPT = Path(__file__).with_name("prop_preview_build.py")
 
-COLORS = dict(clip_browser.COLORS)
-COLORS.update(
-    {
+COLORS = ut.noir_palette(
+    **{
         "stage": STAGE_BG,
-        "btn": (0.20, 0.30, 0.50, 1.0),
-        "btn-hot": (0.28, 0.42, 0.68, 1.0),
-        "btn-sec": (0.22, 0.22, 0.22, 1.0),
-        "btn-sec-hot": (0.30, 0.30, 0.30, 1.0),
-        "badge-theme": (0.43, 0.62, 0.86, 1.0),
-        "badge-map": (0.87, 0.62, 0.26, 1.0),
-        "badge-tech": (0.62, 0.56, 0.68, 1.0),
-        "badge-utility": (0.36, 0.72, 0.94, 1.0),
-        "badge-chicken": (0.94, 0.68, 0.30, 1.0),
-        "toggle-on": (0.25, 0.46, 0.72, 1.0),
-        "toggle-off": (0.18, 0.18, 0.20, 1.0),
+        "badge-theme": (0.55, 0.72, 0.94, 1.0),
+        "badge-map": (0.90, 0.66, 0.30, 1.0),
+        "badge-tech": (0.66, 0.60, 0.74, 1.0),
+        "badge-utility": (0.38, 0.76, 0.96, 1.0),
+        "badge-chicken": (0.95, 0.70, 0.32, 1.0),
     }
 )
 
@@ -518,16 +512,30 @@ def draw_browser(
     now: float,
     covered: tuple[float, float, float, float] = (0, 0, 0, 0),
 ) -> pb.Layout:
-    """Draw the CS2 World Prop Browser into a region of `(width, height)`."""
+    """Draw the CS2 World Prop Browser as tightly unified Floating Editorial Noir islands."""
     lay = pb.compute_layout(width, height, scale, covered)
     s = lay.scale
     p.rect(pb.Rect(0, 0, width, height), COLORS["shade"])
-    p.rect(
-        pb.Rect(lay.panel.x - 2 * s, lay.panel.y - 4 * s, lay.panel.w + 4 * s, lay.panel.h + 4 * s),
-        (0.0, 0.0, 0.0, 0.35),
-        10 * s,
+
+    gap = min(round(ut.ISLAND_GAP * s), max(4 * s, lay.preview.x - lay.list.right))
+    hdr_r = pb.Rect(lay.panel.x, lay.header.y + 4 * s, lay.panel.w, max(24 * s, lay.header.h - 2 * s))
+    ui_kit.draw_island(p, hdr_r, s, radius=min(hdr_r.h * 0.36, 12 * s))
+
+    pad_v = round(5 * s)
+    mid_y = lay.preview.y - pad_v
+    mid_h = lay.preview.h + 2 * pad_v
+    main_r = pb.Rect(
+        lay.panel.x,
+        mid_y,
+        max(40 * s, lay.preview.x - lay.panel.x - gap),
+        mid_h,
     )
-    p.rect(lay.panel, COLORS["panel"], 8 * s)
+    ui_kit.draw_island(p, main_r, s)
+    div_x = lay.tree.right + (lay.list.x - lay.tree.right) * 0.5
+    p.rect(pb.Rect(div_x, main_r.y + 10 * s, max(1.0, round(s)), max(0.0, main_r.h - 20 * s)), COLORS["rule"])
+
+    ui_kit.draw_island(p, pb.Rect(lay.preview.x, mid_y, lay.preview.w, mid_h), s)
+
     _draw_header(p, b, lay)
     _draw_tree(p, b, lay)
     _draw_search(p, b, lay, now)
@@ -541,9 +549,6 @@ def draw_browser(
 
 def _draw_header(p: clip_browser.Painter, b: PropBrowser, lay: pb.Layout) -> None:
     s, h = lay.scale, lay.header
-    p.rect(h, COLORS["header"], 8 * s)
-    p.rect(pb.Rect(h.x, h.y, h.w, h.h / 2), COLORS["header"])
-    p.rect(pb.Rect(h.x, h.y, h.w, max(1, round(s))), COLORS["rule"])
     x = h.x + lay.pad + 4 * s
     title = "CS2 World Props"
     p.text(x, _baseline(h, lay.title), title, lay.title, COLORS["text"])
@@ -551,16 +556,7 @@ def _draw_header(p: clip_browser.Painter, b: PropBrowser, lay: pb.Layout) -> Non
     total_all = b.counts.get(pb.ALL_NODE, len(b.items))
     summary = f"{total_all:,} props" + (" (incl. technical)" if b.show_technical else "")
     p.text(x, _baseline(h, lay.small), summary, lay.small, COLORS["dim"])
-
-    hot = b.hover[0] == "close"
-    c = lay.close
-    if hot:
-        p.rect(c.inset(5 * s), COLORS["hover"], 4 * s)
-    arm = 5 * s
-    colour = COLORS["text"] if hot else COLORS["dim"]
-    cx, cy = c.x + c.w / 2, c.y + c.h / 2
-    p.segment((cx - arm, cy - arm), (cx + arm, cy + arm), 1.6 * s, colour)
-    p.segment((cx - arm, cy + arm), (cx + arm, cy - arm), 1.6 * s, colour)
+    ui_kit.draw_close_button(p, lay.close.inset(4 * s), hot=b.hover[0] == "close", scale=s)
 
 
 def _draw_tree(p: clip_browser.Painter, b: PropBrowser, lay: pb.Layout) -> None:
@@ -570,25 +566,25 @@ def _draw_tree(p: clip_browser.Painter, b: PropBrowser, lay: pb.Layout) -> None:
             r = pb.row_rect(view, lay.row, b.tree_scroll, index)
             if r.top < view.y or r.y > view.top:
                 continue
-            if index == b.node:
-                p.rect(r, COLORS["selected"], 4 * s)
-                p.rect(pb.Rect(r.x, r.y + 4 * s, 3 * s, r.h - 8 * s), COLORS["ct"], 1.5 * s)
+            active = index == b.node
+            if active:
+                p.rect(r.inset(1 * s, 1.5 * s), COLORS["selected"], 7 * s)
             elif b.hover == ("tree", index):
-                p.rect(r, COLORS["hover"], 4 * s)
+                p.rect(r.inset(1 * s, 1.5 * s), COLORS["hover"], 7 * s)
             count = b.counts.get(node.key, 0)
             group = node.depth == 0
-            colour = COLORS["text"] if group or count else COLORS["dim"]
-            x = r.x + (8 + 14 * node.depth) * s
-            number = f"{count:,}"
-            number_w = p.width(number, lay.small)
-            p.text(
-                r.right - 12 * s - number_w,
-                _baseline(r, lay.small),
-                number,
-                lay.small,
-                COLORS["faint"] if not count else COLORS["dim"],
+            colour = COLORS["selected-text"] if active else (COLORS["text"] if group or count else COLORS["dim"])
+            x = r.x + (9 + 14 * node.depth) * s
+            pill_left = ui_kit.draw_count_pill(
+                p,
+                r.right - 10 * s,
+                r.y + r.h * 0.5,
+                f"{count:,}",
+                max(8, round(lay.small * 0.90)),
+                active=active,
+                scale=s,
             )
-            room = r.right - 12 * s - number_w - x - 8 * s
+            room = max(12.0, pill_left - x - 8 * s)
             label = node.label.upper() if group else node.label
             size = lay.small if group else lay.text
             p.text(x, _baseline(r, size), p.fit(label, size, room), size, colour)
@@ -597,24 +593,18 @@ def _draw_tree(p: clip_browser.Painter, b: PropBrowser, lay: pb.Layout) -> None:
 
 def _draw_search(p: clip_browser.Painter, b: PropBrowser, lay: pb.Layout, now: float) -> None:
     s, r = lay.scale, lay.search
-    p.rect(r, COLORS["rule"], 5 * s)
-    p.rect(r.inset(max(1, round(s))), COLORS["field"], 4 * s)
-    cx, cy = r.x + 13 * s, r.y + r.h / 2 + 1 * s
-    p.ring(cx, cy, 4.2 * s, 1.4 * s, COLORS["dim"])
-    p.segment((cx + 3.2 * s, cy - 3.2 * s), (cx + 6.5 * s, cy - 6.5 * s), 1.6 * s, COLORS["dim"])
-    x = r.x + 26 * s
-    shown = f"{len(b.visible):,} shown"
-    shown_w = p.width(shown, lay.small)
-    p.text(r.right - 8 * s - shown_w, _baseline(r, lay.small), shown, lay.small, COLORS["dim"])
-    room = r.right - 16 * s - shown_w - x
-    if b.query:
-        text = p.fit(b.query, lay.text, room)
-        p.text(x, _baseline(r, lay.text), text, lay.text, COLORS["text"])
-        x += p.width(text, lay.text) + 1 * s
-    else:
-        p.text(x, _baseline(r, lay.text), p.fit("Type to search 13,000+ CS2 props", lay.text, room), lay.text, COLORS["faint"])
-    if now % 1.0 < 0.6:
-        p.rect(pb.Rect(x, r.y + 6 * s, max(1, round(1.2 * s)), r.h - 12 * s), COLORS["ct"])
+    ui_kit.draw_search_field(
+        p,
+        r,
+        b.query,
+        "Search 13,000+ CS2 props...",
+        lay.text,
+        focused=True,
+        caret_visible=(now % 1.0 < 0.6),
+        right_label=f"{len(b.visible):,} shown",
+        right_size=lay.small,
+        scale=s,
+    )
 
 
 def _badge_for_prop(prop: pb.WorldProp) -> tuple[str, tuple[float, float, float, float]]:
@@ -643,15 +633,18 @@ def _draw_list(p: clip_browser.Painter, b: PropBrowser, lay: pb.Layout) -> None:
             if r.top < view.y:
                 break
             prop = b.visible[index]
-            if index == b.focus:
-                p.rect(r, COLORS["selected"], 4 * s)
+            focused = index == b.focus
+            if focused:
+                ui_kit.draw_bordered_rect(p, r.inset(1 * s, 1.5 * s), COLORS["row-focus"], COLORS["row-focus-border"], 7 * s, max(1.0, round(s)))
             elif b.hover == ("list", index):
-                p.rect(r, COLORS["hover"], 4 * s)
-
-            x = r.x + 10 * s
-            right = r.right - 16 * s
+                p.rect(r.inset(1 * s, 1.5 * s), COLORS["hover"], 7 * s)
 
             badge_text, badge_col = _badge_for_prop(prop)
+            x = r.x + 10 * s
+            ui_kit.draw_dot(p, x + 3 * s, r.y + r.h * 0.5, badge_col, s, 2.8)
+            x += 11 * s
+            right = r.right - 16 * s
+
             size = round(lay.small * 0.85)
             bw = p.width(badge_text, size) + 10 * s
             bh = round(15 * s)
@@ -664,7 +657,8 @@ def _draw_list(p: clip_browser.Painter, b: PropBrowser, lay: pb.Layout) -> None:
             p.text(x, _baseline(r, lay.text), name, lay.text, COLORS["text"])
             x += p.width(name, lay.text) + 10 * s
             if prop.subcategory and right - x > 40 * s:
-                p.text(x, _baseline(r, lay.small), p.fit(prop.subcategory, lay.small, right - x), lay.small, COLORS["faint"])
+                sub_col = COLORS["dim"] if focused else COLORS["faint"]
+                p.text(x, _baseline(r, lay.small), p.fit(prop.subcategory, lay.small, right - x), lay.small, sub_col)
     _scrollbar(p, b, lay, "list", view, len(b.visible), b.list_scroll)
 
 
@@ -672,31 +666,28 @@ def _scrollbar(p: clip_browser.Painter, b: PropBrowser, lay: pb.Layout, name: st
     bar = pb.thumb(view, lay.row, scroll, rows, lay.scale)
     if bar is None:
         return
-    s = lay.scale
     hot = b.hover[0] == f"{name}_bar" or (b.dragging is not None and b.dragging[0] == name)
-    w = (6 if hot else 4) * s
-    p.rect(pb.Rect(view.right - w - 1 * s, bar.y, w, bar.h), COLORS["bar-hot" if hot else "bar"], w / 2)
+    ui_kit.draw_scrollbar(p, pb.Rect(view.right - 8 * lay.scale, view.y, 8 * lay.scale, view.h), bar, hot=hot, scale=lay.scale)
 
 
 def _draw_toggle(p: clip_browser.Painter, r: pb.Rect, label: str, active: bool, hot: bool, lay: pb.Layout) -> None:
-    s = lay.scale
-    bg = COLORS["hover"] if hot else COLORS["field"]
-    p.rect(r, bg, 4 * s)
-    box_s = round(12 * s)
-    box = pb.Rect(r.x + 6 * s, r.y + (r.h - box_s) / 2, box_s, box_s)
-    p.rect(box, COLORS["toggle-on"] if active else COLORS["toggle-off"], 2.5 * s)
-    if active:
-        p.segment((box.x + 2.5 * s, box.y + box.h * 0.48), (box.x + box.w * 0.44, box.y + 2.5 * s), 1.6 * s, COLORS["text"])
-        p.segment((box.x + box.w * 0.44, box.y + 2.5 * s), (box.right - 2.2 * s, box.top - 2.5 * s), 1.6 * s, COLORS["text"])
-    tx = box.right + 6 * s
-    p.text(tx, _baseline(r, lay.small), p.fit(label, lay.small, max(10.0, r.right - tx - 4 * s)), lay.small, COLORS["text"] if active else COLORS["dim"])
+    ui_kit.draw_pill(
+        p,
+        r,
+        label,
+        lay.small,
+        variant="chip",
+        active=active,
+        hot=hot,
+        scale=lay.scale,
+        radius=min(r.h * 0.5, 7 * lay.scale),
+    )
 
 
 def _draw_preview(p: clip_browser.Painter, b: PropBrowser, lay: pb.Layout) -> None:
-    s, pane, stage, caption = lay.scale, lay.preview, lay.stage, lay.caption
-    p.rect(pane, COLORS["pane"], 6 * s)
+    s, stage, caption = lay.scale, lay.stage, lay.caption
     # Pure black (#000000), ZERO-grid 3D preview stage!
-    p.rect(stage, STAGE_BG, 4 * s)
+    ui_kit.draw_stage(p, stage, s)
 
     prop = b.shown
     if prop is None:
@@ -737,58 +728,39 @@ def _draw_preview(p: clip_browser.Painter, b: PropBrowser, lay: pb.Layout) -> No
                 COLORS["dim"],
             )
 
-        # Caption below stage.
+        # Editorial caption below stage.
         y = caption.top - lay.title * 0.9
         p.text(caption.x, y, p.fit(prop.label, lay.title, caption.w), lay.title, COLORS["text"])
         y -= 18 * s
         src_pkg = prop.package if prop.package else "pak01_dir.vpk"
         sub = f"{prop.category_label} · {src_pkg}"
         _, badge_col = _badge_for_prop(prop)
-        p.text(caption.x, y, p.fit(sub, lay.small, caption.w), lay.small, badge_col)
+        ui_kit.draw_dot(p, caption.x + 3.5 * s, y + lay.small * 0.38, badge_col, s, 3.0)
+        p.text(caption.x + 11 * s, y, p.fit(sub, lay.small, max(12.0, caption.w - 11 * s)), lay.small, COLORS["dim"])
         y -= 16 * s
         path_line = prop.material_path if prop.material_path else prop.model_path
         p.text(caption.x, y, p.fit(path_line, lay.small, caption.w), lay.small, COLORS["faint"])
 
-    # Toggles row: Snap Floor, Link Cache & Technical.
+    # Clean Noir pill toggles: Snap Floor, Link Cache & Technical.
     _draw_toggle(p, lay.snap_toggle, "Snap Floor", b.snap_floor, b.hover[0] == "snap_floor", lay)
     _draw_toggle(p, lay.link_toggle, "Link Cache", b.link_cache, b.hover[0] == "link_cache", lay)
     _draw_toggle(p, lay.tech_toggle, "Technical", b.show_technical, b.hover[0] == "show_technical", lay)
 
-    # Action buttons: Import at Cursor (stays open) & Import & Close.
+    # Action buttons: matte dark Import at Cursor & crisp pure-white Import & Close.
     if prop is not None:
-        hot_cur = b.hover[0] == "import_cursor"
-        p.rect(lay.import_cursor_btn, COLORS["btn-sec-hot"] if hot_cur else COLORS["btn-sec"], 4 * s)
-        lbl_cur = "Import at Cursor"
-        p.text(
-            lay.import_cursor_btn.x + (lay.import_cursor_btn.w - p.width(lbl_cur, lay.text)) / 2,
-            _baseline(lay.import_cursor_btn, lay.text),
-            lbl_cur,
-            lay.text,
-            COLORS["text"],
-        )
-
-        hot_cls = b.hover[0] == "import_close"
-        p.rect(lay.import_close_btn, COLORS["btn-hot"] if hot_cls else COLORS["btn"], 4 * s)
-        lbl_cls = "Import & Close"
-        p.text(
-            lay.import_close_btn.x + (lay.import_close_btn.w - p.width(lbl_cls, lay.text)) / 2,
-            _baseline(lay.import_close_btn, lay.text),
-            lbl_cls,
-            lay.text,
-            COLORS["text"],
-        )
+        ui_kit.draw_pill(p, lay.import_cursor_btn, "Import at Cursor", lay.text, variant="sec", hot=b.hover[0] == "import_cursor", scale=s, radius=8 * s)
+        ui_kit.draw_pill(p, lay.import_close_btn, "Import & Close", lay.text, variant="primary", hot=b.hover[0] == "import_close", scale=s, radius=8 * s)
 
 
 def _draw_footer(p: clip_browser.Painter, b: PropBrowser, lay: pb.Layout) -> None:
     s, f = lay.scale, lay.footer
-    p.rect(pb.Rect(f.x + lay.pad, f.top - 1, f.w - 2 * lay.pad, max(1, round(s))), COLORS["rule"])
     if b.message:
-        p.text(f.x + lay.pad + 4 * s, _baseline(f, lay.small), p.fit(b.message, lay.small, f.w * 0.58), lay.small, COLORS["warn"])
+        p.text(f.x + 6 * s, _baseline(f, lay.small), p.fit(b.message, lay.small, f.w * 0.58), lay.small, COLORS["warn"])
     else:
         hint = "Import at Cursor stays open · Double-click or Enter to import & close"
-        p.text(f.x + lay.pad + 4 * s, _baseline(f, lay.small), p.fit(hint, lay.small, f.w * 0.58), lay.small, COLORS["dim"])
+        p.text(f.x + 6 * s, _baseline(f, lay.small), p.fit(hint, lay.small, f.w * 0.58), lay.small, COLORS["hint"])
     keys = "Up/Down · PgUp/PgDn · Enter · Esc"
-    p.text(f.right - lay.pad - 4 * s - p.width(keys, lay.small), _baseline(f, lay.small), keys, lay.small, COLORS["faint"])
+    p.text(f.right - 6 * s - p.width(keys, lay.small), _baseline(f, lay.small), keys, lay.small, COLORS["hint"])
 
 
 # Active modal browser state.

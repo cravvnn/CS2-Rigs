@@ -19,28 +19,24 @@ from bpy.app.handlers import persistent
 from bpy.props import StringProperty
 from gpu_extras.batch import batch_for_shader
 
-from . import clip_browser, combat_vfx, fx_previews, importer, session, studio_browser, world_fx
+from . import clip_browser, combat_vfx, fx_previews, importer, session, studio_browser, ui_kit, world_fx
 from .core import combat_vfx as vfx_core
 from .core import log as log_mod
+from .core import uitheme as ut
 from .core import vfxbrowse as vb
 from .core import world_fx as wf_core
 
 # Pure black, zero-grid preview canvas.
-STAGE_BG: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
+STAGE_BG: tuple[float, float, float, float] = ut.STAGE_BG
 _PREVIEW_IMG_PROP = "cs2rig_vfx_browser_preview"
 _DOUBLE_CLICK_SEC = 0.38
 _STRIP_CACHE_MAX = 24
 _PLAYBACK_FPS = 10.0
 _TIMER_INTERVAL = 0.08
 
-COLORS = dict(clip_browser.COLORS)
-COLORS.update(
-    {
+COLORS = ut.noir_palette(
+    **{
         "stage": STAGE_BG,
-        "btn": (0.20, 0.30, 0.50, 1.0),
-        "btn-hot": (0.28, 0.42, 0.68, 1.0),
-        "btn-sec": (0.22, 0.22, 0.22, 1.0),
-        "btn-sec-hot": (0.30, 0.30, 0.30, 1.0),
         "badge-preset": (0.95, 0.66, 0.26, 1.0),
         "badge-utility": (0.92, 0.48, 0.28, 1.0),
         "badge-weather": (0.42, 0.72, 0.96, 1.0),
@@ -182,16 +178,30 @@ def draw_browser(
     now: float,
     covered: tuple[float, float, float, float] = (0, 0, 0, 0),
 ) -> vb.Layout:
-    """Draw the unified Live FX Browser into a region of `(width, height)`."""
+    """Draw the unified Live FX Browser as tightly unified Floating Editorial Noir islands."""
     lay = vb.compute_layout(width, height, scale, covered)
     s = lay.scale
     p.rect(vb.Rect(0, 0, width, height), COLORS["shade"])
-    p.rect(
-        vb.Rect(lay.panel.x - 2 * s, lay.panel.y - 4 * s, lay.panel.w + 4 * s, lay.panel.h + 4 * s),
-        (0.0, 0.0, 0.0, 0.35),
-        10 * s,
+
+    gap = min(round(ut.ISLAND_GAP * s), max(4 * s, lay.preview.x - lay.list.right))
+    hdr_r = vb.Rect(lay.panel.x, lay.header.y + 4 * s, lay.panel.w, max(24 * s, lay.header.h - 2 * s))
+    ui_kit.draw_island(p, hdr_r, s, radius=min(hdr_r.h * 0.36, 12 * s))
+
+    pad_v = round(5 * s)
+    mid_y = lay.preview.y - pad_v
+    mid_h = lay.preview.h + 2 * pad_v
+    main_r = vb.Rect(
+        lay.panel.x,
+        mid_y,
+        max(40 * s, lay.preview.x - lay.panel.x - gap),
+        mid_h,
     )
-    p.rect(lay.panel, COLORS["panel"], 8 * s)
+    ui_kit.draw_island(p, main_r, s)
+    div_x = lay.tree.right + (lay.list.x - lay.tree.right) * 0.5
+    p.rect(vb.Rect(div_x, main_r.y + 10 * s, max(1.0, round(s)), max(0.0, main_r.h - 20 * s)), COLORS["rule"])
+
+    ui_kit.draw_island(p, vb.Rect(lay.preview.x, mid_y, lay.preview.w, mid_h), s)
+
     _draw_header(p, b, lay)
     _draw_tree(p, b, lay)
     _draw_search(p, b, lay, now)
@@ -205,9 +215,6 @@ def draw_browser(
 
 def _draw_header(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout) -> None:
     s, h = lay.scale, lay.header
-    p.rect(h, COLORS["header"], 8 * s)
-    p.rect(vb.Rect(h.x, h.y, h.w, h.h / 2), COLORS["header"])
-    p.rect(vb.Rect(h.x, h.y, h.w, max(1, round(s))), COLORS["rule"])
     x = h.x + lay.pad + 4 * s
     title = "Live FX Browser"
     p.text(x, _baseline(h, lay.title), title, lay.title, COLORS["text"])
@@ -227,28 +234,11 @@ def _draw_header(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout) -> None
     hot_bp = b.hover[0] == vb.BUILD_PREVIEW_BTN
     job = fx_previews.batch_job()
     if job is not None and job.running:
-        bp_label = f"Cancel ({job.done}/{job.total})"
-        p.rect(bp, COLORS["btn-hot"] if hot_bp else COLORS["btn"], 4 * s)
+        ui_kit.draw_pill(p, bp, f"Cancel ({job.done}/{job.total})", lay.small, variant="primary", hot=hot_bp, scale=s)
     else:
-        bp_label = "Build All Previews"
-        p.rect(bp, COLORS["btn-sec-hot"] if hot_bp else COLORS["btn-sec"], 4 * s)
-    p.text(
-        bp.x + (bp.w - p.width(bp_label, lay.small)) / 2,
-        _baseline(bp, lay.small),
-        p.fit(bp_label, lay.small, bp.w - 8 * s),
-        lay.small,
-        COLORS["text"],
-    )
+        ui_kit.draw_pill(p, bp, "Build All Previews", lay.small, variant="sec", hot=hot_bp, scale=s)
 
-    hot = b.hover[0] == "close"
-    c = lay.close
-    if hot:
-        p.rect(c.inset(5 * s), COLORS["hover"], 4 * s)
-    arm = 5 * s
-    colour = COLORS["text"] if hot else COLORS["dim"]
-    cx, cy = c.x + c.w / 2, c.y + c.h / 2
-    p.segment((cx - arm, cy - arm), (cx + arm, cy + arm), 1.6 * s, colour)
-    p.segment((cx - arm, cy + arm), (cx + arm, cy - arm), 1.6 * s, colour)
+    ui_kit.draw_close_button(p, lay.close.inset(4 * s), hot=b.hover[0] == "close", scale=s)
 
 
 def _draw_tree(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout) -> None:
@@ -258,25 +248,25 @@ def _draw_tree(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout) -> None:
             r = vb.row_rect(view, lay.row, b.tree_scroll, index)
             if r.top < view.y or r.y > view.top:
                 continue
-            if index == b.node:
-                p.rect(r, COLORS["selected"], 4 * s)
-                p.rect(vb.Rect(r.x, r.y + 4 * s, 3 * s, r.h - 8 * s), COLORS["ct"], 1.5 * s)
+            active = index == b.node
+            if active:
+                p.rect(r.inset(1 * s, 1.5 * s), COLORS["selected"], 7 * s)
             elif b.hover == ("tree", index):
-                p.rect(r, COLORS["hover"], 4 * s)
+                p.rect(r.inset(1 * s, 1.5 * s), COLORS["hover"], 7 * s)
             count = b.counts.get(node.key, 0)
             group = node.depth == 0
-            colour = COLORS["faint"] if node.dimmed else COLORS["text"] if group or count else COLORS["dim"]
-            x = r.x + (8 + 14 * node.depth) * s
-            number = str(count)
-            number_w = p.width(number, lay.small)
-            p.text(
-                r.right - 8 * s - number_w,
-                _baseline(r, lay.small),
-                number,
-                lay.small,
-                COLORS["faint"] if not count else COLORS["dim"],
+            colour = COLORS["selected-text"] if active else (COLORS["faint"] if node.dimmed else COLORS["text"] if group or count else COLORS["dim"])
+            x = r.x + (9 + 14 * node.depth) * s
+            pill_left = ui_kit.draw_count_pill(
+                p,
+                r.right - 8 * s,
+                r.y + r.h * 0.5,
+                str(count),
+                max(8, round(lay.small * 0.90)),
+                active=active,
+                scale=s,
             )
-            room = r.right - 8 * s - number_w - x - 10 * s
+            room = max(12.0, pill_left - x - 10 * s)
             label = node.label.upper() if group else node.label
             size = lay.small if group else lay.text
             p.text(x, _baseline(r, size), p.fit(label, size, room), size, colour)
@@ -285,30 +275,18 @@ def _draw_tree(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout) -> None:
 
 def _draw_search(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout, now: float) -> None:
     s, r = lay.scale, lay.search
-    p.rect(r, COLORS["rule"], 5 * s)
-    p.rect(r.inset(max(1, round(s))), COLORS["field"], 4 * s)
-    cx, cy = r.x + 13 * s, r.y + r.h / 2 + 1 * s
-    p.ring(cx, cy, 4.2 * s, 1.4 * s, COLORS["dim"])
-    p.segment((cx + 3.2 * s, cy - 3.2 * s), (cx + 6.5 * s, cy - 6.5 * s), 1.6 * s, COLORS["dim"])
-    x = r.x + 26 * s
-    shown = f"{len(b.visible)} shown"
-    shown_w = p.width(shown, lay.small)
-    p.text(r.right - 8 * s - shown_w, _baseline(r, lay.small), shown, lay.small, COLORS["dim"])
-    room = r.right - 16 * s - shown_w - x
-    if b.query:
-        text = p.fit(b.query, lay.text, room)
-        p.text(x, _baseline(r, lay.text), text, lay.text, COLORS["text"])
-        x += p.width(text, lay.text) + 1 * s
-    else:
-        p.text(
-            x,
-            _baseline(r, lay.text),
-            p.fit("Search weapon FX, grenades, weather...", lay.text, room),
-            lay.text,
-            COLORS["faint"],
-        )
-    if now % 1.0 < 0.6:
-        p.rect(vb.Rect(x, r.y + 6 * s, max(1, round(1.2 * s)), r.h - 12 * s), COLORS["ct"])
+    ui_kit.draw_search_field(
+        p,
+        r,
+        b.query,
+        "Search weapon FX, grenades, weather...",
+        lay.text,
+        focused=True,
+        caret_visible=(now % 1.0 < 0.6),
+        right_label=f"{len(b.visible)} shown",
+        right_size=lay.small,
+        scale=s,
+    )
 
 
 def _badge_color(item: vb.VfxItem) -> tuple[float, float, float, float]:
@@ -336,19 +314,16 @@ def _draw_list(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout) -> None:
             if r.top < view.y:
                 break
             item = b.visible[index]
-            if index == b.focus:
-                p.rect(r, COLORS["selected"], 4 * s)
+            focused = index == b.focus
+            if focused:
+                ui_kit.draw_bordered_rect(p, r.inset(1 * s, 1.5 * s), COLORS["row-focus"], COLORS["row-focus-border"], 7 * s, max(1.0, round(s)))
             elif b.hover == ("list", index):
-                p.rect(r, COLORS["hover"], 4 * s)
+                p.rect(r.inset(1 * s, 1.5 * s), COLORS["hover"], 7 * s)
 
             x = r.x + 10 * s
             if item.swatches:
-                sw_w = 5 * s
-                sw_h = 12 * s
-                sw_y = r.y + (r.h - sw_h) / 2
-                for idx, rgb in enumerate(item.swatches[:3]):
-                    p.rect(vb.Rect(x + idx * (sw_w + 1.5 * s), sw_y, sw_w, sw_h), (*rgb, 1.0), 1.2 * s)
-                x += len(item.swatches[:3]) * (sw_w + 1.5 * s) + 6 * s
+                ui_kit.draw_dot(p, x + 3.5 * s, r.y + r.h * 0.5, item.swatches[0], s, 3.2)
+                x += 12 * s
 
             right = r.right - 16 * s
             if item.badge:
@@ -364,7 +339,8 @@ def _draw_list(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout) -> None:
             p.text(x, _baseline(r, lay.text), name, lay.text, COLORS["text"])
             x += p.width(name, lay.text) + 10 * s
             if item.subtitle and right - x > 36 * s:
-                p.text(x, _baseline(r, lay.small), p.fit(item.subtitle, lay.small, right - x), lay.small, COLORS["faint"])
+                sub_col = COLORS["dim"] if focused else COLORS["faint"]
+                p.text(x, _baseline(r, lay.small), p.fit(item.subtitle, lay.small, right - x), lay.small, sub_col)
     _scrollbar(p, b, lay, "list", view, len(b.visible), b.list_scroll)
 
 
@@ -372,10 +348,8 @@ def _scrollbar(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout, name: str
     bar = vb.thumb(view, lay.row, scroll, rows, lay.scale)
     if bar is None:
         return
-    s = lay.scale
     hot = b.hover[0] == f"{name}_bar" or (b.dragging is not None and b.dragging[0] == name)
-    w = (6 if hot else 4) * s
-    p.rect(vb.Rect(view.right - w - 1 * s, bar.y, w, bar.h), COLORS["bar-hot" if hot else "bar"], w / 2)
+    ui_kit.draw_scrollbar(p, vb.Rect(view.right - 8 * lay.scale, view.y, 8 * lay.scale, view.h), bar, hot=hot, scale=lay.scale)
 
 
 def _telemetry_line(b: VfxBrowser, item: vb.VfxItem) -> str:
@@ -400,10 +374,9 @@ def _telemetry_line(b: VfxBrowser, item: vb.VfxItem) -> str:
 
 
 def _draw_preview(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout, now: float) -> None:
-    s, pane, stage, caption = lay.scale, lay.preview, lay.stage, lay.caption
-    p.rect(pane, COLORS["pane"], 6 * s)
+    s, stage, caption = lay.scale, lay.stage, lay.caption
     # Pure black (#000000), ZERO-grid preview stage!
-    p.rect(stage, STAGE_BG, 4 * s)
+    ui_kit.draw_stage(p, stage, s)
 
     item = b.shown
     if item is None:
@@ -457,11 +430,12 @@ def _draw_preview(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout, now: f
         COLORS["faint"],
     )
 
-    # Caption area below stage.
+    # Editorial caption area below stage.
     y = caption.top - lay.title * 0.9
     p.text(caption.x, y, p.fit(item.label, lay.title, caption.w), lay.title, COLORS["text"])
     y -= 18 * s
-    p.text(caption.x, y, p.fit(item.subtitle, lay.small, caption.w), lay.small, _badge_color(item))
+    ui_kit.draw_dot(p, caption.x + 3.5 * s, y + lay.small * 0.38, _badge_color(item), s, 3.0)
+    p.text(caption.x + 11 * s, y, p.fit(item.subtitle, lay.small, max(12.0, caption.w - 11 * s)), lay.small, COLORS["dim"])
     y -= 17 * s
     words = item.description.split()
     line = ""
@@ -482,43 +456,25 @@ def _draw_preview(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout, now: f
     if line and lines_drawn < 3:
         p.text(caption.x, y, p.fit(line, lay.small, caption.w), lay.small, COLORS["dim"])
 
-    # Action buttons: Apply and Apply & Close.
-    hot_apply = b.hover[0] == "apply"
-    p.rect(lay.apply_btn, COLORS["btn-sec-hot"] if hot_apply else COLORS["btn-sec"], 4 * s)
+    # Action buttons: matte dark Secondary + crisp pure-white Primary CTA.
     lbl_apply = "Add at Cursor" if item.kind == "utility" else "Apply"
-    p.text(
-        lay.apply_btn.x + (lay.apply_btn.w - p.width(lbl_apply, lay.text)) / 2,
-        _baseline(lay.apply_btn, lay.text),
-        lbl_apply,
-        lay.text,
-        COLORS["text"],
-    )
-
-    hot_close = b.hover[0] == "apply_close"
-    p.rect(lay.apply_close_btn, COLORS["btn-hot"] if hot_close else COLORS["btn"], 4 * s)
     lbl_close = "Add & Close" if item.kind == "utility" else "Apply & Close"
-    p.text(
-        lay.apply_close_btn.x + (lay.apply_close_btn.w - p.width(lbl_close, lay.text)) / 2,
-        _baseline(lay.apply_close_btn, lay.text),
-        lbl_close,
-        lay.text,
-        COLORS["text"],
-    )
+    ui_kit.draw_pill(p, lay.apply_btn, lbl_apply, lay.text, variant="sec", hot=b.hover[0] == "apply", scale=s, radius=8 * s)
+    ui_kit.draw_pill(p, lay.apply_close_btn, lbl_close, lay.text, variant="primary", hot=b.hover[0] == "apply_close", scale=s, radius=8 * s)
 
 
 def _draw_footer(p: clip_browser.Painter, b: VfxBrowser, lay: vb.Layout) -> None:
     s, f = lay.scale, lay.footer
-    p.rect(vb.Rect(f.x + lay.pad, f.top - 1, f.w - 2 * lay.pad, max(1, round(s))), COLORS["rule"])
     job = fx_previews.batch_job()
     if b.message:
-        p.text(f.x + lay.pad + 4 * s, _baseline(f, lay.small), p.fit(b.message, lay.small, f.w * 0.58), lay.small, COLORS["warn"])
+        p.text(f.x + 6 * s, _baseline(f, lay.small), p.fit(b.message, lay.small, f.w * 0.58), lay.small, COLORS["warn"])
     elif job is not None and job.running:
-        p.text(f.x + lay.pad + 4 * s, _baseline(f, lay.small), p.fit(job.progress, lay.small, f.w * 0.58), lay.small, COLORS["dim"])
+        p.text(f.x + 6 * s, _baseline(f, lay.small), p.fit(job.progress, lay.small, f.w * 0.58), lay.small, COLORS["dim"])
     else:
         hint = "Click Apply to audition live · Double-click or Enter to apply & close"
-        p.text(f.x + lay.pad + 4 * s, _baseline(f, lay.small), p.fit(hint, lay.small, f.w * 0.58), lay.small, COLORS["dim"])
+        p.text(f.x + 6 * s, _baseline(f, lay.small), p.fit(hint, lay.small, f.w * 0.58), lay.small, COLORS["hint"])
     keys = "Up/Down · Enter · Esc closes"
-    p.text(f.right - lay.pad - 4 * s - p.width(keys, lay.small), _baseline(f, lay.small), keys, lay.small, COLORS["faint"])
+    p.text(f.right - 6 * s - p.width(keys, lay.small), _baseline(f, lay.small), keys, lay.small, COLORS["hint"])
 
 
 # Active modal browser state.
