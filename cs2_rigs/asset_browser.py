@@ -1280,13 +1280,15 @@ def _draw_header(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout, 
 
 def _draw_rail(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) -> None:
     s, view = lay.scale, lay.rail
+    has_bar = ab.thumb(view, len(b.categories) * lay.row, b.rail_scroll, s) is not None
+    right_pad = (ab.SCROLLBAR_GRAB + 3) * s if has_bar else 2 * s
     with p.clipped(view):
         for idx, node in enumerate(b.categories):
             r = ab.rail_row_rect(view, lay.row, b.rail_scroll, idx)
             if r.top < view.y or r.y > view.top:
                 continue
             active = node.key == b.category
-            row_pill = r.inset(1 * s, 2 * s)
+            row_pill = ab.Rect(r.x, r.y + 2 * s, max(12.0, r.w - right_pad), max(4.0, r.h - 4 * s))
             if active:
                 p.rect(row_pill, COLORS["selected"], 7 * s)
             elif b.hover == ("rail", idx):
@@ -1298,14 +1300,14 @@ def _draw_rail(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) ->
                 num = f"{count:,}"
             pill_left = ui_kit.draw_count_pill(
                 p,
-                r.right - 8 * s,
+                row_pill.right - 7 * s,
                 r.y + r.h * 0.5,
                 num,
                 max(8, round(lay.small * 0.92)),
                 active=active,
                 scale=s,
             )
-            tx = r.x + 10 * s
+            tx = row_pill.x + 10 * s
             room = max(12.0, pill_left - 8 * s - tx)
             txt_col = COLORS["selected-text"] if active else (COLORS["text"] if count else COLORS["dim"])
             p.text(

@@ -283,33 +283,17 @@ def draw_browser(p: Painter, b: Browser, width: float, height: float, scale: flo
     s = lay.scale
     p.rect(cb.Rect(0, 0, width, height), COLORS["shade"])
 
-    # Tightly spaced floating islands: header bar | left-center list island | right preview island | bottom action dock.
-    gap = min(round(ut.ISLAND_GAP * s), max(4 * s, lay.preview.x - lay.list.right))
-    hdr_r = cb.Rect(lay.panel.x, lay.header.y + 4 * s, lay.panel.w, max(24 * s, lay.header.h - 2 * s))
-    ui_kit.draw_island(p, hdr_r, s, radius=min(hdr_r.h * 0.36, 12 * s))
-
-    pad_t = round(5 * s)
-    mid_y = lay.preview.y - round(2 * s)
-    mid_h = lay.preview.h + pad_t + round(2 * s)
-    main_r = cb.Rect(
-        lay.panel.x,
-        mid_y,
-        max(40 * s, lay.preview.x - lay.panel.x - gap),
-        mid_h,
-    )
-    ui_kit.draw_island(p, main_r, s)
+    # Four native floating islands drawn at exact layout rects (zero offset collisions).
+    ui_kit.draw_island(p, lay.header, s, radius=min(lay.header.h * 0.36, 13 * s))
+    ui_kit.draw_island(p, lay.main, s)
     div_x = lay.tree.right + (lay.list.x - lay.tree.right) * 0.5
-    p.rect(cb.Rect(div_x, main_r.y + 10 * s, max(1.0, round(s)), max(0.0, main_r.h - 20 * s)), COLORS["rule"])
-
-    prev_r = cb.Rect(lay.preview.x, mid_y, lay.preview.w, mid_h)
-    ui_kit.draw_island(p, prev_r, s)
-
-    ftr_r = cb.Rect(lay.panel.x, lay.footer.y - round(2 * s), lay.panel.w, max(24 * s, lay.footer.h - 4 * s))
-    ui_kit.draw_island(p, ftr_r, s, radius=min(ftr_r.h * 0.36, 12 * s))
+    p.rect(cb.Rect(div_x, lay.main.y + lay.pad, max(1.0, round(s)), max(0.0, lay.main.h - 2 * lay.pad)), COLORS["rule"])
+    ui_kit.draw_island(p, lay.preview, s)
+    ui_kit.draw_island(p, lay.footer, s, radius=min(lay.footer.h * 0.36, 13 * s))
 
     _draw_header(p, b, lay)
-    _draw_tree(p, b, lay)
     _draw_search(p, b, lay, now)
+    _draw_tree(p, b, lay)
     _draw_list(p, b, lay)
     _draw_preview(p, b, lay, now)
     _draw_footer(p, b, lay)
@@ -325,43 +309,52 @@ def _baseline(r: cb.Rect, size: float) -> float:
 
 def _draw_header(p: Painter, b: Browser, lay: cb.Layout) -> None:
     s, h = lay.scale, lay.header
-    x = h.x + lay.pad + 4 * s
-    p.text(x, _baseline(h, lay.title), "Browse Clips", lay.title, COLORS["text"])
-    x += p.width("Browse Clips", lay.title) + 14 * s
+    x = h.x + lay.pad + 2 * s
+    title = "Browse Clips"
+    p.text(x, _baseline(h, lay.title), title, lay.title, COLORS["text"])
+    x += p.width(title, lay.title) + 12 * s
     usable = sum(1 for clip in b.clips if clip.usable_for(b.mode))
     kind = "first-person" if b.mode == "viewmodel" else "agents"
-    p.text(x, _baseline(h, lay.small), f"{usable} clips for {kind}", lay.small, COLORS["dim"])
+    summary = f"{usable:,} clips for {kind}"
+    max_sum_w = max(0.0, lay.search.x - x - 14 * s)
+    if max_sum_w > 40 * s:
+        fitted_sum = p.fit(summary, lay.small, max_sum_w)
+        p.text(x, _baseline(h, lay.small), fitted_sum, lay.small, COLORS["dim"])
+        x += p.width(fitted_sum, lay.small) + 14 * s
     if b.weapon:
-        note = f"Holding {b.weapon.replace('_', ' ')}: {b.family} clips fit"
-        room = lay.close.x - lay.pad
-        w = p.width(note, lay.small)
-        ui_kit.draw_dot(p, room - w - 9 * s, h.y + h.h / 2, COLORS["t"], s, 3.2)
-        p.text(room - w, _baseline(h, lay.small), note, lay.small, COLORS["dim"])
-    ui_kit.draw_close_button(p, lay.close.inset(4 * s), hot=b.hover[0] == "close", scale=s)
+        note = f"Holding {b.weapon.replace('_', ' ')} · {b.family} fits"
+        avail_note = lay.search.x - x - 24 * s
+        if avail_note > 64 * s:
+            ui_kit.draw_dot(p, x + 3.5 * s, h.y + h.h * 0.5, COLORS["t"], s, 3.0)
+            p.text(x + 11 * s, _baseline(h, lay.small), p.fit(note, lay.small, avail_note), lay.small, COLORS["dim"])
+    ui_kit.draw_close_button(p, lay.close, hot=b.hover[0] == "close", scale=s)
 
 
 def _draw_tree(p: Painter, b: Browser, lay: cb.Layout) -> None:
     s, view = lay.scale, lay.tree
+    has_bar = cb.thumb(view, lay.row, b.tree_scroll, len(b.tree), s) is not None
+    right_pad = (cb.SCROLLBAR_GRAB + 3) * s if has_bar else 2 * s
     with p.clipped(view):
         for index, node in enumerate(b.tree):
             r = cb.row_rect(view, lay.row, b.tree_scroll, index)
             if r.top < view.y or r.y > view.top:
                 continue
+            row_pill = cb.Rect(r.x, r.y + 1.5 * s, max(12.0, r.w - right_pad), max(4.0, r.h - 3 * s))
             active = index == b.node
             if active:
-                p.rect(r.inset(1 * s, 1.5 * s), COLORS["selected"], 7 * s)
+                p.rect(row_pill, COLORS["selected"], 7 * s)
             elif b.hover == ("tree", index):
-                p.rect(r.inset(1 * s, 1.5 * s), COLORS["hover"], 7 * s)
+                p.rect(row_pill, COLORS["hover"], 7 * s)
             count = b.counts[index]
             group = node.depth == 0
             if active:
                 colour = COLORS["selected-text"]
             else:
                 colour = COLORS["faint"] if node.dimmed else COLORS["text"] if group or count else COLORS["dim"]
-            x = r.x + (9 + 14 * node.depth) * s
+            x = row_pill.x + (9 + 14 * node.depth) * s
             pill_left = ui_kit.draw_count_pill(
                 p,
-                r.right - 8 * s,
+                row_pill.right - 7 * s,
                 r.y + r.h * 0.5,
                 str(count),
                 max(8, round(lay.small * 0.90)),
@@ -380,15 +373,16 @@ def _draw_tree(p: Painter, b: Browser, lay: cb.Layout) -> None:
 
 def _draw_search(p: Painter, b: Browser, lay: cb.Layout, now: float) -> None:
     s, r = lay.scale, lay.search
+    search_active = bool(b.query or b.hover[0] == "search")
     ui_kit.draw_search_field(
         p,
         r,
         b.query,
         "Search clips...",
-        lay.text,
-        focused=True,
+        lay.small,
+        focused=search_active,
         caret_visible=(now % 1.0 < 0.6),
-        right_label=f"{len(b.visible)} shown",
+        right_label=f"{len(b.visible):,} shown",
         right_size=lay.small,
         scale=s,
     )
@@ -397,6 +391,8 @@ def _draw_search(p: Painter, b: Browser, lay: cb.Layout, now: float) -> None:
 def _draw_list(p: Painter, b: Browser, lay: cb.Layout) -> None:
     s, view = lay.scale, lay.list
     node = b.tree[b.node]
+    has_bar = cb.thumb(view, lay.row, b.list_scroll, len(b.visible), s) is not None
+    right_pad = (cb.SCROLLBAR_GRAB + 3) * s if has_bar else 2 * s
     with p.clipped(view):
         if not b.visible:
             message = f"No clips match “{b.query}” here" if b.query else "No clips here"
@@ -407,16 +403,17 @@ def _draw_list(p: Painter, b: Browser, lay: cb.Layout) -> None:
             if r.top < view.y:
                 break
             clip = b.visible[index]
+            row_pill = cb.Rect(r.x, r.y + 1.5 * s, max(12.0, r.w - right_pad), max(4.0, r.h - 3 * s))
             focused = index == b.focus and b.hover[0] != "list"
             hovered = index == b.focus and b.hover[0] == "list"
             if focused:
-                ui_kit.draw_bordered_rect(p, r.inset(1 * s, 1.5 * s), COLORS["row-focus"], COLORS["row-focus-border"], 7 * s, max(1.0, round(s)))
+                ui_kit.draw_bordered_rect(p, row_pill, COLORS["row-focus"], COLORS["row-focus-border"], 7 * s, max(1.0, round(s)))
             elif hovered:
-                p.rect(r.inset(1 * s, 1.5 * s), COLORS["hover"], 7 * s)
+                p.rect(row_pill, COLORS["hover"], 7 * s)
             if b.first_folder and clip.folder == b.first_folder:
-                ui_kit.draw_dot(p, r.x + 6 * s, r.y + r.h * 0.5, COLORS["t"], s, 2.5)
-            x = r.x + 14 * s
-            right = r.right - 16 * s  # clear of the scrollbar
+                ui_kit.draw_dot(p, row_pill.x + 8 * s, r.y + r.h * 0.5, COLORS["t"], s, 2.5)
+            x = row_pill.x + 16 * s
+            right = row_pill.right - 8 * s
             verdict = cb.verdict(b.status, clip)
             if verdict:
                 right = _badge(p, lay, right, r, verdict, active=False) - 8 * s
@@ -435,14 +432,15 @@ def _badge(p: Painter, lay: cb.Layout, right: float, row: cb.Rect, verdict: str,
     """A small coloured pill ending at `right`; returns where it starts."""
     s = lay.scale
     text = cb.badge(verdict)
-    size = round(lay.small * 0.9)
-    w = p.width(text, size) + 12 * s
-    h = round(16 * s)
+    size = round(lay.small * 0.88)
+    tw = p.width(text, size)
+    w = tw + 16 * s
+    h = round(17 * s)
     r = cb.Rect(right - w, row.y + (row.h - h) / 2, w, h)
     colour = COLORS["selected-text"] if active else VERDICT_COLORS.get(verdict, COLORS["dim"])
     if verdict not in QUIET_VERDICTS:
         p.rect(r, COLORS["count-pill-active"] if active else COLORS["badge"], h / 2)
-    p.text(r.x + 6 * s, _baseline(r, size), text, size, colour)
+    p.text(r.x + (r.w - tw) * 0.5, _baseline(r, size), text, size, colour)
     return r.x
 
 
@@ -458,8 +456,8 @@ def _draw_preview(p: Painter, b: Browser, lay: cb.Layout, now: float) -> None:
     s, pane, stage = lay.scale, lay.preview, lay.stage
     ui_kit.draw_stage(p, stage, s)
     clip = b.shown
-    pad = 14 * s
-    title_y = pane.top - pad - lay.title * 0.8
+    pad = lay.pad
+    title_y = pane.top - pad - lay.title * 0.85
     if clip is None:
         message = "Hover a clip to preview it"
         p.text(stage.x + (stage.w - p.width(message, lay.text)) / 2, stage.y + stage.h / 2, message, lay.text, COLORS["dim"])

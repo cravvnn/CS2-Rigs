@@ -355,24 +355,11 @@ def draw_browser(
     s = lay.scale
     p.rect(mb.Rect(0, 0, width, height), COLORS["shade"])
 
-    gap = min(round(ut.ISLAND_GAP * s), max(4 * s, lay.inspector.x - lay.grid.right))
-    hdr_r = mb.Rect(lay.panel.x, lay.header.y + 4 * s, lay.panel.w, max(24 * s, lay.header.h - 2 * s))
-    ui_kit.draw_island(p, hdr_r, s, radius=min(hdr_r.h * 0.36, 12 * s))
-
-    pad_v = round(5 * s)
-    mid_y = lay.inspector.y - pad_v
-    mid_h = lay.inspector.h + 2 * pad_v
-    gallery_r = mb.Rect(
-        lay.panel.x,
-        mid_y,
-        max(40 * s, lay.inspector.x - lay.panel.x - gap),
-        mid_h,
-    )
-    ui_kit.draw_island(p, gallery_r, s)
+    ui_kit.draw_island(p, lay.header, s, radius=min(lay.header.h * 0.36, 13 * s))
+    ui_kit.draw_island(p, lay.gallery, s)
     div_x = lay.rail.right + (lay.grid.x - lay.rail.right) * 0.5
-    p.rect(mb.Rect(div_x, gallery_r.y + 10 * s, max(1.0, round(s)), max(0.0, gallery_r.h - 20 * s)), COLORS["rule"])
-
-    ui_kit.draw_island(p, mb.Rect(lay.inspector.x, mid_y, lay.inspector.w, mid_h), s)
+    p.rect(mb.Rect(div_x, lay.gallery.y + lay.pad, max(1.0, round(s)), max(0.0, lay.gallery.h - 2 * lay.pad)), COLORS["rule"])
+    ui_kit.draw_island(p, lay.inspector, s)
 
     _draw_header(p, b, lay, now)
     _draw_rail(p, b, lay)
@@ -387,14 +374,16 @@ def draw_browser(
 
 def _draw_header(p: clip_browser.Painter, b: MapBrowser, lay: mb.MapLayout, now: float) -> None:
     s, h = lay.scale, lay.header
-    x = h.x + lay.pad + 4 * s
+    x = h.x + lay.pad + 2 * s
     title = "CS2 Maps"
     p.text(x, _baseline(h, lay.title), title, lay.title, COLORS["text"])
-    x += p.width(title, lay.title) + 14 * s
+    x += p.width(title, lay.title) + 12 * s
     total = b.counts.get(mb.ALL_CATEGORY, len(b.items))
     built_n = sum(1 for item in b.items if item.built)
     summary = f"{total:,} maps" + (f" · {built_n} built" if built_n else "")
-    p.text(x, _baseline(h, lay.small), summary, lay.small, COLORS["dim"])
+    max_sum_w = max(0.0, lay.search.x - x - 14 * s)
+    if max_sum_w > 40 * s:
+        p.text(x, _baseline(h, lay.small), p.fit(summary, lay.small, max_sum_w), lay.small, COLORS["dim"])
 
     search_active = bool(b.query or b.hover[0] == "search")
     ui_kit.draw_search_field(
@@ -405,34 +394,39 @@ def _draw_header(p: clip_browser.Painter, b: MapBrowser, lay: mb.MapLayout, now:
         lay.small,
         focused=search_active,
         caret_visible=search_active and (now % 1.0 < 0.6),
+        right_label=f"{len(b.visible):,} shown",
+        right_size=lay.small,
         scale=s,
     )
-    ui_kit.draw_close_button(p, lay.close.inset(4 * s), hot=b.hover[0] == "close", scale=s)
+    ui_kit.draw_close_button(p, lay.close, hot=b.hover[0] == "close", scale=s)
 
 
 def _draw_rail(p: clip_browser.Painter, b: MapBrowser, lay: mb.MapLayout) -> None:
     s, view = lay.scale, lay.rail
+    has_bar = mb.thumb(view, len(b.categories) * lay.row, b.rail_scroll, s) is not None
+    right_pad = (mb.SCROLLBAR_GRAB + 3) * s if has_bar else 2 * s
     with p.clipped(view):
         for idx, node in enumerate(b.categories):
             r = mb.rail_row_rect(view, lay.row, b.rail_scroll, idx)
             if r.top < view.y or r.y > view.top:
                 continue
+            row_pill = mb.Rect(r.x, r.y + 1.5 * s, max(12.0, r.w - right_pad), max(4.0, r.h - 3 * s))
             active = node.key == b.category
             if active:
-                p.rect(r.inset(2 * s, 1.5 * s), COLORS["selected"], 7 * s)
+                p.rect(row_pill, COLORS["selected"], 7 * s)
             elif b.hover == ("rail", idx):
-                p.rect(r.inset(2 * s, 1.5 * s), COLORS["hover"], 7 * s)
+                p.rect(row_pill, COLORS["hover"], 7 * s)
             count = b.counts.get(node.key, 0)
             pill_left = ui_kit.draw_count_pill(
                 p,
-                r.right - 8 * s,
+                row_pill.right - 7 * s,
                 r.y + r.h * 0.5,
                 f"{count:,}",
                 max(8, round(lay.small * 0.90)),
                 active=active,
                 scale=s,
             )
-            tx = r.x + 10 * s
+            tx = row_pill.x + 10 * s
             room = max(12.0, pill_left - 8 * s - tx)
             txt_col = COLORS["selected-text"] if active else (COLORS["text"] if count else COLORS["dim"])
             p.text(tx, _baseline(r, lay.text), p.fit(node.label, lay.text, room), lay.text, txt_col)
@@ -610,23 +604,68 @@ def _draw_inspector(p: clip_browser.Painter, b: MapBrowser, lay: mb.MapLayout) -
             p.text(lay.angle_label.x + (lay.angle_label.w - aw) * 0.5, _baseline(lay.angle_label, lay.small), angle_txt, lay.small, COLORS["dim"])
             ui_kit.draw_pill(p, lay.next_angle_btn, "Next >", lay.small, variant="sec", hot=b.hover[0] == "next_angle", scale=s, radius=6 * s)
 
-        y = meta.top - lay.title
-        p.text(meta.x, y, p.fit(item.label, lay.title + 1 * s, meta.w), lay.title + 1 * s, COLORS["text"])
-        y -= 19 * s
+            # Clickable 16:9 multi-angle thumbnail filmstrip (turns empty void into a live angle switcher).
+            strip_rects = mb.angle_strip_rects(lay, n_shots)
+            if strip_rects:
+                cur_idx = b.angle_index % n_shots
+                thumb_draws: list[tuple[mb.Rect, Any]] = []
+                for idx, srect in enumerate(strip_rects):
+                    is_cur = idx == cur_idx
+                    is_hot = b.hover == ("angle_thumb", idx)
+                    border = COLORS["card-sel-border"] if is_cur else (COLORS["card-hover-border"] if is_hot else COLORS["stage-border"])
+                    bw = max(1.5, round(1.5 * s)) if is_cur else max(1.0, round(s))
+                    ui_kit.draw_bordered_rect(p, srect, STAGE_BG, border, 5 * s, bw)
+                    svtex = item.screenshots[idx]
+                    stex = b.screenshot_texture(svtex, priority=False)
+                    if stex is not None:
+                        thumb_draws.append((srect.inset(bw), stex))
+                    else:
+                        num_s = str(idx + 1)
+                        nw = p.width(num_s, lay.small)
+                        p.text(srect.x + (srect.w - nw) * 0.5, _baseline(srect, lay.small), num_s, lay.small, COLORS["faint"])
+                if thumb_draws:
+                    p.flush()
+                    for tbox, ttex in thumb_draws:
+                        _draw_shot_fitted(tbox, ttex, pad=0.0)
+
+        # Structured editorial map specification block inside `lay.meta`.
+        hero_sz = round(lay.title + 3 * s)
+        y = meta.top - hero_sz
+        p.text(meta.x, y, p.fit(item.label, hero_sz, meta.w), hero_sz, COLORS["text"])
+        y -= 18 * s
         cat_col = _category_color(item.category)
         src_label = "Steam Workshop" if item.source == "workshop" else "Official CS2"
         ui_kit.draw_dot(p, meta.x + 3.5 * s, y + lay.small * 0.38, cat_col, s, 3.0)
         p.text(meta.x + 11 * s, y, p.fit(f"{item.category_label} · {src_label}", lay.small, max(12.0, meta.w - 11 * s)), lay.small, COLORS["dim"])
-        y -= 17 * s
-        p.text(meta.x, y, p.fit(f"Map ID: {item.name}", lay.small, meta.w), lay.small, COLORS["dim"])
-        y -= 17 * s
-        if item.built:
-            status_line = "Cached .blend Ready · Lightmaps Ready" if item.lightmaps_ready else "Cached .blend Ready"
-            status_col = COLORS["badge-built"]
+
+        y -= 14 * s
+        card_h = max(0.0, y - meta.y)
+        if card_h >= 66 * s:
+            spec_r = mb.Rect(meta.x, meta.y, meta.w, card_h)
+            ui_kit.draw_bordered_rect(p, spec_r, COLORS["card-bg"], COLORS["rule"], 8 * s, max(1.0, round(s)))
+            rows = [
+                ("Map ID", item.name, COLORS["text"]),
+                (
+                    "Library",
+                    "Cached .blend · Lightmaps Ready" if (item.built and item.lightmaps_ready) else ("Cached .blend Ready" if item.built else "Builds once on first Add Map"),
+                    COLORS["badge-built"] if item.built else COLORS["dim"],
+                ),
+                ("Angles", f"{n_shots} × 1080p CS2 captures" if n_shots > 1 else ("1 × 1080p capture" if n_shots == 1 else "None bundled"), COLORS["dim"]),
+                ("Lighting", "CS2 Sun, Skybox & Cubemaps" if b.map_sky else "Geometry Only (no sky override)", COLORS["dim"]),
+            ]
+            row_h = min(round(26 * s), (spec_r.h - 14 * s) / len(rows))
+            block_h = row_h * len(rows)
+            top_start = spec_r.y + (spec_r.h + block_h) * 0.5
+            lbl_col_w = round(68 * s)
+            for idx_r, (k, v, vcol) in enumerate(rows):
+                ry = top_start - (idx_r + 1) * row_h
+                rr = mb.Rect(spec_r.x + 12 * s, ry, spec_r.w - 24 * s, row_h)
+                p.text(rr.x, _baseline(rr, lay.small), k, lay.small, COLORS["faint"])
+                p.text(rr.x + lbl_col_w, _baseline(rr, lay.small), p.fit(v, lay.small, max(16.0, rr.w - lbl_col_w)), lay.small, vcol)
         else:
-            status_line = "Builds once into cached .blend on first Add Map"
-            status_col = COLORS["faint"]
-        p.text(meta.x, y, p.fit(status_line, lay.small, meta.w), lay.small, status_col)
+            y -= 4 * s
+            status_line = "Cached .blend Ready" if item.built else f"{item.name} · Builds on first Add Map"
+            p.text(meta.x, y, p.fit(status_line, lay.small, meta.w), lay.small, COLORS["badge-built"] if item.built else COLORS["dim"])
 
     _draw_toggle(p, lay.link_toggle, "Link", b.link_map, b.hover[0] == "link_toggle", lay)
     _draw_toggle(p, lay.sky_toggle, "Map Sky & Lights", b.map_sky, b.hover[0] == "sky_toggle", lay)
@@ -809,6 +848,7 @@ class CS2RIG_OT_browse_maps(bpy.types.Operator):
             grid_scroll=browser.grid_scroll,
             has_selection=browser.shown is not None,
             has_multi_angles=has_multi,
+            angle_count=len(browser.shown.screenshots) if browser.shown is not None else 0,
         )
         context.area.tag_redraw()
         return self._handle(context, event, browser, lay, target)
@@ -895,6 +935,11 @@ class CS2RIG_OT_browse_maps(bpy.types.Operator):
                 return {"RUNNING_MODAL"}
             if kind == "next_angle":
                 browser.step_angle(1)
+                return {"RUNNING_MODAL"}
+            if kind == "angle_thumb" and browser.shown is not None and 0 <= index < len(browser.shown.screenshots):
+                browser.angle_index = index
+                if browser.worker is not None:
+                    browser.worker.request(browser.shown.screenshots[index], priority=True)
                 return {"RUNNING_MODAL"}
             if kind == "link_toggle":
                 browser.link_map = not browser.link_map

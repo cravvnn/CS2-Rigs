@@ -133,6 +133,9 @@ class RadarLayout:
     title: float
     body: float
     small: float
+    top_island: Rect = Rect(0.0, 0.0, 0.0, 0.0)
+    radar_island: Rect = Rect(0.0, 0.0, 0.0, 0.0)
+    gap: float = 10.0
 
 
 def _strip_comments(text: str) -> str:
@@ -499,10 +502,11 @@ def layout(
     avail_h = max(360.0 * s, height - cov_bottom - cov_top - 36.0 * s)
 
     pad = 12.0 * s
+    gap = round(10.0 * s)
     header_h = 38.0 * s
-    toolbar_h = 34.0 * s
+    toolbar_h = 36.0 * s
     footer_h = 30.0 * s
-    chrome_h = header_h + toolbar_h + footer_h + pad * 2.0
+    chrome_h = header_h + toolbar_h + footer_h + 2.0 * gap + pad * 2.0
 
     # Square radar stage sized to fit comfortably in the viewport.
     target_square = min(avail_w - pad * 2.0, avail_h - chrome_h, 740.0 * s)
@@ -515,17 +519,24 @@ def layout(
     panel = Rect(px, py, panel_w, panel_h)
 
     header = Rect(panel.x, panel.top - header_h, panel.w, header_h)
-    close_sz = header_h
-    close = Rect(header.right - close_sz, header.y, close_sz, close_sz)
+    close_sz = min(28.0 * s, max(16.0, header_h - 10.0 * s))
+    close = Rect(header.right - pad - close_sz, header.y + (header.h - close_sz) * 0.5, close_sz, close_sz)
 
     toolbar = Rect(panel.x, header.y - toolbar_h, panel.w, toolbar_h)
+    top_island = Rect(panel.x, toolbar.y, panel.w, header_h + toolbar_h)
     footer = Rect(panel.x, panel.y, panel.w, footer_h)
 
+    radar_island = Rect(
+        panel.x,
+        footer.top + gap,
+        panel.w,
+        max(64.0, top_island.y - gap - (footer.top + gap)),
+    )
     stage = Rect(
-        panel.x + pad,
-        footer.top + pad,
-        max(64.0, panel.w - pad * 2.0),
-        max(64.0, toolbar.y - footer.top - pad * 2.0),
+        radar_island.x + pad,
+        radar_island.y + pad,
+        max(64.0, radar_island.w - pad * 2.0),
+        max(64.0, radar_island.h - pad * 2.0),
     )
     side = min(stage.w, stage.h)
     radar = Rect(
@@ -537,8 +548,8 @@ def layout(
 
     # Toolbar buttons: 3 mode toggles on the left, Reset Crop on the right, Upper/Lower before Reset Crop.
     btn_h = toolbar_h - 10.0 * s
-    btn_y = toolbar.y + 5.0 * s
-    gap = 6.0 * s
+    btn_y = toolbar.y + (toolbar.h - btn_h) * 0.5
+    btn_gap = 6.0 * s
     cursor_x = toolbar.x + pad
 
     mode_widths = {
@@ -550,7 +561,7 @@ def layout(
     for mode_key, _label in MODES:
         bw = mode_widths[mode_key]
         mode_buttons.append((mode_key, Rect(cursor_x, btn_y, bw, btn_h)))
-        cursor_x += bw + gap
+        cursor_x += bw + btn_gap
 
     reset_w = 82.0 * s
     reset_crop_btn = Rect(toolbar.right - pad - reset_w, btn_y, reset_w, btn_h)
@@ -558,7 +569,7 @@ def layout(
     level_buttons: list[tuple[str, Rect]] = []
     if has_lower:
         lw = 54.0 * s
-        lower_rect = Rect(reset_crop_btn.x - gap - lw, btn_y, lw, btn_h)
+        lower_rect = Rect(reset_crop_btn.x - btn_gap - lw, btn_y, lw, btn_h)
         upper_rect = Rect(lower_rect.x - 2.0 * s - lw, btn_y, lw, btn_h)
         level_buttons = [(LEVEL_UPPER, upper_rect), (LEVEL_LOWER, lower_rect)]
 
@@ -578,6 +589,9 @@ def layout(
         title=14.0 * s,
         body=12.0 * s,
         small=11.0 * s,
+        top_island=top_island,
+        radar_island=radar_island,
+        gap=gap,
     )
 
 

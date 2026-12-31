@@ -198,28 +198,15 @@ def draw_browser(
     s = lay.scale
     p.rect(sb.Rect(0, 0, width, height), COLORS["shade"])
 
-    gap = min(round(ut.ISLAND_GAP * s), max(4 * s, lay.preview.x - lay.list.right))
-    hdr_r = sb.Rect(lay.panel.x, lay.header.y + 4 * s, lay.panel.w, max(24 * s, lay.header.h - 2 * s))
-    ui_kit.draw_island(p, hdr_r, s, radius=min(hdr_r.h * 0.36, 12 * s))
-
-    pad_v = round(5 * s)
-    mid_y = lay.preview.y - pad_v
-    mid_h = lay.preview.h + 2 * pad_v
-    main_r = sb.Rect(
-        lay.panel.x,
-        mid_y,
-        max(40 * s, lay.preview.x - lay.panel.x - gap),
-        mid_h,
-    )
-    ui_kit.draw_island(p, main_r, s)
+    ui_kit.draw_island(p, lay.header, s, radius=min(lay.header.h * 0.36, 13 * s))
+    ui_kit.draw_island(p, lay.main, s)
     div_x = lay.tree.right + (lay.list.x - lay.tree.right) * 0.5
-    p.rect(sb.Rect(div_x, main_r.y + 10 * s, max(1.0, round(s)), max(0.0, main_r.h - 20 * s)), COLORS["rule"])
-
-    ui_kit.draw_island(p, sb.Rect(lay.preview.x, mid_y, lay.preview.w, mid_h), s)
+    p.rect(sb.Rect(div_x, lay.main.y + lay.pad, max(1.0, round(s)), max(0.0, lay.main.h - 2 * lay.pad)), COLORS["rule"])
+    ui_kit.draw_island(p, lay.preview, s)
 
     _draw_header(p, b, lay)
-    _draw_tree(p, b, lay)
     _draw_search(p, b, lay, now)
+    _draw_tree(p, b, lay)
     _draw_list(p, b, lay)
     _draw_preview(p, b, lay)
     _draw_footer(p, b, lay)
@@ -230,36 +217,41 @@ def draw_browser(
 
 def _draw_header(p: clip_browser.Painter, b: StudioBrowser, lay: sb.BrowseLayout) -> None:
     s, h = lay.scale, lay.header
-    x = h.x + lay.pad + 4 * s
+    x = h.x + lay.pad + 2 * s
     title = "Studio Looks & HDRIs"
     p.text(x, _baseline(h, lay.title), title, lay.title, COLORS["text"])
-    x += p.width(title, lay.title) + 14 * s
+    x += p.width(title, lay.title) + 12 * s
     n_studio = sum(1 for item in b.items if item.kind == "studio")
     n_hdri = sum(1 for item in b.items if item.kind == "hdri")
     summary = f"{n_studio} studio looks · {n_hdri} HDRIs"
-    p.text(x, _baseline(h, lay.small), summary, lay.small, COLORS["dim"])
-    ui_kit.draw_close_button(p, lay.close.inset(4 * s), hot=b.hover[0] == "close", scale=s)
+    max_sum_w = max(0.0, lay.search.x - x - 14 * s)
+    if max_sum_w > 40 * s:
+        p.text(x, _baseline(h, lay.small), p.fit(summary, lay.small, max_sum_w), lay.small, COLORS["dim"])
+    ui_kit.draw_close_button(p, lay.close, hot=b.hover[0] == "close", scale=s)
 
 
 def _draw_tree(p: clip_browser.Painter, b: StudioBrowser, lay: sb.BrowseLayout) -> None:
     s, view = lay.scale, lay.tree
+    has_bar = sb.thumb(view, lay.row, b.tree_scroll, len(b.tree), s) is not None
+    right_pad = (sb.SCROLLBAR_GRAB + 3) * s if has_bar else 2 * s
     with p.clipped(view):
         for index, node in enumerate(b.tree):
             r = sb.row_rect(view, lay.row, b.tree_scroll, index)
             if r.top < view.y or r.y > view.top:
                 continue
+            row_pill = sb.Rect(r.x, r.y + 1.5 * s, max(12.0, r.w - right_pad), max(4.0, r.h - 3 * s))
             active = index == b.node
             if active:
-                p.rect(r.inset(1 * s, 1.5 * s), COLORS["selected"], 7 * s)
+                p.rect(row_pill, COLORS["selected"], 7 * s)
             elif b.hover == ("tree", index):
-                p.rect(r.inset(1 * s, 1.5 * s), COLORS["hover"], 7 * s)
+                p.rect(row_pill, COLORS["hover"], 7 * s)
             count = b.counts.get(node.key, 0)
             group = node.depth == 0
             colour = COLORS["selected-text"] if active else (COLORS["faint"] if node.dimmed else COLORS["text"] if group or count else COLORS["dim"])
-            x = r.x + (9 + 14 * node.depth) * s
+            x = row_pill.x + (9 + 14 * node.depth) * s
             pill_left = ui_kit.draw_count_pill(
                 p,
-                r.right - 8 * s,
+                row_pill.right - 7 * s,
                 r.y + r.h * 0.5,
                 str(count),
                 max(8, round(lay.small * 0.90)),
@@ -275,13 +267,14 @@ def _draw_tree(p: clip_browser.Painter, b: StudioBrowser, lay: sb.BrowseLayout) 
 
 def _draw_search(p: clip_browser.Painter, b: StudioBrowser, lay: sb.BrowseLayout, now: float) -> None:
     s, r = lay.scale, lay.search
+    search_active = bool(b.query or b.hover[0] == "search")
     ui_kit.draw_search_field(
         p,
         r,
         b.query,
         "Search looks & HDRIs...",
-        lay.text,
-        focused=True,
+        lay.small,
+        focused=search_active,
         caret_visible=(now % 1.0 < 0.6),
         right_label=f"{len(b.visible)} shown",
         right_size=lay.small,
@@ -299,6 +292,8 @@ def _badge_color(item: sb.LookItem) -> tuple[float, float, float, float]:
 
 def _draw_list(p: clip_browser.Painter, b: StudioBrowser, lay: sb.BrowseLayout) -> None:
     s, view = lay.scale, lay.list
+    has_bar = sb.thumb(view, lay.row, b.list_scroll, len(b.visible), s) is not None
+    right_pad = (sb.SCROLLBAR_GRAB + 3) * s if has_bar else 2 * s
     with p.clipped(view):
         if not b.visible:
             node = b.tree[b.node]
@@ -310,13 +305,14 @@ def _draw_list(p: clip_browser.Painter, b: StudioBrowser, lay: sb.BrowseLayout) 
             if r.top < view.y:
                 break
             item = b.visible[index]
+            row_pill = sb.Rect(r.x, r.y + 1.5 * s, max(12.0, r.w - right_pad), max(4.0, r.h - 3 * s))
             focused = index == b.focus
             if focused:
-                ui_kit.draw_bordered_rect(p, r.inset(1 * s, 1.5 * s), COLORS["row-focus"], COLORS["row-focus-border"], 7 * s, max(1.0, round(s)))
+                ui_kit.draw_bordered_rect(p, row_pill, COLORS["row-focus"], COLORS["row-focus-border"], 7 * s, max(1.0, round(s)))
             elif b.hover == ("list", index):
-                p.rect(r.inset(1 * s, 1.5 * s), COLORS["hover"], 7 * s)
+                p.rect(row_pill, COLORS["hover"], 7 * s)
 
-            x = r.x + 10 * s
+            x = row_pill.x + 10 * s
             if item.swatches:
                 sw_w = 5 * s
                 sw_h = 11 * s
@@ -325,14 +321,15 @@ def _draw_list(p: clip_browser.Painter, b: StudioBrowser, lay: sb.BrowseLayout) 
                     p.rect(sb.Rect(x + idx * (sw_w + 1.5 * s), sw_y, sw_w, sw_h), (*rgb, 1.0), 2 * s)
                 x += len(item.swatches[:3]) * (sw_w + 1.5 * s) + 7 * s
 
-            right = r.right - 16 * s
+            right = row_pill.right - 8 * s
             if item.badge:
-                size = round(lay.small * 0.85)
-                bw = p.width(item.badge, size) + 10 * s
-                bh = round(15 * s)
+                size = round(lay.small * 0.84)
+                tw = p.width(item.badge, size)
+                bw = tw + 16 * s
+                bh = round(17 * s)
                 br = sb.Rect(right - bw, r.y + (r.h - bh) / 2, bw, bh)
                 p.rect(br, COLORS["badge"], bh / 2)
-                p.text(br.x + 5 * s, _baseline(br, size), item.badge, size, _badge_color(item))
+                p.text(br.x + (br.w - tw) * 0.5, _baseline(br, size), item.badge, size, _badge_color(item))
                 right = br.x - 8 * s
 
             name = p.fit(item.label, lay.text, max(20 * s, right - x))

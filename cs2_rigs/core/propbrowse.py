@@ -907,6 +907,8 @@ class Layout:
     text: float
     small: float
     title: float
+    main: Rect = Rect(0.0, 0.0, 0.0, 0.0)
+    gap: float = 10.0
 
 
 BrowseLayout = Layout
@@ -918,9 +920,10 @@ def compute_layout(
     scale: float = 1.0,
     covered: tuple[float, float, float, float] = (0, 0, 0, 0),
 ) -> Layout:
-    """Place the CS2 World Prop Browser in a viewport region, dodging Region Overlap chrome."""
+    """Place the CS2 World Prop Browser as tightly unified floating islands, dodging Region Overlap chrome."""
     s = max(0.5, float(scale))
-    pad = round(10 * s)
+    pad = round(12 * s)
+    gap = round(10 * s)
     margin = round(24 * s)
     left, bottom, right, top = covered
     if width - left - right < 640 * s:
@@ -935,38 +938,52 @@ def compute_layout(
         panel_w,
         panel_h,
     )
-    header_h = round(34 * s)
-    footer_h = round(26 * s)
+    header_h = round(42 * s)
+    footer_h = round(22 * s)
+    footer_gap = round(8 * s)
     header = Rect(panel.x, panel.top - header_h, panel.w, header_h)
     footer = Rect(panel.x, panel.y, panel.w, footer_h)
-    close = Rect(header.right - header_h, header.y, header_h, header_h)
 
-    body_h = max(0.0, header.y - footer.top - pad)
-    body = Rect(panel.x + pad, footer.top, max(0.0, panel.w - 2 * pad), body_h)
+    close_sz = min(round(28 * s), max(16.0, header.h - round(10 * s)))
+    close = Rect(header.right - pad - close_sz, header.y + round((header.h - close_sz) / 2), close_sz, close_sz)
 
-    tree_w = min(round(215 * s), body.w * 0.24)
-    preview_w = min(round(410 * s), body.w * 0.38)
-    list_w = max(0.0, body.w - tree_w - preview_w - 2 * pad)
+    search_h = min(round(26 * s), max(16.0, header.h - round(12 * s)))
+    search_w = min(round(340 * s), max(round(140 * s), header.w * 0.32))
+    search = Rect(
+        max(header.x + pad, close.x - search_w - round(10 * s)),
+        header.y + round((header.h - search_h) / 2),
+        search_w,
+        search_h,
+    )
 
-    tree = Rect(body.x, body.y, tree_w, body.h)
-    search_h = round(26 * s)
-    column = Rect(tree.right + pad, body.y, list_w, body.h)
-    search = Rect(column.x, column.top - search_h, column.w, search_h)
-    item_list = Rect(column.x, body.y, column.w, max(0.0, column.h - search_h - round(6 * s)))
+    mid_y = footer.top + footer_gap
+    mid_h = max(0.0, header.y - gap - mid_y)
+    preview_w = min(round(430 * s), panel.w * 0.36)
+    main_w = max(0.0, panel.w - preview_w - gap)
+    main = Rect(panel.x, mid_y, main_w, mid_h)
+    preview = Rect(main.right + gap, mid_y, preview_w, mid_h)
 
-    preview = Rect(column.right + pad, body.y, preview_w, body.h)
+    inner_y = main.y + pad
+    inner_h = max(0.0, main.h - 2 * pad)
+    gutter = round(16 * s)
+    tree_w = min(round(212 * s), max(round(110 * s), (main.w - 2 * pad - gutter) * 0.30))
+    list_w = max(0.0, main.w - 2 * pad - tree_w - gutter)
+
+    tree = Rect(main.x + pad, inner_y, tree_w, inner_h)
+    item_list = Rect(tree.right + gutter, inner_y, list_w, inner_h)
+
     inner_x = preview.x + pad
     inner_w = max(0.0, preview.w - 2 * pad)
 
-    btn_h = round(28 * s)
+    btn_h = round(32 * s)
     btn_gap = round(8 * s)
     btn_y = preview.y + pad
-    cursor_w = max(0.0, (inner_w - btn_gap) * 0.52)
+    cursor_w = max(0.0, (inner_w - btn_gap) * 0.50)
     close_w = max(0.0, inner_w - btn_gap - cursor_w)
     import_cursor_btn = Rect(inner_x, btn_y, cursor_w, btn_h)
     import_close_btn = Rect(import_cursor_btn.right + btn_gap, btn_y, close_w, btn_h)
 
-    toggle_h = round(22 * s)
+    toggle_h = round(24 * s)
     toggle_y = btn_y + btn_h + round(8 * s)
     toggle_gap = round(6 * s)
     toggle_w = max(0.0, (inner_w - 2 * toggle_gap) / 3.0)
@@ -979,10 +996,11 @@ def compute_layout(
         toggle_h,
     )
 
-    controls_top = toggle_y + toggle_h + round(8 * s)
+    controls_top = toggle_y + toggle_h + round(10 * s)
     avail_h = max(0.0, preview.top - pad - controls_top)
-    caption_h = min(avail_h * 0.34, round(108 * s))
-    stage_gap = round(8 * s) if avail_h > caption_h + round(24 * s) else 0.0
+    # Snug 3-line metadata height (~68px) so the 3D prop stage fills the upper inspector with zero dead void.
+    caption_h = min(avail_h * 0.24, round(68 * s))
+    stage_gap = round(12 * s) if avail_h > caption_h + round(32 * s) else 0.0
     stage_h = max(0.0, avail_h - caption_h - stage_gap)
     stage_y = preview.top - pad - stage_h
     stage = Rect(inner_x, stage_y, inner_w, stage_h)
@@ -1005,11 +1023,13 @@ def compute_layout(
         import_cursor_btn=import_cursor_btn,
         import_close_btn=import_close_btn,
         footer=footer,
-        row=round(24 * s),
+        row=round(26 * s),
         pad=pad,
         text=round(12 * s),
         small=round(10 * s),
         title=round(14 * s),
+        main=main,
+        gap=gap,
     )
 
 

@@ -512,6 +512,9 @@ class MapLayout:
     text: float
     small: float
     title: float
+    gallery: Rect = Rect(0.0, 0.0, 0.0, 0.0)
+    strip: Rect = Rect(0.0, 0.0, 0.0, 0.0)
+    gap: float = 10.0
 
 
 def compute_layout(
@@ -520,9 +523,10 @@ def compute_layout(
     scale: float = 1.0,
     covered: tuple[float, float, float, float] = (0, 0, 0, 0),
 ) -> MapLayout:
-    """Compute the Visual 3D Map Browser layout in a viewport region, dodging Region Overlap."""
+    """Compute the Visual 3D Map Browser as tightly unified floating islands, dodging Region Overlap."""
     s = max(0.5, float(scale))
-    pad = round(10 * s)
+    pad = round(12 * s)
+    gap = round(10 * s)
     margin = round(20 * s)
     left, bottom, right, top = covered
     if width - left - right < 720 * s:
@@ -530,7 +534,7 @@ def compute_layout(
     room_w = max(0.0, width - left - right)
     room_h = max(0.0, height - bottom - top)
     panel_w = max(0.0, min(room_w - 2 * margin, round(1360 * s)))
-    panel_h = max(0.0, min(room_h - 2 * margin, round(760 * s)))
+    panel_h = max(0.0, min(room_h - 2 * margin, round(740 * s)))
     panel = Rect(
         round(left + (room_w - panel_w) / 2),
         round(bottom + (room_h - panel_h) / 2),
@@ -538,45 +542,51 @@ def compute_layout(
         panel_h,
     )
 
-    header_h = round(40 * s)
-    footer_h = round(26 * s)
+    header_h = round(42 * s)
+    footer_h = round(22 * s)
+    footer_gap = round(8 * s)
     header = Rect(panel.x, panel.top - header_h, panel.w, header_h)
     footer = Rect(panel.x, panel.y, panel.w, footer_h)
-    close = Rect(header.right - header_h, header.y, header_h, header_h)
 
-    search_h = round(24 * s)
-    search_w = min(round(280 * s), max(round(140 * s), header.w * 0.24))
+    close_sz = min(round(28 * s), max(16.0, header.h - round(10 * s)))
+    close = Rect(header.right - pad - close_sz, header.y + round((header.h - close_sz) / 2), close_sz, close_sz)
+
+    search_h = min(round(26 * s), max(16.0, header.h - round(12 * s)))
+    search_w = min(round(320 * s), max(round(140 * s), header.w * 0.28))
     search = Rect(
-        max(header.x + pad, close.x - search_w - round(8 * s)),
-        header.y + (header.h - search_h) / 2,
+        max(header.x + pad, close.x - search_w - round(10 * s)),
+        header.y + round((header.h - search_h) / 2),
         search_w,
         search_h,
     )
 
-    body_h = max(0.0, header.y - footer.top - pad)
-    body = Rect(panel.x + pad, footer.top, max(0.0, panel.w - 2 * pad), body_h)
+    mid_y = footer.top + footer_gap
+    mid_h = max(0.0, header.y - gap - mid_y)
+    insp_w = min(round(432 * s), panel.w * 0.34)
+    gallery_w = max(0.0, panel.w - insp_w - gap)
+    gallery = Rect(panel.x, mid_y, gallery_w, mid_h)
+    inspector = Rect(gallery.right + gap, mid_y, insp_w, mid_h)
 
-    rail_w = min(round(205 * s), body.w * 0.20)
-    insp_w = min(round(400 * s), body.w * 0.34)
-    grid_w = max(0.0, body.w - rail_w - insp_w - 2 * pad)
+    # Inside Gallery island: symmetric `pad` all around; grid_card_rect adds `pad` top/left so cards align with rail.top!
+    rail_w = min(round(196 * s), max(round(120 * s), (gallery.w - 2 * pad) * 0.22))
+    rail = Rect(gallery.x + pad, gallery.y + pad, rail_w, max(0.0, gallery.h - 2 * pad))
+    div_gutter = round(10 * s)
+    grid_x = rail.right + div_gutter
+    grid = Rect(grid_x, gallery.y, max(0.0, gallery.right - grid_x), gallery.h)
 
-    rail = Rect(body.x, body.y, rail_w, body.h)
-    grid = Rect(rail.right + pad, body.y, grid_w, body.h)
-    inspector = Rect(grid.right + pad, body.y, insp_w, body.h)
-
-    # 16:9 card grid metrics (2-3 crisp widescreen cards per row).
+    # 16:9 card grid metrics (3 crisp widescreen cards per row on standard screens).
     card_gap = round(10 * s)
     usable_grid_w = max(1.0, grid.w - SCROLLBAR_GRAB * s - 2 * pad)
-    target_card_w = round(215 * s)
+    target_card_w = round(212 * s)
     grid_cols = max(1, min(4, int((usable_grid_w + card_gap) // max(1.0, target_card_w + card_gap))))
     card_w = max(120.0 * s, (usable_grid_w - card_gap * (grid_cols - 1)) / grid_cols)
-    label_strip_h = round(38 * s)
+    label_strip_h = round(40 * s)
     card_h = round((card_w - 8 * s) * (9.0 / 16.0)) + label_strip_h + round(8 * s)
 
-    # Right inspector: 16:9 stage, angle cycler, metadata, toggles, action buttons.
+    # Right inspector: 16:9 stage, angle cycler, multi-angle filmstrip, structured spec metadata, toggles, CTA buttons.
     ix = inspector.x + pad
     iw = max(0.0, inspector.w - 2 * pad)
-    btn_h = round(30 * s)
+    btn_h = round(32 * s)
     btn_gap = round(8 * s)
     toggle_h = round(24 * s)
 
@@ -588,18 +598,18 @@ def compute_layout(
 
     toggle_y = btn_y + btn_h + round(8 * s)
     toggle_gap = round(6 * s)
-    link_w = max(0.0, (iw - toggle_gap) * 0.42)
+    link_w = max(0.0, (iw - toggle_gap) * 0.40)
     sky_w = max(0.0, iw - toggle_gap - link_w)
     link_toggle = Rect(ix, toggle_y, link_w, toggle_h)
     sky_toggle = Rect(link_toggle.right + toggle_gap, toggle_y, sky_w, toggle_h)
 
-    # Large 16:9 preview stage at top of inspector.
+    # Hero 16:9 preview stage at top of inspector (aligns cleanly with rail.top and top row of map cards).
     stage_h = min(max(round(120 * s), round(iw * 9.0 / 16.0)), max(0.0, inspector.h * 0.44))
     stage = Rect(ix, inspector.top - pad - stage_h, iw, stage_h)
 
     # Angle cycler row right below the stage (`< Prev` | `Angle 1 / 5` | `Next >`).
     cyc_h = round(24 * s)
-    cyc_y = stage.y - round(6 * s) - cyc_h
+    cyc_y = stage.y - round(8 * s) - cyc_h
     cyc_btn_w = round(74 * s)
     prev_angle_btn = Rect(ix, cyc_y, cyc_btn_w, cyc_h)
     next_angle_btn = Rect(ix + iw - cyc_btn_w, cyc_y, cyc_btn_w, cyc_h)
@@ -610,8 +620,12 @@ def compute_layout(
         cyc_h,
     )
 
+    # Clickable multi-angle 16:9 filmstrip directly beneath the angle cycler.
     meta_bottom = toggle_y + toggle_h + round(10 * s)
-    meta_top = cyc_y - round(8 * s)
+    room_below_cyc = max(0.0, cyc_y - round(8 * s) - meta_bottom)
+    strip_h = round(50 * s) if room_below_cyc >= round(150 * s) else 0.0
+    strip = Rect(ix, cyc_y - round(8 * s) - strip_h, iw, strip_h)
+    meta_top = (strip.y - round(10 * s)) if strip_h > 0 else (cyc_y - round(10 * s))
     meta = Rect(ix, meta_bottom, iw, max(0.0, meta_top - meta_bottom))
 
     return MapLayout(
@@ -642,6 +656,9 @@ def compute_layout(
         text=round(12 * s),
         small=round(10 * s),
         title=round(14 * s),
+        gallery=gallery,
+        strip=strip,
+        gap=gap,
     )
 
 
@@ -733,6 +750,19 @@ def scroll_for_thumb(view: Rect, total_h: float, scale: float, thumb_top: float)
     return clamp_scroll(part * max_scroll(total_h, view.h), total_h, view.h)
 
 
+def angle_strip_rects(lay: MapLayout, count: int) -> list[Rect]:
+    """Compute up to 6 clickable 16:9 thumbnail slots inside `lay.strip`."""
+    n = min(6, max(0, int(count)))
+    if n <= 1 or lay.strip.w <= 0 or lay.strip.h <= 0:
+        return []
+    s = lay.scale
+    gap = round(6 * s)
+    slot_w = max(24.0 * s, (lay.strip.w - gap * (n - 1)) / n)
+    slot_h = min(lay.strip.h, max(20.0 * s, round(slot_w * 9.0 / 16.0)))
+    y = lay.strip.y + (lay.strip.h - slot_h) * 0.5
+    return [Rect(lay.strip.x + i * (slot_w + gap), y, slot_w, slot_h) for i in range(n)]
+
+
 def hit_test(
     lay: MapLayout,
     x: float,
@@ -744,6 +774,7 @@ def hit_test(
     grid_scroll: float = 0.0,
     has_selection: bool = True,
     has_multi_angles: bool = False,
+    angle_count: int = 0,
 ) -> tuple[str, int]:
     """Identify what is under `(x, y)` in the Visual 3D Map Browser."""
     if not lay.panel.contains(x, y):
@@ -780,6 +811,9 @@ def hit_test(
             return ("prev_angle", -1)
         if lay.next_angle_btn.contains(x, y):
             return ("next_angle", -1)
+        for idx, srect in enumerate(angle_strip_rects(lay, angle_count)):
+            if srect.contains(x, y):
+                return ("angle_thumb", idx)
 
     if lay.link_toggle.contains(x, y):
         return ("link_toggle", -1)

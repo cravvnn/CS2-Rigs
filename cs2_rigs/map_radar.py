@@ -387,23 +387,13 @@ def draw_radar(
     lay = mr.layout(width, height, scale, has_lower=state.overview.has_lower, covered=covered)
     s = lay.scale
 
-    # Softly dimmed Blender viewport + 3 tightly spaced floating Noir islands (controls bar | radar stage | status pill).
+    # Softly dimmed Blender viewport + 3 native floating Noir islands (controls bar | radar stage | status pill).
     p.rect(mr.Rect(0.0, 0.0, width, height), COLORS["shade"])
 
-    top_island = mr.Rect(lay.panel.x, lay.toolbar.y + 3 * s, lay.panel.w, max(32 * s, lay.header.top - (lay.toolbar.y + 3 * s)))
-    ui_kit.draw_island(p, top_island, s)
-    p.rect(mr.Rect(top_island.x + lay.pad, lay.header.y, max(0.0, top_island.w - 2 * lay.pad), max(1.0, round(s))), COLORS["rule"])
-
-    radar_island = mr.Rect(
-        lay.panel.x,
-        lay.footer.top + 5 * s,
-        lay.panel.w,
-        max(40 * s, (lay.toolbar.y - 3 * s) - (lay.footer.top + 5 * s)),
-    )
-    ui_kit.draw_island(p, radar_island, s)
-
-    ftr_island = mr.Rect(lay.panel.x, lay.footer.y, lay.panel.w, max(22 * s, lay.footer.h - 1 * s))
-    ui_kit.draw_island(p, ftr_island, s, radius=min(ftr_island.h * 0.42, 11 * s))
+    ui_kit.draw_island(p, lay.top_island, s)
+    p.rect(mr.Rect(lay.top_island.x + lay.pad, lay.header.y, max(0.0, lay.top_island.w - 2 * lay.pad), max(1.0, round(s))), COLORS["rule"])
+    ui_kit.draw_island(p, lay.radar_island, s)
+    ui_kit.draw_island(p, lay.footer, s, radius=min(lay.footer.h * 0.42, 11 * s))
 
     _draw_header(p, state, lay)
     _draw_toolbar(p, state, lay)
@@ -444,7 +434,7 @@ def _draw_header(p: clip_browser.Painter, state: RadarState, lay: mr.RadarLayout
     level_note = "Lower Level" if state.level == mr.LEVEL_LOWER else "Upper Level"
     if state.overview.has_lower:
         p.text(x, _baseline(h, lay.small), level_note, lay.small, COLORS["dim"])
-    ui_kit.draw_close_button(p, lay.close.inset(4 * s), hot=state.hover[0] == "close", scale=s)
+    ui_kit.draw_close_button(p, lay.close, hot=state.hover[0] == "close", scale=s)
 
 
 def _draw_toolbar(p: clip_browser.Painter, state: RadarState, lay: mr.RadarLayout) -> None:

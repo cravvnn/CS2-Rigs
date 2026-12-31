@@ -389,10 +389,11 @@ def draw_search_field(
         display = p.fit(query + ("|" if show_caret else ""), size, avail)
         p.text(tx, baseline(r, size), display, size, COLORS["text"])
     else:
-        ph_text = placeholder
-        p.text(tx, baseline(r, size), p.fit(ph_text, size, avail), size, COLORS["faint"])
-        if show_caret:
-            p.text(tx - 1.5 * scale, baseline(r, size), "|", size, COLORS["text"])
+        if show_caret and focused:
+            p.text(tx, baseline(r, size), "|", size, COLORS["text"])
+            p.text(tx + 5.0 * scale, baseline(r, size), p.fit(placeholder, size, max(8.0, avail - 5.0 * scale)), size, COLORS["faint"])
+        else:
+            p.text(tx, baseline(r, size), p.fit(placeholder, size, avail), size, COLORS["faint"])
 
 
 def draw_close_button(p, r, *, hot: bool = False, scale: float = 1.0) -> None:

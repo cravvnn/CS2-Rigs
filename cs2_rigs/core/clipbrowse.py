@@ -459,51 +459,73 @@ class Layout:
     text: float  # font sizes in pixels
     small: float
     title: float
+    main: Rect = Rect(0.0, 0.0, 0.0, 0.0)  # left-center floating island enclosing tree + list
+    gap: float = 10.0  # tight gap between detached floating islands
 
 
 def layout(width: float, height: float, scale: float, covered: tuple[float, float, float, float] = (0, 0, 0, 0)) -> Layout:
-    """Place the browser in a region, sized for Blender's UI scale and shrunk to fit small regions.
-
-    `covered` is how much of the region's left, bottom, right and top edges other regions draw
-    over (the toolbar, sidebar and header when Region Overlap is on); the browser stays clear of it.
-    """
+    """Place the browser as tightly unified floating islands, dodging Region Overlap chrome."""
     s = max(0.5, scale)
-    pad = round(10 * s)
+    pad = round(12 * s)
+    gap = round(10 * s)
     margin = round(24 * s)
     left, bottom, right, top = covered
     if width - left - right < 600 * s:  # too narrow to dodge the sidebars; use the whole region
         left = right = 0
     room_w, room_h = width - left - right, height - bottom - top
-    panel_w = max(0, min(room_w - 2 * margin, round(1180 * s)))
-    panel_h = max(0, min(room_h - 2 * margin, round(660 * s)))
+    panel_w = max(0, min(room_w - 2 * margin, round(1200 * s)))
+    panel_h = max(0, min(room_h - 2 * margin, round(680 * s)))
     panel = Rect(round(left + (room_w - panel_w) / 2), round(bottom + (room_h - panel_h) / 2), panel_w, panel_h)
-    header_h = round(34 * s)
-    footer_h = round(38 * s)
+    header_h = round(42 * s)
+    footer_h = round(42 * s)
     header = Rect(panel.x, panel.top - header_h, panel.w, header_h)
     footer = Rect(panel.x, panel.y, panel.w, footer_h)
-    close = Rect(header.right - header_h, header.y, header_h, header_h)
-    body = Rect(panel.x + pad, footer.top, panel.w - 2 * pad, header.y - footer.top - pad)
-    # Columns: tree, list, preview. The preview gives way first on narrow regions.
-    tree_w = min(round(210 * s), body.w * 0.24)
-    preview_w = min(round(380 * s), body.w * 0.36)
-    list_w = max(0.0, body.w - tree_w - preview_w - 2 * pad)
-    tree = Rect(body.x, body.y, tree_w, body.h)
-    search_h = round(26 * s)
-    column = Rect(tree.right + pad, body.y, list_w, body.h)
-    search = Rect(column.x, column.top - search_h, column.w, search_h)
-    clip_list = Rect(column.x, body.y, column.w, column.h - search_h - round(6 * s))
-    preview = Rect(column.right + pad, body.y, preview_w, body.h)
-    head = round(54 * s)
-    foot = round(56 * s)
-    stage = Rect(preview.x + pad, preview.y + foot, preview.w - 2 * pad, max(0, preview.h - head - foot))
-    button_w = min(stage.w, round(190 * s))
-    button = Rect(stage.x + (stage.w - button_w) / 2, stage.y + stage.h / 2 - round(40 * s), button_w, round(26 * s))
 
-    # Footer action buttons right-aligned inside the footer, scaled cleanly on narrow panels.
+    close_sz = min(round(28 * s), max(16.0, header.h - round(10 * s)))
+    close = Rect(header.right - pad - close_sz, header.y + round((header.h - close_sz) / 2), close_sz, close_sz)
+
+    # Integrated header search bar (right-aligned cleanly beside the close button).
+    search_h = min(round(26 * s), max(16.0, header.h - round(12 * s)))
+    search_w = min(round(320 * s), max(round(120 * s), header.w * 0.30))
+    search = Rect(
+        max(header.x + pad, close.x - search_w - round(10 * s)),
+        header.y + round((header.h - search_h) / 2),
+        search_w,
+        search_h,
+    )
+
+    # Two detached middle islands (main list island + right preview island) with symmetric 12px inner padding.
+    mid_y = footer.top + gap
+    mid_h = max(0.0, header.y - gap - mid_y)
+    preview_w = min(round(392 * s), panel.w * 0.35)
+    main_w = max(0.0, panel.w - preview_w - gap)
+    main = Rect(panel.x, mid_y, main_w, mid_h)
+    preview = Rect(main.right + gap, mid_y, preview_w, mid_h)
+
+    inner_y = main.y + pad
+    inner_h = max(0.0, main.h - 2 * pad)
+    gutter = round(16 * s)
+    tree_w = min(round(212 * s), max(round(110 * s), (main.w - 2 * pad - gutter) * 0.30))
+    list_w = max(0.0, main.w - 2 * pad - tree_w - gutter)
+    tree = Rect(main.x + pad, inner_y, tree_w, inner_h)
+    clip_list = Rect(tree.right + gutter, inner_y, list_w, inner_h)
+
+    head = round(48 * s)
+    foot = round(44 * s)
+    stage = Rect(
+        preview.x + pad,
+        preview.y + pad + foot,
+        max(0.0, preview.w - 2 * pad),
+        max(0.0, preview.h - 2 * pad - head - foot),
+    )
+    button_w = min(stage.w, round(190 * s))
+    button = Rect(stage.x + (stage.w - button_w) / 2, stage.y + stage.h / 2 - round(40 * s), button_w, round(28 * s))
+
+    # Footer action buttons right-aligned and vertically centered inside the floating footer dock.
     btn_gap = round(6 * s)
-    btn_h = min(round(24 * s), max(14.0, footer.h - round(10 * s)))
+    btn_h = min(round(26 * s), max(14.0, footer.h - round(12 * s)))
     btn_y = footer.y + round((footer.h - btn_h) / 2)
-    want_load, want_append, want_layer = round(92 * s), round(104 * s), round(104 * s)
+    want_load, want_append, want_layer = round(92 * s), round(106 * s), round(106 * s)
     avail_btns = max(0.0, footer.w - 2 * pad - 2 * btn_gap)
     want_total = want_load + want_append + want_layer
     ratio = min(1.0, avail_btns / want_total) if want_total > 0 else 1.0
@@ -532,11 +554,13 @@ def layout(width: float, height: float, scale: float, covered: tuple[float, floa
         load_btn=load_btn,
         append_btn=append_btn,
         layer_btn=layer_btn,
-        row=round(22 * s),
+        row=round(24 * s),
         pad=pad,
         text=round(12 * s),
         small=round(10 * s),
         title=round(14 * s),
+        main=main,
+        gap=gap,
     )
 
 

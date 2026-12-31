@@ -388,6 +388,8 @@ class Layout:
     text: float  # font sizes in pixels
     small: float
     title: float
+    main: Rect = Rect(0.0, 0.0, 0.0, 0.0)
+    gap: float = 10.0
 
 
 BrowseLayout = Layout
@@ -399,9 +401,10 @@ def compute_layout(
     ui_scale: float = 1.0,
     covered: tuple[float, float, float, float] = (0, 0, 0, 0),
 ) -> Layout:
-    """Place the Live FX Browser in a viewport region, dodging Region Overlap chrome."""
+    """Place the Live FX Browser as tightly unified floating islands, dodging Region Overlap chrome."""
     s = max(0.5, float(ui_scale))
-    pad = round(10 * s)
+    pad = round(12 * s)
+    gap = round(10 * s)
     margin = round(24 * s)
     left, bottom, right, top = covered
     if width - left - right < 600 * s:
@@ -409,45 +412,59 @@ def compute_layout(
     room_w = max(0.0, width - left - right)
     room_h = max(0.0, height - bottom - top)
     panel_w = max(0.0, min(room_w - 2 * margin, round(1220 * s)))
-    panel_h = max(0.0, min(room_h - 2 * margin, round(680 * s)))
+    panel_h = max(0.0, min(room_h - 2 * margin, round(690 * s)))
     panel = Rect(
         round(left + (room_w - panel_w) / 2),
         round(bottom + (room_h - panel_h) / 2),
         panel_w,
         panel_h,
     )
-    header_h = round(34 * s)
-    footer_h = round(26 * s)
+    header_h = round(42 * s)
+    footer_h = round(22 * s)
+    footer_gap = round(8 * s)
     header = Rect(panel.x, panel.top - header_h, panel.w, header_h)
     footer = Rect(panel.x, panel.y, panel.w, footer_h)
-    close = Rect(header.right - header_h, header.y, header_h, header_h)
 
-    bp_w = min(round(142 * s), max(0.0, header.w * 0.28))
-    bp_h = round(22 * s)
+    close_sz = min(round(28 * s), max(16.0, header.h - round(10 * s)))
+    close = Rect(header.right - pad - close_sz, header.y + round((header.h - close_sz) / 2), close_sz, close_sz)
+
+    bp_h = min(round(26 * s), max(16.0, header.h - round(12 * s)))
+    bp_w = min(round(138 * s), max(0.0, header.w * 0.20))
     build_preview_btn = Rect(
-        max(header.x + pad, close.x - bp_w - round(6 * s)),
-        header.y + (header.h - bp_h) / 2,
+        max(header.x + pad, close.x - bp_w - round(8 * s)),
+        header.y + round((header.h - bp_h) / 2),
         bp_w,
         bp_h,
     )
 
-    body_h = max(0.0, header.y - footer.top - pad)
-    body = Rect(panel.x + pad, footer.top, max(0.0, panel.w - 2 * pad), body_h)
+    search_h = bp_h
+    search_w = min(round(300 * s), max(round(110 * s), header.w * 0.26))
+    search = Rect(
+        max(header.x + pad, build_preview_btn.x - search_w - round(8 * s)),
+        header.y + round((header.h - search_h) / 2),
+        search_w,
+        search_h,
+    )
 
-    tree_w = min(round(215 * s), body.w * 0.24)
-    preview_w = min(round(440 * s), body.w * 0.40)
-    list_w = max(0.0, body.w - tree_w - preview_w - 2 * pad)
+    mid_y = footer.top + footer_gap
+    mid_h = max(0.0, header.y - gap - mid_y)
+    preview_w = min(round(448 * s), panel.w * 0.38)
+    main_w = max(0.0, panel.w - preview_w - gap)
+    main = Rect(panel.x, mid_y, main_w, mid_h)
+    preview = Rect(main.right + gap, mid_y, preview_w, mid_h)
 
-    tree = Rect(body.x, body.y, tree_w, body.h)
-    search_h = round(26 * s)
-    column = Rect(tree.right + pad, body.y, list_w, body.h)
-    search = Rect(column.x, column.top - search_h, column.w, search_h)
-    item_list = Rect(column.x, body.y, column.w, max(0.0, column.h - search_h - round(6 * s)))
+    inner_y = main.y + pad
+    inner_h = max(0.0, main.h - 2 * pad)
+    gutter = round(16 * s)
+    tree_w = min(round(212 * s), max(round(110 * s), (main.w - 2 * pad - gutter) * 0.30))
+    list_w = max(0.0, main.w - 2 * pad - tree_w - gutter)
 
-    preview = Rect(column.right + pad, body.y, preview_w, body.h)
+    tree = Rect(main.x + pad, inner_y, tree_w, inner_h)
+    item_list = Rect(tree.right + gutter, inner_y, list_w, inner_h)
+
     inner_x = preview.x + pad
     inner_w = max(0.0, preview.w - 2 * pad)
-    btn_h = round(28 * s)
+    btn_h = round(32 * s)
     btn_gap = round(8 * s)
     btn_y = preview.y + pad
 
@@ -456,13 +473,14 @@ def compute_layout(
     apply_btn = Rect(inner_x, btn_y, apply_w, btn_h)
     apply_close_btn = Rect(apply_btn.right + btn_gap, btn_y, apply_close_w, btn_h)
 
-    avail_h = max(0.0, preview.top - pad - (btn_y + btn_h + pad))
-    caption_h = min(avail_h * 0.36, round(122 * s))
-    stage_gap = round(8 * s) if avail_h > caption_h + round(24 * s) else 0.0
+    caption_bottom = btn_y + btn_h + round(10 * s)
+    avail_h = max(0.0, preview.top - pad - caption_bottom)
+    caption_h = min(avail_h * 0.30, round(92 * s))
+    stage_gap = round(12 * s) if avail_h > caption_h + round(32 * s) else 0.0
     stage_h = max(0.0, avail_h - caption_h - stage_gap)
     stage_y = preview.top - pad - stage_h
     stage = Rect(inner_x, stage_y, inner_w, stage_h)
-    caption = Rect(inner_x, btn_y + btn_h + pad, inner_w, max(0.0, stage.y - stage_gap - (btn_y + btn_h + pad)))
+    caption = Rect(inner_x, caption_bottom, inner_w, max(0.0, stage.y - stage_gap - caption_bottom))
 
     return Layout(
         scale=s,
@@ -479,11 +497,13 @@ def compute_layout(
         apply_btn=apply_btn,
         apply_close_btn=apply_close_btn,
         footer=footer,
-        row=round(24 * s),
+        row=round(26 * s),
         pad=pad,
         text=round(12 * s),
         small=round(10 * s),
         title=round(14 * s),
+        main=main,
+        gap=gap,
     )
 
 
