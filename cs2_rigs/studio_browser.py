@@ -684,8 +684,7 @@ class CS2RIG_OT_browse_studio(bpy.types.Operator):
         return context.area is not None and context.area.type == "VIEW_3D"
 
     def invoke(self, context, event):
-        close_browser()
-        clip_browser.close_browser()
+        clip_browser.close_all_browsers()
 
         user_presets: dict[str, studio_core.StudioPreset] = {}
         hdris: list[hdri_core.Skybox] = []

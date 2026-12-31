@@ -111,7 +111,7 @@ def apply_pov_settings(
     else:
         preset = vm_core.detect_preset(fov, offset_x, offset_y, offset_z)
 
-    fov = max(vm_core.FOV_MIN, min(vm_core.FOV_MAX, float(fov)))
+    fov = max(vm_core.FOV_HARD_MIN, min(vm_core.FOV_HARD_MAX, float(fov)))
     armature.location = Vector(vm_core.offset_inches_to_blender(offset_x, offset_y, offset_z))
 
     cam = find_pov_camera(armature)

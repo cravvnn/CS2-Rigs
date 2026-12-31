@@ -139,7 +139,11 @@ def _load_asset_browser(monkeypatch):
     fake_attachments.holstered_roots = lambda r: list(state["holstered"])
 
     def _holster(sess, ctx, agent, weapon, hslot, replace=False):
-        state["holstered"].append({"cs2rig_holster_slot": hslot, "cs2rig_holster_key": weapon.key})
+        if replace:
+            state["holstered"] = [h for h in state["holstered"] if h.get("cs2rig_holster_slot") != hslot]
+        entry = {"cs2rig_holster_slot": hslot, "cs2rig_holster_key": weapon.key}
+        state["holstered"].append(entry)
+        return entry
 
     fake_attachments.holster_weapon_root = _holster
     fake_attachments.attach_charm = lambda sess, ctx, target, charm, pattern=0: state["charms"].append((charm.name, pattern))
@@ -311,3 +315,81 @@ def test_standalone_weapon_import_without_rig_stays_on_weapons_tab(monkeypatch):
     assert browser_mod._run_primary_action(ctx, b) is True
     assert b.tab == ab.TAB_LOADOUT
     assert b.loadout_slots[b.selected_slot].slot_id == "held"
+
+
+def test_loadout_holster_slot_pick_holsters_knife_pistol_primary_without_replacing_held(monkeypatch):
+    browser_mod, state = _load_asset_browser(monkeypatch)
+    b, ctx = _make_browser_and_context(browser_mod)
+    class _FakeObj(dict):
+        name = "ctm_fbi_variantb.skeleton"
+
+    state["rig"] = _FakeObj(cs2rig_agent_key="ctm_fbi/ctm_fbi_variantb")
+    state["held_weapon"] = _FakeObj(weapon_key="aug")
+
+    weapons_by_key = {
+        "aug": types.SimpleNamespace(key="aug", name="AUG", label="AUG", kind="rif"),
+        "knife_butterfly": types.SimpleNamespace(key="knife_butterfly", name="Butterfly Knife", label="Butterfly Knife", kind="knife"),
+        "usp_silencer": types.SimpleNamespace(key="usp_silencer", name="USP-S", label="USP-S", kind="pist"),
+    }
+    b.sess.weapon_by_key = lambda k: weapons_by_key.get(k)
+    b.sess.kit_by_name = lambda n: types.SimpleNamespace(name=n, label="Doppler (Ruby)", rarity="ancient")
+
+    knives_item = ab.AssetItem(
+        tab=ab.TAB_WEAPONS,
+        key="knife_butterfly",
+        title="Butterfly Knife",
+        subtitle="Knife",
+        category="knives",
+        payload={"weapon_key": "knife_butterfly", "holster_slot": "knife"},
+    )
+    knife_skin_item = ab.AssetItem(
+        tab=ab.TAB_WEAPONS,
+        key="knife_butterfly::am_ruby_marbleized",
+        title="Doppler (Ruby)",
+        subtitle="Butterfly Knife",
+        category="knives",
+        payload={"kind": "skin", "weapon_key": "knife_butterfly", "kit_name": "am_ruby_marbleized", "holster_slot": "knife"},
+    )
+    pistol_item = ab.AssetItem(
+        tab=ab.TAB_WEAPONS,
+        key="usp_silencer",
+        title="USP-S",
+        subtitle="Pistol",
+        category="pistols",
+        payload={"weapon_key": "usp_silencer", "holster_slot": "pistol"},
+    )
+    b.weapon_items = [knives_item, pistol_item]
+    b.skin_items = [knife_skin_item]
+    b.refresh_scene_state(ctx)
+    b.weapon_filter_only = True  # Even if Only Held Weapon was toggled on!
+
+    # 1. Click empty HOLSTERED KNIFE slot on Loadout board -> jumps to Weapons filtered to knives.
+    knife_slot = next(sl for sl in b.loadout_slots if sl.slot_id == "holster_knife")
+    assert b.open_slot_picker(ctx, knife_slot) is True
+    assert b.tab == ab.TAB_WEAPONS
+    assert b.category == "knives"
+    assert b.weapon_filter_only is False
+    assert b.pending_holster_slot() == "knife"
+    assert b.primary_label() == "Holster Skin (Belt)"
+    assert b.secondary_label() == "Hold with Skin"
+
+    # 2. Pick Butterfly Knife | Doppler (Ruby) -> holsters onto belt ('knife'), paints skin, NEVER replaces Held AUG!
+    b.shown = knife_skin_item
+    assert browser_mod._run_primary_action(ctx, b) is True
+    assert b.tab == ab.TAB_LOADOUT
+    assert state["held_weapon"] == {"weapon_key": "aug"}  # Held weapon preserved!
+    assert any(h["cs2rig_holster_slot"] == "knife" and h["cs2rig_holster_key"] == "knife_butterfly" for h in state["holstered"])
+    assert state["skin"] is not None and state["skin"][0] == "am_ruby_marbleized"
+
+    # 3. Click empty HOLSTERED PISTOL slot -> jumps to Weapons filtered to pistols -> holsters USP-S on hip.
+    pistol_slot = next(sl for sl in b.loadout_slots if sl.slot_id == "holster_pistol")
+    assert b.open_slot_picker(ctx, pistol_slot) is True
+    assert b.pending_holster_slot() == "pistol"
+    b.skins_mode = False
+    b.refilter()
+    b.shown = pistol_item
+    assert b.primary_label() == "Holster (Hip)"
+    assert browser_mod._run_primary_action(ctx, b) is True
+    assert state["held_weapon"] == {"weapon_key": "aug"}
+    assert any(h["cs2rig_holster_slot"] == "pistol" and h["cs2rig_holster_key"] == "usp_silencer" for h in state["holstered"])
+    assert any(h["cs2rig_holster_slot"] == "knife" and h["cs2rig_holster_key"] == "knife_butterfly" for h in state["holstered"])

@@ -16,6 +16,8 @@ POV_CLIP_START = 0.01
 POV_CLIP_END = 100.0
 FOV_MIN = 54.0
 FOV_MAX = 68.0
+FOV_HARD_MIN = 30.0
+FOV_HARD_MAX = 120.0
 DEFAULT_FOV = 68.0
 
 # Non-viewmodel-skeleton folders that live under animation/anims/viewmodel/ (chicken/egg props).

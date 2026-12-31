@@ -1207,6 +1207,7 @@ def apply_chicken_skin(
 
     meshes = [obj for obj in [root, *root.children_recursive] if obj.type == "MESH"]
     copied: dict[int, bpy.types.Material] = {}
+    displaced: list[bpy.types.Material] = []
     applied = False
 
     for obj in meshes:
@@ -1220,6 +1221,7 @@ def apply_chicken_skin(
             mat = orig.copy()
             mat.name = f"{skin.key}"
             copied[id(orig)] = mat
+            displaced.append(orig)
             slot.material = mat
             if mat.node_tree is None:
                 continue
@@ -1278,6 +1280,27 @@ def apply_chicken_skin(
                 _apply_detail_layer(session, mat)
 
             applied = True
+
+    # Purge replaced original GLB materials and their freed images so skinned
+    # chicken import/remove leaves zero orphan datablocks behind.
+    freed_images: list[bpy.types.Image] = []
+    for orig in displaced:
+        if orig.users != 0 or orig.library is not None:
+            continue
+        if orig.node_tree is not None:
+            for node in orig.node_tree.nodes:
+                if node.type == "TEX_IMAGE" and node.image is not None and node.image not in freed_images:
+                    freed_images.append(node.image)
+        try:
+            bpy.data.materials.remove(orig)
+        except Exception:
+            pass
+    for img in freed_images:
+        if img.library is None and img.users == 0:
+            try:
+                bpy.data.images.remove(img)
+            except Exception:
+                pass
 
     if applied:
         root[CHICKEN_SKIN_PROP] = skin.key

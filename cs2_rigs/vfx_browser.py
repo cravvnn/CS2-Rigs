@@ -681,13 +681,7 @@ class CS2RIG_OT_browse_combat_vfx(bpy.types.Operator):
         return context.area is not None and context.area.type == "VIEW_3D"
 
     def invoke(self, context, event):
-        close_browser()
-        clip_browser.close_browser()
-        studio_browser.close_browser()
-        from . import map_browser, prop_browser
-
-        prop_browser.close_browser()
-        map_browser.close_browser()
+        clip_browser.close_all_browsers()
 
         profiles: dict[str, vfx_core.WeaponVfxProfile] = {}
         preview_dir: Path | None = None

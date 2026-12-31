@@ -374,6 +374,78 @@ def _vertex_bare_arm_mask(obj: bpy.types.Object) -> np.ndarray:
     return mask
 
 
+def clean_stray_forearm_weights(armature: bpy.types.Object) -> int:
+    """Strip stray torso/opposite-side skinning weights from arm-dominant forearm/wrist verts.
+
+    A few Valve agent models (e.g. Trapper Aggressor, Dragomir, Maximus, Blackwolf,
+    Crasswater The Forgotten) carry small stray `spine_0`/`pelvis` weights on right
+    wrist/forearm vertices that pull the wrist centimetres out of the glove in posed
+    rifle clips. This sanitizes only arm-dominant vertices strictly along the mid-to-
+    distal forearm (`t in [0.45, 1.05]`, `r <= 0.09 m`) and renormalizes the remaining
+    same-side arm/hand weights to 1.0.
+    """
+    if armature is None or armature.type != "ARMATURE" or importer.is_viewmodel_arms(armature):
+        return 0
+    arm_inv = armature.matrix_world.inverted()
+    cleaned = 0
+    for obj in armature.children_recursive:
+        if obj.type != "MESH" or obj.data is None:
+            continue
+        if "thirdperson_body" not in obj.name.lower() or _belongs_to_weapon(obj, armature):
+            continue
+        if not obj.vertex_groups:
+            continue
+        pts = _mesh_coords_in_space(obj.data, arm_inv @ obj.matrix_world)
+        if len(pts) == 0:
+            continue
+        verts = obj.data.vertices
+        for side in ("L", "R"):
+            frame = _arm_frame(armature, side)
+            if frame is None:
+                continue
+            elbow, axis, length, _u, _v = frame
+            e_np = np.asarray(elbow, dtype=np.float64)
+            ax_np = np.asarray(axis, dtype=np.float64)
+            sign = 1.0 if side == "L" else -1.0
+            rel = pts - e_np
+            proj = rel @ ax_np
+            t = proj / length
+            r = np.linalg.norm(rel - proj[:, None] * ax_np[None, :], axis=1)
+            cand = np.flatnonzero((pts[:, 0] * sign >= 0.05) & (t >= 0.45) & (t <= 1.05) & (r <= 0.09))
+            if len(cand) == 0:
+                continue
+            allowed = {
+                vg.index
+                for vg in obj.vertex_groups
+                if gloves_mod.is_arm_hand_bone(vg.name, side) or f"arm_upper_{side}" in vg.name
+            }
+            if not allowed:
+                continue
+            for raw_idx in cand:
+                vi = int(raw_idx)
+                arm_weights: list[tuple[int, float]] = []
+                stray_groups: list[int] = []
+                arm_w = 0.0
+                for g in verts[vi].groups:
+                    w = float(g.weight)
+                    if w <= 1e-6:
+                        continue
+                    if g.group in allowed:
+                        arm_weights.append((g.group, w))
+                        arm_w += w
+                    else:
+                        stray_groups.append(g.group)
+                if not stray_groups or arm_w < gloves_mod.ARM_WEIGHT_MIN:
+                    continue
+                for gi in stray_groups:
+                    obj.vertex_groups[gi].remove([vi])
+                for gi, w in arm_weights:
+                    obj.vertex_groups[gi].add([vi], w / arm_w, "REPLACE")
+                cleaned += 1
+        obj.data.update()
+    return cleaned
+
+
 def _arm_weighted_mask(obj: bpy.types.Object, side: str, indices: np.ndarray) -> np.ndarray:
     """Boolean mask over `indices` selecting vertices with >= 0.50 combined arm/hand bone weight on `side`."""
     group_allowed = {

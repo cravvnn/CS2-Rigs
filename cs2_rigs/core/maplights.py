@@ -77,12 +77,14 @@ LUMENS_PER_WATT = 683.0  # the efficacy Source2Viewer uses for glTF lights
 LIGHT_GAIN = 25.0
 SKY_QUARTER_TURN = 0.25  # fraction of the image width between CS2's and Blender's u = 0
 SKY_BASE_ROTATION = -360.0 * SKY_QUARTER_TURN  # degrees about Z for Blender's Mapping node
-SKY_TARGET_DIFFUSE_LUMINANCE = 0.30  # target linear indirect sky fill so EEVEE never washes out interiors
-SKY_DIFFUSE_SCALE_MIN = 0.04
-SKY_DIFFUSE_SCALE_MAX = 0.45
-SKY_CYCLES_DIFFUSE_SCALE_MIN = 0.45
-SKY_CYCLES_DIFFUSE_SCALE_MAX = 0.85
-SKY_GLOSSY_SCALE_MAX = 0.85
+SKY_TARGET_DIFFUSE_LUMINANCE = 0.14  # target linear indirect sky fill so EEVEE shadows stay crisp
+SKY_DIFFUSE_SCALE_MIN = 0.03
+SKY_DIFFUSE_SCALE_MAX = 0.20
+SKY_CYCLES_DIFFUSE_SCALE_MIN = 0.36
+SKY_CYCLES_DIFFUSE_SCALE_MAX = 0.62
+SKY_GLOSSY_SCALE_MIN = 0.12
+SKY_GLOSSY_SCALE_MAX = 0.36
+SKY_SUNLIT_EXPOSURE_EV = 0.60  # sunlit outdoor EV lift matching CS2 brightness under Khronos PBR Neutral
 DEFAULT_TINT = (255.0, 255.0, 255.0)
 DEFAULT_ANGULAR_DIAMETER = 0.53  # degrees, the sun seen from Earth
 
@@ -355,10 +357,18 @@ def calibrate_sky_cycles_diffuse_scale(diffuse_scale: float) -> float:
 
 
 def calibrate_sky_glossy_scale(effective_mean_luminance: float) -> float:
-    """Reflection-ray sky multiplier: preserves crisp specular reflections without blowing out."""
+    """Reflection-ray sky multiplier: keeps EEVEE rough surfaces rich without washing out."""
     lum = max(0.05, float(effective_mean_luminance))
-    scale = 0.65 / max(lum, 0.75)
-    return max(0.18, min(SKY_GLOSSY_SCALE_MAX, scale))
+    scale = 0.26 / max(lum, 0.75)
+    return max(SKY_GLOSSY_SCALE_MIN, min(SKY_GLOSSY_SCALE_MAX, scale))
+
+
+def calibrate_sky_camera_scale(exposure_ev: float) -> float:
+    """Gentle camera-ray sky trim when positive EV lifts the sun, keeping CS2 skies vivid cobalt."""
+    lift = max(0.0, float(exposure_ev))
+    if lift <= 1e-4:
+        return 1.0
+    return max(0.65, min(1.0, 2.0 ** (-0.45 * lift)))
 
 
 def calibrate_sky_exposure_ev(
@@ -366,21 +376,22 @@ def calibrate_sky_exposure_ev(
     sun_energy: float = 0.0,
     exposure_info: dict | None = None,
 ) -> float:
-    """Recommended scene exposure EV offset for balanced AgX contrast on bright CS2 maps.
+    """Recommended scene exposure EV offset for crisp CS2 parity under Khronos PBR Neutral.
 
-    Neutral maps (de_dust2: eff_mean=0.56, sun=2.5; de_mirage: eff_mean=0.72, sun=3.0)
-    stay near 0.0 EV; bright maps (de_inferno: pp_ev=-0.09, eff_mean=2.28; de_anubis:
-    eff_mean=5.91, sun=6.35) receive a calibrated negative EV trim so sunlit plaster
-    and skies stay rich instead of clipped.
+    Outdoor sunlit maps (sun >= 0.5, e.g. de_dust2 sun=2.5, de_mirage sun=3.0) receive
+    a calibrated +0.60 EV lift so sunlit architecture pops like in-game CS2 without
+    mutating map light intensities, while hot/bright maps (de_inferno pp_ev=-0.09,
+    de_anubis eff_mean=5.91 & sun=6.35) are trimmed back so highlights never clip.
+    Indoor/night maps without a sun stay near 0.0 EV so interior lamps stay balanced.
     """
-    ev = 0.0
+    ev = SKY_SUNLIT_EXPOSURE_EV if float(sun_energy) >= 0.5 else 0.0
     if isinstance(exposure_info, dict) and "ev" in exposure_info:
         ev += max(-0.4, min(0.2, float(exposure_info["ev"])))
     if sun_energy > 3.5:
         ev -= min(0.85, 0.55 * math.log2(sun_energy / 3.5))
     if effective_mean_luminance > 2.8:
         ev -= min(0.45, 0.25 * math.log2(effective_mean_luminance / 2.8))
-    ev = max(-1.25, min(0.25, ev))
+    ev = max(-1.25, min(0.75, ev))
     return 0.0 if abs(ev) < 0.04 else round(ev, 3)
 
 

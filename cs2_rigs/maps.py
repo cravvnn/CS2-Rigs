@@ -594,6 +594,16 @@ def remove_map(scene: bpy.types.Scene, name: str) -> None:
             scene.view_settings.exposure = 0.0
             if "cs2rig_auto_exposure" in scene.keys():
                 del scene["cs2rig_auto_exposure"]
+        if scene.get("cs2rig_auto_view_transform"):
+            prev_vt = str(scene.get("cs2rig_auto_view_transform") or "AgX")
+            if getattr(scene.view_settings, "view_transform", "") == "Khronos PBR Neutral":
+                try:
+                    scene.view_settings.view_transform = prev_vt
+                    scene.view_settings.look = "None"
+                except (TypeError, ValueError):
+                    pass
+            if "cs2rig_auto_view_transform" in scene.keys():
+                del scene["cs2rig_auto_view_transform"]
         if bool(scene.get("cs2rig_auto_look")):
             if getattr(scene.view_settings, "view_transform", "") == "AgX" and getattr(
                 scene.view_settings, "look", ""
@@ -816,7 +826,9 @@ def apply_map_probes(
     if world is None:
         return None
     maplive_mod.reset(scene, name, collection, restore_indirect=False)
+    prev_world = scene.world
     scene.world = world
+    _cleanup_displaced_world(scene, prev_world, world)
     show_map_lights(collection, True)
     return int(chosen["index"])
 
@@ -863,12 +875,61 @@ def _is_replaceable_world(world: bpy.types.World | None) -> bool:
     )
 
 
+def _cleanup_displaced_world(
+    scene: bpy.types.Scene,
+    prev_world: bpy.types.World | None,
+    new_world: bpy.types.World | None,
+) -> None:
+    """Sync film_transparent and purge displaced 0-user CS2 HDRI / Studio worlds."""
+    try:
+        from . import hdri as hdri_mod
+
+        hdri_mod.sync_film_transparent(scene)
+    except Exception:
+        pass
+    if (
+        prev_world is None
+        or prev_world is new_world
+        or getattr(prev_world, "library", None) is not None
+        or getattr(prev_world, "users", 1) != 0
+    ):
+        return
+    if prev_world.get("cs2rig_hdri"):
+        freed_images: list[bpy.types.Image] = []
+        tree = getattr(prev_world, "node_tree", None)
+        if tree is not None:
+            for node in tree.nodes:
+                if getattr(node, "type", "") == "TEX_IMAGE" and getattr(node, "image", None) is not None:
+                    if node.image not in freed_images:
+                        freed_images.append(node.image)
+        blur_name = str(prev_world.get("cs2rig_hdri_blur_image") or "")
+        if blur_name:
+            blur_img = bpy.data.images.get(blur_name)
+            if blur_img is not None and blur_img not in freed_images:
+                freed_images.append(blur_img)
+        try:
+            bpy.data.worlds.remove(prev_world)
+        except Exception:
+            return
+        for img in freed_images:
+            if getattr(img, "library", None) is None and getattr(img, "users", 1) == 0:
+                try:
+                    bpy.data.images.remove(img)
+                except Exception:
+                    pass
+    elif prev_world.get("cs2rig_studio_world"):
+        try:
+            bpy.data.worlds.remove(prev_world)
+        except Exception:
+            pass
+
+
 def _apply_sky_exposure(
     scene: bpy.types.Scene,
     world: bpy.types.World | None,
     collection: bpy.types.Collection | None,
 ) -> None:
-    """Apply the map's calibrated exposure EV offset and AgX contrast look when using defaults."""
+    """Apply the map's calibrated exposure EV offset and Khronos PBR Neutral parity when using defaults."""
     ev = 0.0
     if world is not None and SKY_EXPOSURE_EV_PROP in world.keys():
         ev = float(world[SKY_EXPOSURE_EV_PROP])
@@ -881,15 +942,22 @@ def _apply_sky_exposure(
             scene["cs2rig_auto_exposure"] = True
         elif "cs2rig_auto_exposure" in scene.keys():
             del scene["cs2rig_auto_exposure"]
-    if (
-        getattr(scene.view_settings, "view_transform", "") == "AgX"
-        and getattr(scene.view_settings, "look", "") in ("None", "NONE")
-    ):
+    vt = getattr(scene.view_settings, "view_transform", "")
+    look = getattr(scene.view_settings, "look", "")
+    if (vt == "AgX" and look in ("None", "NONE")) or bool(scene.get("cs2rig_auto_view_transform")):
         try:
-            scene.view_settings.look = "AgX - Medium High Contrast"
-            scene["cs2rig_auto_look"] = True
+            scene.view_settings.view_transform = "Khronos PBR Neutral"
+            scene.view_settings.look = "None"
+            scene["cs2rig_auto_view_transform"] = str(scene.get("cs2rig_auto_view_transform") or "AgX")
+            if "cs2rig_auto_look" in scene.keys():
+                del scene["cs2rig_auto_look"]
         except (TypeError, ValueError):
-            pass
+            if vt == "AgX" and look in ("None", "NONE"):
+                try:
+                    scene.view_settings.look = "AgX - Medium High Contrast"
+                    scene["cs2rig_auto_look"] = True
+                except (TypeError, ValueError):
+                    pass
 
 
 def add_sky(
@@ -920,7 +988,9 @@ def add_sky(
         world = _map_world(name, library, collection, link)
     if world is None:
         world = _plain_world()
+    prev_world = scene.world
     scene.world = world
+    _cleanup_displaced_world(scene, prev_world, world)
     if use_map and collection is not None and name and world is not None and world.get(MAP_NAME_PROP) == name:
         _apply_sky_exposure(scene, world, collection)
         from . import maplive as maplive_mod
@@ -945,7 +1015,9 @@ def apply_map_sky(
     world = _map_world(name, source, collection, collection.library is not None)
     if world is None:
         return False
+    prev_world = scene.world
     scene.world = world
+    _cleanup_displaced_world(scene, prev_world, world)
     _apply_sky_exposure(scene, world, collection)
     show_map_lights(collection, True)
     maplive_mod.initialize(scene, name, collection)

@@ -684,15 +684,7 @@ def _finish_active() -> None:
 
 def _close_other_popouts() -> None:
     """Close any other open CS2 Rigs GPU popout so overlays never stack."""
-    clip_browser.close_browser()
-    for mod_name in ("studio_browser", "vfx_browser", "prop_browser", "asset_browser", "map_browser"):
-        try:
-            mod = __import__(f"{__package__}.{mod_name}", fromlist=["close_browser"])
-            close_fn = getattr(mod, "close_browser", None)
-            if callable(close_fn):
-                close_fn()
-        except Exception:
-            pass
+    clip_browser.close_all_browsers()
 
 
 def close_browser() -> None:

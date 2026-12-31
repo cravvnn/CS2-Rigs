@@ -887,14 +887,7 @@ class CS2RIG_OT_browse_maps(bpy.types.Operator):
         return context.area is not None and context.area.type == "VIEW_3D"
 
     def invoke(self, context, event):
-        close_browser()
-        clip_browser.close_browser()
-        from . import asset_browser, prop_browser, studio_browser, vfx_browser
-
-        asset_browser.close_browser()
-        prop_browser.close_browser()
-        studio_browser.close_browser()
-        vfx_browser.close_browser()
+        clip_browser.close_all_browsers()
 
         try:
             sess = session.get()
@@ -1030,8 +1023,8 @@ class CS2RIG_OT_browse_maps(bpy.types.Operator):
                 browser._last_click_index = index
                 browser.select_index(index)
                 if is_double:
-                    _invoke_map_action(context, browser, browser.visible[index], env_only=False)
-                    return {"FINISHED"}
+                    ok = _invoke_map_action(context, browser, browser.visible[index], env_only=False)
+                    return {"FINISHED"} if (ok or not _open) else {"RUNNING_MODAL"}
                 return {"RUNNING_MODAL"}
             if kind == "prev_angle":
                 browser.step_angle(-1)
@@ -1048,11 +1041,11 @@ class CS2RIG_OT_browse_maps(bpy.types.Operator):
                 context.window_manager.cs2rig_map_sky = browser.map_sky
                 return {"RUNNING_MODAL"}
             if kind == "add_btn" and browser.shown is not None:
-                _invoke_map_action(context, browser, browser.shown, env_only=False)
-                return {"FINISHED"}
+                ok = _invoke_map_action(context, browser, browser.shown, env_only=False)
+                return {"FINISHED"} if (ok or not _open) else {"RUNNING_MODAL"}
             if kind == "env_btn" and browser.shown is not None:
-                _invoke_map_action(context, browser, browser.shown, env_only=True)
-                return {"FINISHED"}
+                ok = _invoke_map_action(context, browser, browser.shown, env_only=True)
+                return {"FINISHED"} if (ok or not _open) else {"RUNNING_MODAL"}
             return {"RUNNING_MODAL"}
 
         if event.type in {"LEFT_BRACKET", "RIGHT_BRACKET"} and browser.shown is not None:
@@ -1079,8 +1072,8 @@ class CS2RIG_OT_browse_maps(bpy.types.Operator):
             return {"RUNNING_MODAL"}
 
         if event.type in {"RET", "NUMPAD_ENTER"} and browser.shown is not None:
-            _invoke_map_action(context, browser, browser.shown, env_only=False)
-            return {"FINISHED"}
+            ok = _invoke_map_action(context, browser, browser.shown, env_only=False)
+            return {"FINISHED"} if (ok or not _open) else {"RUNNING_MODAL"}
 
         if event.type == "BACK_SPACE":
             browser.query = "" if event.ctrl else browser.query[:-1]
@@ -1115,6 +1108,10 @@ def register() -> None:
 
 def unregister() -> None:
     close_browser()
+    try:
+        atexit.unregister(close_browser)
+    except Exception:
+        pass
     if _on_load_pre in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_on_load_pre)
     bpy.utils.unregister_class(CS2RIG_OT_browse_maps)

@@ -673,6 +673,22 @@ def _equip_gear_slot(context: bpy.types.Context, sess: session.Session) -> str:
 # --------------------------------------------------------------------------- #
 
 
+_HOLSTER_SLOT_BY_ID: dict[str, str] = {
+    "holster_primary": "primary",
+    "holster_pistol": "pistol",
+    "holster_knife": "knife",
+}
+_HOLSTER_SLOT_LABELS: dict[str, str] = {
+    "primary": "Back",
+    "pistol": "Hip",
+    "knife": "Belt",
+}
+_HOLSTER_SLOT_CATEGORIES: dict[str, str] = {
+    "holster_knife": "knives",
+    "holster_pistol": "pistols",
+}
+
+
 @dataclass
 class AssetBrowser:
     """State of the open Visual Asset Showcase & CS2 Loadout Browser."""
@@ -847,6 +863,38 @@ class AssetBrowser:
     def seed_max(self) -> int:
         return attachments_core.CHARM_PATTERN_MAX if self.tab == ab.TAB_CHARMS else loadouts_core.SEED_MAX
 
+    def pending_holster_slot(self) -> str:
+        """Return 'primary', 'pistol', or 'knife' when picking weapons for a Loadout holster slot."""
+        if self.tab == ab.TAB_WEAPONS and self.return_to_loadout:
+            return _HOLSTER_SLOT_BY_ID.get(self.return_slot_id, "")
+        return ""
+
+    def open_slot_picker(self, context: bpy.types.Context, slot: ab.LoadoutSlot) -> bool:
+        """Jump from a Loadout board slot into its matching showcase tab with smart filters."""
+        target_tab = ab.slot_target_tab(slot.slot_id)
+        if not target_tab:
+            return False
+        if target_tab == ab.TAB_WEAPONS:
+            is_holster = slot.slot_id in _HOLSTER_SLOT_BY_ID
+            if is_holster or not slot.occupied:
+                self.weapon_filter_only = False
+                self.skins_mode = importer.find_character_rig(context) is not None
+            elif slot.slot_id == "held" and slot.occupied:
+                self.skins_mode = True
+        self.return_to_loadout = True
+        self.return_slot_id = slot.slot_id
+        self.switch_tab(target_tab, reset_query=True)
+        want_cat = _HOLSTER_SLOT_CATEGORIES.get(slot.slot_id, "")
+        if want_cat and any(c.key == want_cat for c in self.categories):
+            self.category = want_cat
+            self.refilter()
+            self.shown = self.visible[0] if self.visible else None
+        hslot = self.pending_holster_slot()
+        if hslot:
+            loc = _HOLSTER_SLOT_LABELS.get(hslot, hslot.title())
+            self.message = f"Picking {slot.label.title()} ({loc}) — click any weapon or skin to holster"
+        return True
+
     def show_sliders(self) -> bool:
         if self.shown is None:
             return False
@@ -875,6 +923,10 @@ class AssetBrowser:
         if self.tab == ab.TAB_AGENTS:
             return "Import Agent"
         if self.tab == ab.TAB_WEAPONS:
+            hslot = self.pending_holster_slot()
+            if hslot:
+                loc = _HOLSTER_SLOT_LABELS.get(hslot, hslot.title())
+                return f"Holster Skin ({loc})" if self.shown.payload.get("kind") == "skin" else f"Holster ({loc})"
             return "Apply Skin" if self.shown.payload.get("kind") == "skin" else "Hold Weapon"
         if self.tab == ab.TAB_GLOVES:
             return "Put On Gloves"
@@ -888,11 +940,17 @@ class AssetBrowser:
 
     def secondary_label(self) -> str:
         if self.tab == ab.TAB_LOADOUT and self.loadout_mode == "active":
+            if 0 <= self.selected_slot < len(self.loadout_slots):
+                sl = self.loadout_slots[self.selected_slot]
+                if sl.holster_slot and sl.occupied:
+                    return "Replace Slot"
             return ""
         if self.shown is None:
             return ""
         if self.tab == ab.TAB_WEAPONS:
-            return "Remove Skin" if self.shown.payload.get("kind") == "skin" else "Holster Weapon"
+            if self.pending_holster_slot():
+                return "Hold with Skin" if self.shown.payload.get("kind") == "skin" else "Hold Weapon"
+            return "Holster Skin" if self.shown.payload.get("kind") == "skin" else "Holster Weapon"
         if self.tab == ab.TAB_GLOVES:
             return "Stock Gloves"
         if self.tab == ab.TAB_STICKERS:
@@ -1676,13 +1734,7 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
                     b.refresh_scene_state(context)
                     _sync_n_panel(context)
                     return True
-                target_tab = ab.slot_target_tab(sl.slot_id)
-                if target_tab:
-                    if target_tab == ab.TAB_WEAPONS and sl.slot_id == "held" and sl.occupied:
-                        b.skins_mode = True
-                    b.return_to_loadout = True
-                    b.return_slot_id = sl.slot_id
-                    b.switch_tab(target_tab, reset_query=True)
+                if b.open_slot_picker(context, sl):
                     return True
             pname = _auto_preset_name(context, sess)
             preset = loadouts.capture_preset(context, sess, pname)
@@ -1728,31 +1780,10 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
             if weapon is None:
                 b.message = f"Weapon '{wkey}' is not available."
                 return False
-            if pl.get("kind") == "skin":
-                kit = sess.kit_by_name(str(pl.get("kit_name", "")))
-                if kit is None:
-                    b.message = f"Skin '{item.title}' is not available."
-                    return False
-                target = importer.find_weapon_target(context)
-                if target is None or importer.weapon_key(target) != wkey:
-                    rig = importer.find_character_rig(context)
-                    if rig is not None:
-                        target = importer.attach_weapon(context, sess, rig, weapon)
-                    else:
-                        target = importer.import_weapon(context, sess, weapon)
-                seed_val = max(0, min(int(b.seed), loadouts_core.SEED_MAX))
-                paint.apply_skin(context, sess, target, kit, float(b.wear), seed_val)
-                b.message = f"Applied {item.title} (wear {b.wear:.2f}, seed {seed_val})"
-            else:
-                rig = importer.find_character_rig(context)
-                if rig is not None:
-                    importer.attach_weapon(context, sess, rig, weapon)
-                    b.message = f"Agent is now holding {item.title}"
-                else:
-                    importer.import_weapon(context, sess, weapon)
-                    b.message = f"Imported standalone {item.title}"
-            _finish_slot_pick(context, b, "held")
-            return True
+            target_hslot = b.pending_holster_slot()
+            if target_hslot:
+                return _holster_weapon_action(context, sess, b, item, weapon, slot_override=target_hslot)
+            return _hold_weapon_action(context, sess, b, item, weapon)
 
         if b.tab == ab.TAB_GLOVES:
             rig = importer.find_character_rig(context)
@@ -1818,12 +1849,86 @@ def _run_primary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
         return False
 
 
+def _hold_weapon_action(
+    context: bpy.types.Context,
+    sess,
+    b: AssetBrowser,
+    item: ab.AssetItem,
+    weapon,
+) -> bool:
+    """Equip `weapon` in the agent's hands (or standalone) and optionally apply the selected skin."""
+    pl = item.payload
+    wkey = str(pl.get("weapon_key", weapon.key))
+    if pl.get("kind") == "skin":
+        kit = sess.kit_by_name(str(pl.get("kit_name", "")))
+        if kit is None:
+            b.message = f"Skin '{item.title}' is not available."
+            return False
+        target = importer.find_weapon_target(context)
+        if target is None or importer.weapon_key(target) != wkey:
+            rig = importer.find_character_rig(context)
+            if rig is not None:
+                target = importer.attach_weapon(context, sess, rig, weapon)
+            else:
+                target = importer.import_weapon(context, sess, weapon)
+        seed_val = max(0, min(int(b.seed), loadouts_core.SEED_MAX))
+        paint.apply_skin(context, sess, target, kit, float(b.wear), seed_val)
+        b.message = f"Applied {item.title} (wear {b.wear:.2f}, seed {seed_val})"
+    else:
+        rig = importer.find_character_rig(context)
+        if rig is not None:
+            importer.attach_weapon(context, sess, rig, weapon)
+            b.message = f"Agent is now holding {item.title}"
+        else:
+            importer.import_weapon(context, sess, weapon)
+            b.message = f"Imported standalone {item.title}"
+    _finish_slot_pick(context, b, "held")
+    return True
+
+
+def _holster_weapon_action(
+    context: bpy.types.Context,
+    sess,
+    b: AssetBrowser,
+    item: ab.AssetItem,
+    weapon,
+    *,
+    slot_override: str = "",
+) -> bool:
+    """Holster `weapon` onto the agent's back/hip/belt slot and optionally apply the selected skin."""
+    agent = importer.find_agent_armature(context)
+    if agent is None:
+        b.message = "Import a third-person agent first to holster a weapon."
+        return False
+    pl = item.payload
+    wkey = str(pl.get("weapon_key", weapon.key))
+    hslot = slot_override or str(pl.get("holster_slot", ab.natural_holster_slot(wkey, getattr(weapon, "kind", ""))))
+    loc = _HOLSTER_SLOT_LABELS.get(hslot, hslot.title())
+    holstered = attachments.holster_weapon_root(sess, context, agent, weapon, hslot, replace=True)
+    if pl.get("kind") == "skin":
+        kit = sess.kit_by_name(str(pl.get("kit_name", "")))
+        if kit is not None and holstered is not None:
+            seed_val = max(0, min(int(b.seed), loadouts_core.SEED_MAX))
+            paint.apply_skin(context, sess, holstered, kit, float(b.wear), seed_val)
+            b.message = f"Holstered {weapon.label} | {item.title} ({loc})"
+        else:
+            b.message = f"Holstered {weapon.label} ({loc})"
+    else:
+        b.message = f"Holstered {item.title} ({loc})"
+    _finish_slot_pick(context, b, f"holster_{hslot}")
+    return True
+
+
 def _run_secondary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
-    """Execute the secondary inspector action (Holster, Remove Skin, Stock Gloves, Paste, etc.)."""
+    """Execute the secondary inspector action (Holster, Replace Slot, Hold, Stock Gloves, etc.)."""
     try:
         sess = b.sess if b.sess is not None else session.get()
 
         if b.tab == ab.TAB_LOADOUT and b.loadout_mode == "active":
+            if 0 <= b.selected_slot < len(b.loadout_slots):
+                sl = b.loadout_slots[b.selected_slot]
+                if sl.holster_slot and sl.occupied and b.open_slot_picker(context, sl):
+                    return True
             applied = paste_loadout_share_code(context, sess=sess)
             b.message = f"Applied from clipboard: {applied.summary}"
             b.refresh_scene_state(context)
@@ -1845,7 +1950,13 @@ def _run_secondary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
             return False
 
         if b.tab == ab.TAB_WEAPONS:
-            if pl.get("kind") == "skin":
+            wkey = str(pl.get("weapon_key", ""))
+            weapon = sess.weapon_by_key(wkey)
+            if weapon is None:
+                return False
+            if b.pending_holster_slot():
+                return _hold_weapon_action(context, sess, b, item, weapon)
+            if pl.get("kind") == "skin" and importer.find_agent_armature(context) is None:
                 target = importer.find_weapon_target(context)
                 if target is None:
                     b.message = "Select or hold a weapon first."
@@ -1855,19 +1966,7 @@ def _run_secondary_action(context: bpy.types.Context, b: AssetBrowser) -> bool:
                 b.refresh_scene_state(context)
                 _sync_n_panel(context)
                 return True
-            agent = importer.find_agent_armature(context)
-            if agent is None:
-                b.message = "Import a third-person agent first to holster a weapon."
-                return False
-            wkey = str(pl.get("weapon_key", ""))
-            weapon = sess.weapon_by_key(wkey)
-            if weapon is None:
-                return False
-            hslot = str(pl.get("holster_slot", ab.natural_holster_slot(wkey)))
-            attachments.holster_weapon_root(sess, context, agent, weapon, hslot, replace=False)
-            b.message = f"Holstered {item.title} ({hslot})"
-            _finish_slot_pick(context, b, f"holster_{hslot}")
-            return True
+            return _holster_weapon_action(context, sess, b, item, weapon)
 
         if b.tab == ab.TAB_GLOVES:
             rig = importer.find_character_rig(context)
@@ -2040,15 +2139,7 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
         return context.area is not None and context.area.type == "VIEW_3D"
 
     def invoke(self, context, event):
-        close_browser()
-        clip_browser.close_browser()
-        studio_browser.close_browser()
-        from . import map_browser, map_radar, prop_browser, vfx_browser
-
-        vfx_browser.close_browser()
-        prop_browser.close_browser()
-        map_browser.close_browser()
-        map_radar._finish_active()
+        clip_browser.close_all_browsers()
 
         try:
             sess = session.get()
@@ -2288,13 +2379,7 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
                 sl = browser.loadout_slots[index]
                 browser.selected_slot = index
                 if not sl.occupied:
-                    target_tab = ab.slot_target_tab(sl.slot_id)
-                    if target_tab:
-                        if target_tab == ab.TAB_WEAPONS:
-                            browser.skins_mode = importer.find_character_rig(context) is not None
-                        browser.return_to_loadout = True
-                        browser.return_slot_id = sl.slot_id
-                        browser.switch_tab(target_tab, reset_query=True)
+                    browser.open_slot_picker(context, sl)
                 return {"RUNNING_MODAL"}
             if kind == "card" and 0 <= index < len(browser.visible):
                 now = time.monotonic()

@@ -551,12 +551,16 @@ def test_sky_diffuse_and_exposure_calibration_tames_bright_maps():
     assert maplights.SKY_DIFFUSE_SCALE_MIN <= d_anubis < d_inferno < d_dust2 <= maplights.SKY_DIFFUSE_SCALE_MAX
     assert d_inferno * 2.279 == pytest.approx(maplights.SKY_TARGET_DIFFUSE_LUMINANCE, abs=0.02)
 
+    ev_indoor = maplights.calibrate_sky_exposure_ev(0.4, 0.0, {"ev": 0.0})
     ev_dust2 = maplights.calibrate_sky_exposure_ev(0.562, 2.5, {"ev": 0.0})
     ev_inferno = maplights.calibrate_sky_exposure_ev(2.279, 3.0, {"ev": -0.09})
     ev_anubis = maplights.calibrate_sky_exposure_ev(5.909, 6.35, {"ev": 0.16})
-    assert ev_dust2 == pytest.approx(0.0)
-    assert ev_inferno <= -0.05
+    assert ev_indoor == pytest.approx(0.0)
+    assert ev_dust2 == pytest.approx(maplights.SKY_SUNLIT_EXPOSURE_EV)
+    assert ev_inferno < ev_dust2
     assert ev_anubis < ev_inferno
+    assert 0.65 <= maplights.calibrate_sky_camera_scale(ev_dust2) < 1.0
+    assert maplights.calibrate_sky_camera_scale(0.0) == pytest.approx(1.0)
 
 
 def test_cycles_diffuse_scale_is_gentler_than_eevee():

@@ -1880,6 +1880,7 @@ def _inject_sky_indirect_split(
     world: bpy.types.World,
     diffuse_scale: float,
     glossy_scale: float,
+    camera_scale: float = 1.0,
 ) -> bool:
     """Split Camera vs Glossy vs Diffuse sky intensity so EEVEE never washes out shadows/interiors.
 
@@ -1936,7 +1937,7 @@ def _inject_sky_indirect_split(
     ray_scale.location = (background.location.x - 240.0, background.location.y - 220.0)
     links.new(_output(light_path, "Is Camera Ray"), _mix_socket(ray_scale.inputs, "Factor_Float"))
     links.new(_mix_socket(indirect_mix.outputs, "Result_Float"), _mix_socket(ray_scale.inputs, "A_Float"))
-    _mix_socket(ray_scale.inputs, "B_Float").default_value = 1.0
+    _mix_socket(ray_scale.inputs, "B_Float").default_value = float(camera_scale)
 
     scale_node = nodes.new("ShaderNodeVectorMath")
     scale_node.name = SKY_INDIRECT_NODE_NAME
@@ -1960,6 +1961,7 @@ def _environment_world(
     *,
     diffuse_scale: float | None = None,
     glossy_scale: float | None = None,
+    camera_scale: float = 1.0,
 ) -> None:
     """Point a world at an equirectangular image, turned to Blender's u = 0.5 at +X."""
     nodes = world.node_tree.nodes
@@ -1991,8 +1993,8 @@ def _environment_world(
     links.new(background.outputs["Background"], output.inputs["Surface"])
 
     if diffuse_scale is not None and diffuse_scale < 0.999:
-        g_scale = float(glossy_scale) if glossy_scale is not None else max(float(diffuse_scale), 0.65)
-        _inject_sky_indirect_split(world, float(diffuse_scale), g_scale)
+        g_scale = float(glossy_scale) if glossy_scale is not None else max(float(diffuse_scale), 0.34)
+        _inject_sky_indirect_split(world, float(diffuse_scale), g_scale, float(camera_scale))
 
 
 def _add_sky_world(
@@ -2015,6 +2017,7 @@ def _add_sky_world(
     diffuse_scale = maplights.calibrate_sky_diffuse_scale(eff_mean)
     glossy_scale = max(diffuse_scale, maplights.calibrate_sky_glossy_scale(eff_mean))
     exposure_ev = maplights.calibrate_sky_exposure_ev(eff_mean, sun_energy, exposure_info)
+    camera_scale = maplights.calibrate_sky_camera_scale(exposure_ev)
 
     world = bpy.data.worlds.new(f"CS2 Sky {name}")
     world.use_fake_user = True  # the library must keep it without a scene using it
@@ -2034,6 +2037,7 @@ def _add_sky_world(
         tuple(sky.get("tint") or (1.0, 1.0, 1.0))[:3],
         diffuse_scale=diffuse_scale,
         glossy_scale=glossy_scale,
+        camera_scale=camera_scale,
     )
     return world
 

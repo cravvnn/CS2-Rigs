@@ -1238,7 +1238,7 @@ def test_add_sky_replaces_studio_and_hdri_worlds_but_preserves_custom(monkeypatc
     assert scene.world is custom_w
 
 
-def test_agx_medium_high_contrast_auto_apply_and_restore(monkeypatch):
+def test_pbr_neutral_auto_apply_and_restore(monkeypatch):
     fake_bpy, scene, maps_mod, _maplive_mod, _build_mod = _load_runtime_maps_and_maplive(monkeypatch)
 
     col1 = _FakeCollection("de_mirage", cs2rig_map="de_mirage")
@@ -1246,43 +1246,47 @@ def test_agx_medium_high_contrast_auto_apply_and_restore(monkeypatch):
     scene.collection.children.link(col1)
     scene.collection.children.link(col2)
     sky1 = _make_legacy_sky_world(fake_bpy.data.worlds, "de_mirage", has_indirect=True)
-    sky1["cs2rig_sky_exposure_ev"] = -0.25
+    sky1["cs2rig_sky_exposure_ev"] = 0.60
 
     scene.view_settings.view_transform = "AgX"
     scene.view_settings.look = "None"
     maps_mod._apply_sky_exposure(scene, sky1, col1)
-    assert scene.view_settings.look == "AgX - Medium High Contrast"
-    assert scene["cs2rig_auto_look"] is True
-    assert scene.view_settings.exposure == pytest.approx(-0.25)
+    assert scene.view_settings.view_transform == "Khronos PBR Neutral"
+    assert scene.view_settings.look == "None"
+    assert scene["cs2rig_auto_view_transform"] == "AgX"
+    assert scene.view_settings.exposure == pytest.approx(0.60)
     assert scene["cs2rig_auto_exposure"] is True
 
-    # Removing first of two maps keeps look & exposure while second map remains.
+    # Removing first of two maps keeps color management & exposure while second map remains.
     scene.world = sky1
     maps_mod.remove_map(scene, "de_mirage")
-    assert scene.view_settings.look == "AgX - Medium High Contrast"
-    assert scene.get("cs2rig_auto_look") is True
+    assert scene.view_settings.view_transform == "Khronos PBR Neutral"
+    assert scene.get("cs2rig_auto_view_transform") == "AgX"
 
-    # Removing last map restores look="None" and exposure=0.0 cleanly.
+    # Removing last map restores AgX / None and exposure=0.0 cleanly.
     maps_mod.remove_map(scene, "de_dust2")
+    assert scene.view_settings.view_transform == "AgX"
     assert scene.view_settings.look == "None"
-    assert "cs2rig_auto_look" not in scene
+    assert "cs2rig_auto_view_transform" not in scene
     assert scene.view_settings.exposure == pytest.approx(0.0)
     assert "cs2rig_auto_exposure" not in scene
 
     # Custom user look is never overwritten or tagged.
+    scene.view_settings.view_transform = "AgX"
     scene.view_settings.look = "AgX - High Contrast"
     maps_mod._apply_sky_exposure(scene, sky1, None)
+    assert scene.view_settings.view_transform == "AgX"
     assert scene.view_settings.look == "AgX - High Contrast"
-    assert "cs2rig_auto_look" not in scene
+    assert "cs2rig_auto_view_transform" not in scene
 
 
 def test_legacy_sky_runtime_indirect_split_injection_reset_and_zero_orphans(monkeypatch):
     fake_bpy, scene, maps_mod, maplive_mod, build_mod = _load_runtime_maps_and_maplive(monkeypatch)
     injected_calls = []
 
-    def _fake_inject(world, d_scale, g_scale):
+    def _fake_inject(world, d_scale, g_scale, camera_scale=1.0):
         assert world.library is None, "Must never mutate a library-linked World datablock!"
-        injected_calls.append((world.name, d_scale, g_scale))
+        injected_calls.append((world.name, d_scale, g_scale, camera_scale))
         world.node_tree.nodes.append(_FakeNode("CS2 Sky Indirect Mix", "MIX"))
         world.node_tree.nodes.append(_FakeNode(build_mod.SKY_INDIRECT_NODE_NAME, "VECT_MATH"))
         world[build_mod.SKY_DIFFUSE_SCALE_PROP] = float(d_scale)
@@ -1296,21 +1300,29 @@ def test_legacy_sky_runtime_indirect_split_injection_reset_and_zero_orphans(monk
     scene.collection.children.link(col)
     legacy_sky = _make_legacy_sky_world(fake_bpy.data.worlds, "de_mirage", library=lib, has_indirect=False)
 
-    # Adding sky for a pre-v0.11.0 cached map injects CS2 Sky Indirect Mix onto a local live copy.
+    # Adding sky for a pre-v0.11.0 cached map injects CS2 Sky Indirect Mix onto a local shim copy.
+    # The shim copy must NOT mark is_live_world() True until real live edits occur.
     assert maps_mod.add_sky(scene, "de_mirage", None, col, link=True, use_map=True) is True
     assert scene.world is not legacy_sky
     assert scene.world.library is None
     assert scene.world.name == "CS2 Live Sky de_mirage"
+    assert maplive_mod.is_live_world(scene.world) is False
     assert scene.world.node_tree.nodes.get("CS2 Sky Indirect Mix") is not None
     assert scene.world.node_tree.nodes.get(build_mod.SKY_INDIRECT_NODE_NAME) is not None
     assert legacy_sky.node_tree.nodes.get("CS2 Sky Indirect Mix") is None  # library untouched!
     assert maplive_mod.has_state(scene, "de_mirage") is False
     assert build_mod.SKY_EXPOSURE_EV_PROP in scene.world
-    assert injected_calls and 0.04 <= injected_calls[0][1] <= 0.45
+    assert injected_calls and 0.03 <= injected_calls[0][1] <= 0.20
 
-    # maplive.reset() keeps indirect split active and leaks zero orphan live worlds.
+    # Once real live edits start via _ensure_live_world(shim=False), is_live_world() becomes True.
+    live_copy = maplive_mod._ensure_live_world(scene, "de_mirage", col)
+    assert live_copy is scene.world
+    assert maplive_mod.is_live_world(scene.world) is True
+
+    # maplive.reset() keeps indirect split active as a non-live shim and leaks zero orphan live worlds.
     maplive_mod.reset(scene, "de_mirage", col)
     assert scene.world.name == "CS2 Live Sky de_mirage"
+    assert maplive_mod.is_live_world(scene.world) is False
     assert scene.world.node_tree.nodes.get("CS2 Sky Indirect Mix") is not None
     assert maplive_mod.has_state(scene, "de_mirage") is False
     live_worlds = [w for w in fake_bpy.data.worlds if w.name.startswith("CS2 Live Sky ")]
@@ -1319,6 +1331,7 @@ def test_legacy_sky_runtime_indirect_split_injection_reset_and_zero_orphans(monk
     # maps.apply_map_sky() keeps indirect split active and leaks zero orphan live worlds.
     assert maps_mod.apply_map_sky(scene, "de_mirage", None, col) is True
     assert scene.world.name == "CS2 Live Sky de_mirage"
+    assert maplive_mod.is_live_world(scene.world) is False
     assert scene.world.node_tree.nodes.get("CS2 Sky Indirect Mix") is not None
     assert len([w for w in fake_bpy.data.worlds if w.name.startswith("CS2 Live Sky ")]) == 1
 
@@ -1326,6 +1339,7 @@ def test_legacy_sky_runtime_indirect_split_injection_reset_and_zero_orphans(monk
     maps_mod.remove_map(scene, "de_mirage")
     assert scene.world is None
     assert [w for w in fake_bpy.data.worlds if w.name.startswith("CS2 Live Sky ")] == []
+    assert scene.view_settings.view_transform == "AgX"
     assert scene.view_settings.look == "None"
-    assert "cs2rig_auto_look" not in scene
+    assert "cs2rig_auto_view_transform" not in scene
 

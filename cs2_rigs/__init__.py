@@ -7836,8 +7836,8 @@ def register():
     wm.cs2rig_pov_fov = FloatProperty(
         name="Viewmodel FOV",
         description="Source 2 4:3 Hor+ viewmodel_fov (CS2 standard 54 to 68 degrees; extended creative range 30 to 120)",
-        min=30.0,
-        max=120.0,
+        min=vm_core.FOV_HARD_MIN,
+        max=vm_core.FOV_HARD_MAX,
         soft_min=vm_core.FOV_MIN,
         soft_max=90.0,
         default=vm_core.DEFAULT_FOV,

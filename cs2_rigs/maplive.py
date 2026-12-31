@@ -80,6 +80,7 @@ from .map_build import (
 
 # Local runtime markers (never written onto library datablocks).
 LIVE_MAP_PROP = "cs2rig_live_map"
+LIVE_INDIRECT_SHIM_PROP = "cs2rig_indirect_shim"  # local copy created solely to inject indirect sky split
 LIVE_KIND_PROP = "cs2rig_live_kind"  # "lights" | "props" | "sun" | "lamp"
 LIVE_BASE_WORLD_PROP = "cs2rig_live_base_world"
 LIVE_BASE_WORLD_LIB_PROP = "cs2rig_live_base_world_library"
@@ -657,7 +658,7 @@ def _ensure_fog_state(st: dict, scene, name: str, collection) -> None:
 
 
 def is_live_world(world) -> bool:
-    return bool(world is not None and world.get(LIVE_MAP_PROP))
+    return bool(world is not None and world.get(LIVE_MAP_PROP) and not world.get(LIVE_INDIRECT_SHIM_PROP))
 
 
 def _live_world_for(scene, name: str):
@@ -805,15 +806,22 @@ def _inject_legacy_sky_indirect(scene, name: str, collection, world) -> bool:
     eff_mean = mean_lum * max(0.01, float(base_strength))
     diffuse_scale = maplights.calibrate_sky_diffuse_scale(eff_mean)
     glossy_scale = max(diffuse_scale, maplights.calibrate_sky_glossy_scale(eff_mean))
-    injected = build_mod._inject_sky_indirect_split(world, diffuse_scale, glossy_scale)
-
-    if SKY_EXPOSURE_EV_PROP not in world.keys():
+    if SKY_EXPOSURE_EV_PROP in world.keys():
+        ev = float(world[SKY_EXPOSURE_EV_PROP])
+        should_apply_ev = False
+    else:
         sun_obj = _source_sun(scene, name, collection)
         sun_energy = float(sun_obj.data.energy) if (sun_obj is not None and sun_obj.data is not None) else 0.0
         ev = maplights.calibrate_sky_exposure_ev(eff_mean, sun_energy)
         world[SKY_EXPOSURE_EV_PROP] = float(ev)
-        if scene is not None:
-            maps_mod._apply_sky_exposure(scene, world, collection)
+        should_apply_ev = True
+    camera_scale = maplights.calibrate_sky_camera_scale(ev)
+    try:
+        injected = build_mod._inject_sky_indirect_split(world, diffuse_scale, glossy_scale, camera_scale)
+    except TypeError:
+        injected = build_mod._inject_sky_indirect_split(world, diffuse_scale, glossy_scale)
+    if should_apply_ev and scene is not None:
+        maps_mod._apply_sky_exposure(scene, world, collection)
     return injected
 
 
@@ -827,7 +835,7 @@ def _ensure_sky_indirect_split(scene, name: str, collection=None):
     if not _sky_needs_indirect_split(world):
         return world
     if world.library is not None:
-        local = _ensure_live_world(scene, name, collection)
+        local = _ensure_live_world(scene, name, collection, shim=True)
         if local is not None:
             _inject_legacy_sky_indirect(scene, name, collection, local)
         return local
@@ -835,12 +843,14 @@ def _ensure_sky_indirect_split(scene, name: str, collection=None):
     return world
 
 
-def _ensure_live_world(scene, name: str, collection=None):
+def _ensure_live_world(scene, name: str, collection=None, *, shim: bool = False):
     """A local copy of the scene's CS2 sky world for this map, with the EXR still linked."""
     if scene is None:
         return None
     existing = _live_world_for(scene, name)
     if existing is not None:
+        if not shim and LIVE_INDIRECT_SHIM_PROP in existing.keys():
+            del existing[LIVE_INDIRECT_SHIM_PROP]
         if _sky_needs_indirect_split(existing):
             _inject_legacy_sky_indirect(scene, name, collection, existing)
         return existing
@@ -866,6 +876,8 @@ def _ensure_live_world(scene, name: str, collection=None):
     local.name = f"{LIVE_SKY_PREFIX}{name}"
     local.use_fake_user = False
     local[LIVE_MAP_PROP] = name
+    if shim:
+        local[LIVE_INDIRECT_SHIM_PROP] = True
     local[LIVE_BASE_WORLD_PROP] = base.name
     if base.library is not None:
         try:
@@ -923,6 +935,8 @@ def _apply_sky(world, st: dict) -> None:
     """Set the live world's rotation (sky sync), tint and strength from the state."""
     if world is None or getattr(world, "node_tree", None) is None:
         return
+    if LIVE_INDIRECT_SHIM_PROP in world.keys():
+        del world[LIVE_INDIRECT_SHIM_PROP]
     tree, mapping, environment, background = _world_nodes(world)
     if tree is None:
         return
@@ -2592,7 +2606,9 @@ def add_map_environment(context, session, game_map):
     maps_mod.add_sky(scene, name, None, top, link=False, use_map=True)
     if world is not None and scene.world is not world:
         # The scene already had a custom world; Env-Only always brings the map's real sky.
+        prev_world = scene.world
         scene.world = world
+        maps_mod._cleanup_displaced_world(scene, prev_world, world)
         maps_mod._apply_sky_exposure(scene, world, top)
         maps_mod.show_map_lights(top, True)
     initialize(scene, name, top)

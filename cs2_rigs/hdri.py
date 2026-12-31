@@ -215,6 +215,12 @@ def set_strength(scene: bpy.types.Scene, value: float) -> bool:
     background.inputs["Strength"].default_value = val
     tree = world.node_tree if world is not None else None
     if tree is not None:
+        base_node = tree.nodes.get("CS2 Lightmap Sky Base")
+        if base_node is not None and base_node.outputs:
+            try:
+                base_node.outputs[0].default_value = val
+            except Exception:
+                pass
         cam_bg = tree.nodes.get(_NODE_BG_CAM)
         if cam_bg is not None:
             cam_bg.inputs["Strength"].default_value = val

@@ -880,6 +880,15 @@ def _import_selected(context: bpy.types.Context, browser: PropBrowser, prop: pb.
                     root.location.z += cursor.z
                 root.update_tag()
                 context.view_layer.update()
+                if props_rt.defuser_is(root):
+                    props_rt._place_target_at_rest(context, root)
+                    props_rt._apply_defuser_sag(root)
+            try:
+                from . import _sync_prop_controls
+
+                _sync_prop_controls(context)
+            except Exception:
+                pass
             browser.message = f"Imported: {props_rt.prop_label(root) or root.name}"
             return True
         root = world_props.import_world_prop(
@@ -908,14 +917,7 @@ class CS2RIG_OT_browse_world_props(bpy.types.Operator):
         return context.area is not None and context.area.type == "VIEW_3D"
 
     def invoke(self, context, event):
-        close_browser()
-        clip_browser.close_browser()
-        studio_browser.close_browser()
-        from . import asset_browser, map_browser, vfx_browser
-
-        asset_browser.close_browser()
-        map_browser.close_browser()
-        vfx_browser.close_browser()
+        clip_browser.close_all_browsers()
 
         try:
             sess = session.get()
@@ -1136,6 +1138,10 @@ def register() -> None:
 
 def unregister() -> None:
     close_browser()
+    try:
+        atexit.unregister(close_browser)
+    except Exception:
+        pass
     if _on_load_pre in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_on_load_pre)
     bpy.utils.unregister_class(CS2RIG_OT_browse_world_props)

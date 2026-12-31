@@ -657,6 +657,19 @@ _PASS = {"TIMER", "TIMER0", "TIMER1", "TIMER2", "TIMER_JOBS", "TIMER_AUTOSAVE", 
          "WINDOW_DEACTIVATE", "ACTIONZONE_AREA", "ACTIONZONE_REGION", "ACTIONZONE_FULLSCREEN", "XR_ACTION", "NONE"}
 
 
+def close_all_browsers() -> None:
+    """Close every open CS2 Rigs viewport GPU popout so overlays never overlap."""
+    close_browser()
+    for mod_name in ("studio_browser", "vfx_browser", "prop_browser", "asset_browser", "map_browser", "map_radar"):
+        try:
+            mod = __import__(f"{__package__}.{mod_name}", fromlist=["close_browser"])
+            close_fn = getattr(mod, "close_browser", None)
+            if callable(close_fn):
+                close_fn()
+        except Exception:
+            pass
+
+
 class CS2RIG_OT_browse_clips(bpy.types.Operator):
     bl_idname = "cs2rig.browse_clips"
     bl_label = "Browse Clips"
@@ -667,7 +680,7 @@ class CS2RIG_OT_browse_clips(bpy.types.Operator):
         return context.area is not None and context.area.type == "VIEW_3D"
 
     def invoke(self, context, event):
-        close_browser()
+        close_all_browsers()
         try:
             current = session.get()
             data = current.catalog()

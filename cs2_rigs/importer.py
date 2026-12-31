@@ -649,6 +649,10 @@ def import_agent(context: bpy.types.Context, session: Session, agent: Agent) -> 
     # smooth on raw game clips even before full Pose Controls are added.
     rig.ensure_twists(armature)
 
+    from . import gloves as gloves_mod
+
+    gloves_mod.clean_stray_forearm_weights(armature)
+
     harden_character_materials(objects, session=session)
     eyes.rebuild_agent_eyes(session, armature)
     apply_agent_eyewear(armature)
