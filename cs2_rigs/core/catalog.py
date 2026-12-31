@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -285,6 +286,96 @@ def weapon_skeleton_fits(weapon_key: str, skeleton_path: str) -> bool:
     """
     name = skeleton_path.replace("\\", "/").rsplit("/", 1)[-1].split(".", 1)[0]
     return bool(name) and (weapon_key == name or weapon_key.startswith(name))
+
+
+_WEAPON_ACTION_PREFIXES = (
+    "draw",
+    "reload",
+    "shoot",
+    "silencer",
+    "inspect",
+    "lookat",
+    "pump",
+    "bolt",
+    "heavy",
+    "light",
+    "alt",
+    "backstab",
+)
+
+
+def viewmodel_weapon_clip_fallback(
+    clip: str,
+    clips: Iterable[str],
+    weapon: Weapon | None = None,
+) -> str:
+    """Matching first-person ``viewmodel/`` clip for a third-person ``world/`` weapon action, or ``""``.
+
+    Used only when a third-person clip's own secondary weapon track is missing
+    or static (for example Valve shipped a frozen ``0.0 mm`` bolt track on
+    ``world/rifle/rifle_ak/draw_ak`` while keeping the frame-synced bolt rack on
+    ``viewmodel/rifle/rifle_ak/draw_ak``). Generic ``_default_*`` and locomotion
+    clips are never matched.
+    """
+    if not clip.startswith(WORLD_CLIP_PREFIX):
+        return ""
+    if "/_default_" in clip or "/shared/" in clip:
+        return ""
+    rel = clip[len(WORLD_CLIP_PREFIX):]
+    folder, sep, leaf = rel.rpartition("/")
+    if not sep or not leaf or not leaf.startswith(_WEAPON_ACTION_PREFIXES):
+        return ""
+
+    leaves: list[str] = []
+
+    def _add(name: str) -> None:
+        if name and name not in leaves:
+            leaves.append(name)
+
+    _add(leaf)
+    no_crouch = leaf.replace("_crouch_", "_").replace("crouch_", "")
+    _add(no_crouch)
+    for base in (leaf, no_crouch):
+        if base.startswith("shoot_") and not base.startswith("shoot1_"):
+            _add("shoot1_" + base[len("shoot_"):])
+        if base.endswith("_silent") and base.startswith("reload_"):
+            body = base[len("reload_") : -len("_silent")]
+            if body:
+                _add(f"reload_silent_{body}")
+
+    clip_list = list(clips)
+    clip_set = set(clip_list)
+
+    for cand in leaves:
+        full = f"{VIEWMODEL_CLIP_PREFIX}{folder}/{cand}"
+        if full in clip_set:
+            return full
+
+    if weapon is not None:
+        family = clip_family(weapon)
+        vm_base = f"{VIEWMODEL_CLIP_PREFIX}{family}/"
+        vm_folders = sorted({clipdata.folder_of(c) for c in clip_list if c.startswith(vm_base)})
+        own_vm = clipdata.weapon_folder(weapon.key, vm_folders)
+        if own_vm:
+            for cand in leaves:
+                full = f"{own_vm}/{cand}"
+                if full in clip_set:
+                    return full
+            target_actions = {clipdata.action_name(f"{WORLD_CLIP_PREFIX}{folder}/{cand}") for cand in leaves}
+            for c in clip_list:
+                if clipdata.folder_of(c) == own_vm and clipdata.action_name(c) in target_actions:
+                    return c
+    return ""
+
+
+def weapon_track_lengths_compatible(world_frames: int, vm_frames: int) -> bool:
+    """True when a viewmodel clip's length closely matches the third-person clip so parts stay hand-synced."""
+    w = int(world_frames)
+    v = int(vm_frames)
+    if w < 2 or v < 2:
+        return False
+    tol = max(3, int(round(w * 0.15)))
+    return abs(w - v) <= tol
 
 
 def clips_for_weapon(clips: list[str], weapon: Weapon | None) -> list[str]:

@@ -20,6 +20,7 @@ from .core import eyewear as eyewear_core
 from .core import eyes as eyes_core
 from .core import glb as glb_mod
 from .core import targets
+from .core import weaponrig
 from .core.catalog import Agent, Weapon
 from .core.targets import (
     AGENT_KEY_PROP,
@@ -1128,24 +1129,144 @@ def load_clip(
     return action
 
 
+_PART_MOTION_LOC_MIN = 0.002  # 2 mm; filters glTF quantization jitter on frozen tracks
+_PART_MOTION_ROT_MIN = 0.01  # ~1.1 deg quaternion component span
+_OFFSCREEN_STASH_DRAW_M = 0.45  # viewmodel-only off-camera prop stashing (e.g. speedloaders/pins)
+_OFFSCREEN_STASH_RELOAD_M = 1.50
+
+
+def _action_fcurve_collections(action: bpy.types.Action) -> list:
+    """Every F-curve collection on a Blender 5.3 layered Action (with legacy fallback)."""
+    collections: list = []
+    layers = getattr(action, "layers", None)
+    if layers:
+        for layer in layers:
+            for strip in getattr(layer, "strips", ()):
+                for bag in getattr(strip, "channelbags", ()):
+                    fcurves = getattr(bag, "fcurves", None)
+                    if fcurves is not None:
+                        collections.append(fcurves)
+    if not collections:
+        legacy = getattr(action, "fcurves", None)
+        if legacy is not None:
+            collections.append(legacy)
+    return collections
+
+
+def _fcurve_bone_name(data_path: str) -> str:
+    prefix = 'pose.bones["'
+    if not data_path.startswith(prefix):
+        return ""
+    end = data_path.find('"]', len(prefix))
+    return data_path[len(prefix):end] if end > len(prefix) else ""
+
+
+def action_weapon_part_motion(action: bpy.types.Action | None) -> tuple[float, float]:
+    """Largest (location_metres, rotation_span) across a weapon action's moving part bones."""
+    if action is None:
+        return 0.0, 0.0
+    max_loc = 0.0
+    max_rot = 0.0
+    for fcurves in _action_fcurve_collections(action):
+        for fc in fcurves:
+            bone = _fcurve_bone_name(fc.data_path)
+            if not bone or weaponrig.is_static(bone):
+                continue
+            kps = fc.keyframe_points
+            if len(kps) < 2:
+                continue
+            vals = [kp.co.y for kp in kps]
+            span = max(vals) - min(vals)
+            if fc.data_path.endswith(".location"):
+                if span > max_loc:
+                    max_loc = span
+            elif fc.data_path.endswith((".rotation_quaternion", ".rotation_euler")):
+                if span > max_rot:
+                    max_rot = span
+    return max_loc, max_rot
+
+
+def action_has_weapon_part_motion(action: bpy.types.Action | None) -> bool:
+    """True when `action` actually animates at least one moving weapon part bone."""
+    max_loc, max_rot = action_weapon_part_motion(action)
+    return max_loc > _PART_MOTION_LOC_MIN or max_rot > _PART_MOTION_ROT_MIN
+
+
+def _has_offscreen_part_stash(action: bpy.types.Action, clip: str) -> bool:
+    """Reject viewmodel tracks that hide loose parts far off-camera (visible in third-person)."""
+    max_loc, _max_rot = action_weapon_part_motion(action)
+    leaf = clip.rsplit("/", 1)[-1]
+    limit = _OFFSCREEN_STASH_RELOAD_M if leaf.startswith(("reload", "silencer")) else _OFFSCREEN_STASH_DRAW_M
+    return max_loc > limit
+
+
 def _weapon_clip_action(context: bpy.types.Context, session: Session, weapon: Weapon, clip: str) -> bpy.types.Action | None:
     """The clip's tracks for the weapon's own bones as an action, or None when it has none for this weapon."""
     for existing in bpy.data.actions:
         if existing.get(CLIP_KEY_PROP) == clip and existing.get(WEAPON_KEY_PROP) == weapon.key:
             return existing
     info = session.clip_info(clip)
-    if not any(catalog_mod.weapon_skeleton_fits(weapon.key, skeleton) for skeleton in info.get("secondary", [])):
-        return None
-    rig = session.weapon_rig_export(weapon)
-    try:
-        root = glb_mod.root_joint_name(glb_mod.read_json(rig), WEAPON_ROOT_BONE)
-    except ValueError:
-        return None
-    clip_glb, _composed = session.export_clip(clip)
-    action = _import_grafted(context, rig, clip_glb, clip, below=root)
-    if action is not None:
-        action.name = f"{catalog_mod.clip_label(clip)} ({weapon.key})"
-        action[WEAPON_KEY_PROP] = weapon.key
+    rig_data: tuple[Path, str] | None = None
+
+    def _ensure_weapon_rig() -> tuple[Path, str] | None:
+        nonlocal rig_data
+        if rig_data is not None:
+            return rig_data
+        rig_path = session.weapon_rig_export(weapon)
+        try:
+            root = glb_mod.root_joint_name(glb_mod.read_json(rig_path), WEAPON_ROOT_BONE)
+        except ValueError:
+            return None
+        rig_data = (rig_path, root)
+        return rig_data
+
+    action: bpy.types.Action | None = None
+    if any(catalog_mod.weapon_skeleton_fits(weapon.key, skeleton) for skeleton in info.get("secondary", [])):
+        target_rig = _ensure_weapon_rig()
+        if target_rig is not None:
+            clip_glb, _composed = session.export_clip(clip)
+            action = _import_grafted(context, target_rig[0], clip_glb, clip, below=target_rig[1])
+            if action is not None:
+                action.name = f"{catalog_mod.clip_label(clip)} ({weapon.key})"
+                action[WEAPON_KEY_PROP] = weapon.key
+
+    # Some third-person weapon actions (such as AK-47, M249, and Negev draw) ship a static
+    # 0 mm secondary track while the matching first-person viewmodel clip carries the real
+    # frame-synced bolt/charging-handle animation. Upgrade safely when timing matches.
+    if clip.startswith(catalog_mod.WORLD_CLIP_PREFIX) and (
+        action is None or not action_has_weapon_part_motion(action)
+    ):
+        vm_clip = catalog_mod.viewmodel_weapon_clip_fallback(
+            clip,
+            session.catalog().get("clips", ()),
+            weapon,
+        )
+        if vm_clip:
+            try:
+                vm_info = session.clip_info(vm_clip)
+            except Exception:
+                vm_info = {}
+            if (
+                any(catalog_mod.weapon_skeleton_fits(weapon.key, sk) for sk in vm_info.get("secondary", []))
+                and catalog_mod.weapon_track_lengths_compatible(info.get("frames", 0), vm_info.get("frames", 0))
+            ):
+                target_rig = _ensure_weapon_rig()
+                if target_rig is not None:
+                    vm_glb, _vm_composed = session.export_clip(vm_clip)
+                    vm_action = _import_grafted(context, target_rig[0], vm_glb, vm_clip, below=target_rig[1])
+                    if (
+                        vm_action is not None
+                        and action_has_weapon_part_motion(vm_action)
+                        and not _has_offscreen_part_stash(vm_action, clip)
+                    ):
+                        if action is not None and action.users == 0:
+                            bpy.data.actions.remove(action)
+                        vm_action.name = f"{catalog_mod.clip_label(clip)} ({weapon.key})"
+                        vm_action[CLIP_KEY_PROP] = clip
+                        vm_action[WEAPON_KEY_PROP] = weapon.key
+                        return vm_action
+                    if vm_action is not None and vm_action.users == 0:
+                        bpy.data.actions.remove(vm_action)
     return action
 
 

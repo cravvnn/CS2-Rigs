@@ -153,8 +153,11 @@ def build(target, make_widgets: bool = True) -> list[str]:
             rig_layout.add_shapes(root)
         except Exception as exc:  # pragma: no cover - display only
             print(f"[cs2rig] weapon widget setup skipped: {exc}")
-    root.update_tag()
-    bpy.context.view_layer.update()
+    if has_animated_clip(root):
+        set_clip_mode(root, True)
+    else:
+        root.update_tag()
+        bpy.context.view_layer.update()
     return [part.bone for part in found]
 
 
@@ -229,6 +232,29 @@ def _has_active_clip(root: bpy.types.Object) -> bool:
             continue
         for strip in track.strips:
             if not strip.mute and strip.action is not None and strip.action.get(rigdata.CLIP_PROP):
+                return True
+    return False
+
+
+def has_animated_clip(target) -> bool:
+    """True when the weapon currently has an active clip or NLA strip with real moving part tracks."""
+    root = _root(target)
+    if root is None or root.animation_data is None:
+        return False
+    animation = root.animation_data
+    action = animation.action
+    if action is not None and action.get(rigdata.CLIP_PROP) and importer.action_has_weapon_part_motion(action):
+        return True
+    for track in getattr(animation, "nla_tracks", ()):
+        if track.mute:
+            continue
+        for strip in track.strips:
+            if (
+                not strip.mute
+                and strip.action is not None
+                and strip.action.get(rigdata.CLIP_PROP)
+                and importer.action_has_weapon_part_motion(strip.action)
+            ):
                 return True
     return False
 

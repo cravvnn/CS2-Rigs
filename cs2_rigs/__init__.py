@@ -5816,6 +5816,8 @@ def _parts_summary(target: bpy.types.Object | None) -> str:
     if not found:
         return ""
     if not weapon_rig.has_rig(root):
+        if weapon_rig.has_animated_clip(root):
+            return f"{len(found)} parts · Auto-animated by clip"
         return f"{len(found)} moveable parts"
     return f"{len(found)} controls · {'Clip' if weapon_rig.clip_mode(root) else 'Rig'} Mode"
 
@@ -6069,6 +6071,8 @@ def _draw_parts(body, context, target: bpy.types.Object | None) -> None:
     body.operator("cs2rig.select_parts", icon="BONE_DATA")
     body.operator("cs2rig.remove_part_rig", icon="X")
     body.label(text=_parts_summary(target), icon="INFO")
+    if not clip and weapon_rig.has_animated_clip(root):
+        body.label(text="Switch to Clip Mode to play gun parts.", icon="ACTION")
     if context.mode != "POSE":
         body.label(text="Pose Mode shows the part controls.", icon="INFO")
 
@@ -6098,6 +6102,8 @@ def _draw_weapon_parts_section(layout, context, target: bpy.types.Object | None)
     body.operator("cs2rig.select_parts", icon="BONE_DATA")
     body.operator("cs2rig.remove_part_rig", icon="X")
     body.label(text=_parts_summary(target), icon="INFO")
+    if not clip and weapon_rig.has_animated_clip(root):
+        body.label(text="Switch to Clip Mode to play gun parts.", icon="ACTION")
     if context.mode != "POSE":
         body.label(text="Pose Mode shows the part controls.", icon="INFO")
 

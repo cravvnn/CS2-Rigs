@@ -126,3 +126,61 @@ def test_official_maps_in_untouched(tmp_path):
     official = catalog.maps_in(maps_dir)
     assert [m.name for m in official] == ["de_dust2", "de_inferno", "de_dust2_vanity"]
     assert all(m.source == "official" and m.workshop_id == "" for m in official)
+
+
+def test_viewmodel_weapon_clip_fallback_matches_action_variants():
+    clips = [
+        "animation/anims/world/rifle/rifle_ak/draw_ak",
+        "animation/anims/world/rifle/rifle_ak/draw_crouch_ak",
+        "animation/anims/world/rifle/rifle_ak/reload_crouch_ak_silent",
+        "animation/anims/world/rifle/rifle_ak/shoot_ak",
+        "animation/anims/world/rifle/rifle_ak/idle_ak",
+        "animation/anims/world/grenade/_default_grenade/pullpin_grenade",
+        "animation/anims/viewmodel/rifle/rifle_ak/draw_ak",
+        "animation/anims/viewmodel/rifle/rifle_ak/reload_silent_ak",
+        "animation/anims/viewmodel/rifle/rifle_ak/shoot1_ak",
+        "animation/anims/viewmodel/pistol/pistol_glock18/draw_glock18",
+        "animation/anims/viewmodel/grenade/_default_grenade/pullpin_grenade",
+    ]
+    ak = catalog.Weapon("ak47", "weapons/models/ak47/weapon_rif_ak47.vmdl_c", "rif", "AK-47")
+    glock = catalog.Weapon("glock18", "weapons/models/glock18/weapon_pist_glock18.vmdl_c", "pist", "Glock-18")
+
+    # Direct standing match (e.g. AK draw)
+    assert (
+        catalog.viewmodel_weapon_clip_fallback("animation/anims/world/rifle/rifle_ak/draw_ak", clips, ak)
+        == "animation/anims/viewmodel/rifle/rifle_ak/draw_ak"
+    )
+    # Crouch stripped -> standing viewmodel match
+    assert (
+        catalog.viewmodel_weapon_clip_fallback("animation/anims/world/rifle/rifle_ak/draw_crouch_ak", clips, ak)
+        == "animation/anims/viewmodel/rifle/rifle_ak/draw_ak"
+    )
+    # Silent reload reorder
+    assert (
+        catalog.viewmodel_weapon_clip_fallback("animation/anims/world/rifle/rifle_ak/reload_crouch_ak_silent", clips, ak)
+        == "animation/anims/viewmodel/rifle/rifle_ak/reload_silent_ak"
+    )
+    # shoot_<wpn> -> shoot1_<wpn>
+    assert (
+        catalog.viewmodel_weapon_clip_fallback("animation/anims/world/rifle/rifle_ak/shoot_ak", clips, ak)
+        == "animation/anims/viewmodel/rifle/rifle_ak/shoot1_ak"
+    )
+    # Folder alias match (pistol_glock -> pistol_glock18)
+    assert (
+        catalog.viewmodel_weapon_clip_fallback("animation/anims/world/pistol/pistol_glock/draw_glock", clips, glock)
+        == "animation/anims/viewmodel/pistol/pistol_glock18/draw_glock18"
+    )
+    # Idle, default, shared, and already-viewmodel clips never match
+    assert catalog.viewmodel_weapon_clip_fallback("animation/anims/world/rifle/rifle_ak/idle_ak", clips, ak) == ""
+    assert catalog.viewmodel_weapon_clip_fallback("animation/anims/world/grenade/_default_grenade/pullpin_grenade", clips) == ""
+    assert catalog.viewmodel_weapon_clip_fallback("animation/anims/world/shared/jump_land", clips, ak) == ""
+    assert catalog.viewmodel_weapon_clip_fallback("animation/anims/viewmodel/rifle/rifle_ak/draw_ak", clips, ak) == ""
+
+
+def test_weapon_track_lengths_compatible():
+    assert catalog.weapon_track_lengths_compatible(31, 31)
+    assert catalog.weapon_track_lengths_compatible(34, 34)
+    assert catalog.weapon_track_lengths_compatible(31, 34)
+    assert not catalog.weapon_track_lengths_compatible(31, 60)
+    assert not catalog.weapon_track_lengths_compatible(1, 31)
+    assert not catalog.weapon_track_lengths_compatible(0, 0)
