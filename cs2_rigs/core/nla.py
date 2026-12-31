@@ -387,3 +387,58 @@ def clamp_layer_blend(blend_frames: int, total_length: int) -> int:
     if length <= 1:
         return 0
     return max(0, min(int(blend_frames), (length - 1) // 2))
+
+
+# --- Quaternion hemisphere alignment for NLA crossfades & layers -------------
+
+
+def quat_dot(a, b) -> float:
+    """4D dot product between two `(w, x, y, z)` quaternions."""
+    return float(a[0]) * float(b[0]) + float(a[1]) * float(b[1]) + float(a[2]) * float(b[2]) + float(a[3]) * float(b[3])
+
+
+def ensure_quat_continuity(quats) -> list[tuple[float, float, float, float]]:
+    """Flip consecutive antipodal quaternions so adjacent keys never spin 180+ degrees."""
+    out: list[tuple[float, float, float, float]] = []
+    prev: tuple[float, float, float, float] | None = None
+    for q in quats:
+        cur = (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
+        if prev is not None and quat_dot(prev, cur) < 0.0:
+            cur = (-cur[0], -cur[1], -cur[2], -cur[3])
+        out.append(cur)
+        prev = cur
+    return out
+
+
+def should_flip_quat_track(track_quats, ref_quats) -> bool:
+    """True when `track_quats` lies in the opposite quaternion hemisphere from `ref_quats`.
+
+    Blender NLA blends quaternion F-curves component-wise (NLERP without antipodal sign
+    alignment), so `dot < 0` across two clips causes a 180-degree bone flip during
+    blend-in, blend-out, or partial layer influence. Negating all 4 components preserves
+    the exact 3D rotation while guaranteeing shortest-arc NLA blending.
+    """
+    total = 0.0
+    count = 0
+    for q, ref in zip(track_quats, ref_quats):
+        total += quat_dot(q, ref)
+        count += 1
+    return count > 0 and total < 0.0
+
+
+def align_quat_sequence(
+    quats,
+    ref_quats=None,
+) -> tuple[list[tuple[float, float, float, float]], bool]:
+    """Ensure internal sign continuity and align `quats` to the hemisphere of `ref_quats`."""
+    cont = ensure_quat_continuity(quats)
+    if not cont or ref_quats is None:
+        return cont, False
+    refs = list(ref_quats)
+    if not refs:
+        return cont, False
+    if len(refs) == 1 and len(cont) > 1:
+        refs = refs * len(cont)
+    if should_flip_quat_track(cont, refs):
+        return [(-q[0], -q[1], -q[2], -q[3]) for q in cont], True
+    return cont, False

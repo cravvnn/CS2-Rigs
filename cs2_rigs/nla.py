@@ -16,7 +16,7 @@ from __future__ import annotations
 import math
 
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Matrix, Quaternion, Vector
 
 from . import importer, weapon_rig
 from .core import clipdata
@@ -249,16 +249,29 @@ def append_clip(
         start = max(start, _push_active(weapon, start))
 
     action = importer.load_clip(context, session, armature, clip, fit_range=False)
-    track = _new_track(armature)
-    _place_strip(track, action, start, anim.action_slot)
-
+    action_slot = anim.action_slot
     weapon_action = weapon.animation_data.action if weapon is not None and weapon.animation_data else None
-    if weapon_action is not None:
-        weapon_track = _new_track(weapon)
-        _place_strip(weapon_track, weapon_action, start, weapon.animation_data.action_slot)
+    weapon_slot = (
+        weapon.animation_data.action_slot
+        if weapon_action is not None and weapon is not None and weapon.animation_data is not None
+        else None
+    )
 
     _clear_active(armature)
     _clear_active(weapon)
+
+    # Align quaternion hemispheres against the outgoing strip's pose at `start` so NLA crossfades never spin 180 deg.
+    if chain_tracks(armature):
+        action = _align_chained_action(context, armature, action, start)
+    if weapon is not None and weapon_action is not None and chain_tracks(weapon):
+        weapon_action = _align_chained_action(context, weapon, weapon_action, start)
+
+    track = _new_track(armature)
+    _place_strip(track, action, start, action_slot)
+
+    if weapon_action is not None:
+        weapon_track = _new_track(weapon)
+        _place_strip(weapon_track, weapon_action, start, weapon_slot)
 
     _apply_blends(armature, blend_frames)
     if weapon is not None:
@@ -422,36 +435,197 @@ def _rewrite_bone_curves(
         _write_channel(loc_path, 3, locations)
 
 
-def _compensate_upper_pelvis_alignment(
+def _negate_fcurve_values(fc) -> None:
+    """Negate every keyframe value and Bezier Y-handle on an F-curve (`-q` == `+q` in SO(3))."""
+    for kp in fc.keyframe_points:
+        kp.co.y = -kp.co.y
+        kp.handle_left.y = -kp.handle_left.y
+        kp.handle_right.y = -kp.handle_right.y
+    fc.update()
+
+
+def _bone_quat_fcurves(action: bpy.types.Action) -> dict[str, list]:
+    """Return `{bone_name: [fc_w, fc_x, fc_y, fc_z]}` for every bone with complete quaternion curves."""
+    by_bone: dict[str, dict[int, object]] = {}
+    for coll in _action_fcurve_collections(action):
+        for fc in coll:
+            if not fc.data_path.endswith(".rotation_quaternion"):
+                continue
+            bn = nla_core.fcurve_bone_name(fc.data_path)
+            if bn and 0 <= fc.array_index < 4:
+                by_bone.setdefault(bn, {})[fc.array_index] = fc
+    return {
+        bn: [axes[0], axes[1], axes[2], axes[3]]
+        for bn, axes in by_bone.items()
+        if len(axes) == 4
+    }
+
+
+def _ensure_action_quat_continuity(action: bpy.types.Action) -> None:
+    """Fix any internal frame-to-frame quaternion sign jumps inside `action`."""
+    for curves in _bone_quat_fcurves(action).values():
+        counts = [len(fc.keyframe_points) for fc in curves]
+        if counts[0] <= 1 or len(set(counts)) != 1:
+            continue
+        raw = [
+            (
+                curves[0].keyframe_points[i].co.y,
+                curves[1].keyframe_points[i].co.y,
+                curves[2].keyframe_points[i].co.y,
+                curves[3].keyframe_points[i].co.y,
+            )
+            for i in range(counts[0])
+        ]
+        fixed = nla_core.ensure_quat_continuity(raw)
+        changed = False
+        for i, (orig, cur) in enumerate(zip(raw, fixed)):
+            if nla_core.quat_dot(orig, cur) < 0.0:
+                changed = True
+                for axis in range(4):
+                    kp = curves[axis].keyframe_points[i]
+                    kp.co.y = -kp.co.y
+                    kp.handle_left.y = -kp.handle_left.y
+                    kp.handle_right.y = -kp.handle_right.y
+        if changed:
+            for fc in curves:
+                fc.update()
+
+
+def _align_action_quaternions_to_base(
+    action: bpy.types.Action,
+    base_quats_by_bone: dict[str, list[tuple[float, float, float, float]]],
+    sample_frames: list[float],
+) -> int:
+    """Flip any bone's quaternion F-curves in `action` whose hemisphere opposes the base stack.
+
+    Returns the number of bones whose quaternion signs were flipped.
+    """
+    _ensure_action_quat_continuity(action)
+    flipped = 0
+    for bone_name, curves in _bone_quat_fcurves(action).items():
+        ref_quats = base_quats_by_bone.get(bone_name)
+        if not ref_quats:
+            continue
+        track_quats = [
+            tuple(fc.evaluate(frame) for fc in curves)
+            for frame in sample_frames
+        ]
+        if nla_core.should_flip_quat_track(track_quats, ref_quats):
+            for fc in curves:
+                _negate_fcurve_values(fc)
+            flipped += 1
+    return flipped
+
+
+def _align_chained_action(
+    context: bpy.types.Context,
+    obj: bpy.types.Object,
+    action: bpy.types.Action,
+    start: int,
+) -> bpy.types.Action:
+    """Return `action` (or an unshared copy) with quaternion hemispheres matched to `obj` at `start`."""
+    anim = obj.animation_data
+    if anim is None or obj.type != "ARMATURE":
+        return action
+    scene = context.scene
+    saved_frame = scene.frame_current
+    saved_subframe = scene.frame_subframe
+    saved_action = anim.action
+    saved_slot = anim.action_slot
+    saved_mutes = [(track, track.mute) for track in anim.nla_tracks]
+
+    try:
+        anim.action = None
+        for track, _was_muted in saved_mutes:
+            track.mute = is_layer_track(track)
+        scene.frame_set(start)
+        context.view_layer.update()
+        base_quats = {
+            pb.name: [tuple(pb.rotation_quaternion)]
+            for pb in obj.pose.bones
+        }
+    finally:
+        for track, was_muted in saved_mutes:
+            track.mute = was_muted
+        anim.action = saved_action
+        if saved_action is not None and saved_slot is not None:
+            anim.action_slot = saved_slot
+        scene.frame_set(saved_frame, subframe=saved_subframe)
+        context.view_layer.update()
+
+    f_start = float(action.frame_range[0])
+    needs_flip = False
+    for bone_name, curves in _bone_quat_fcurves(action).items():
+        ref = base_quats.get(bone_name)
+        if not ref:
+            continue
+        cur = tuple(fc.evaluate(f_start) for fc in curves)
+        if nla_core.should_flip_quat_track([cur], ref):
+            needs_flip = True
+            break
+    if not needs_flip:
+        return action
+
+    aligned = action.copy()
+    aligned.name = f"{_strip_name(action)} [aligned]"
+    aligned.use_fake_user = False
+    _align_action_quaternions_to_base(aligned, base_quats, [f_start])
+    return aligned
+
+
+def _track_matches_mask(track: bpy.types.NlaTrack, mask: str) -> bool:
+    prefix = nla_core.layer_track_name(mask, 1)
+    prefix_sp = prefix + " "
+    return (
+        track.name == prefix
+        or track.name.startswith(prefix_sp)
+        or any(
+            strip.action is not None and strip.action.get(LAYER_MASK_PROP) == mask
+            for strip in track.strips
+        )
+    )
+
+
+def _compensate_and_align_layer(
     context: bpy.types.Context,
     armature: bpy.types.Object,
     source_action: bpy.types.Action,
     source_slot,
     masked_action: bpy.types.Action,
+    mask: str,
     start: int,
     length: int,
+    *,
+    replace: bool = True,
 ) -> None:
-    """Counter-rotate `spine_0` and track `wpnPivot` against the base pelvis so hands stay locked on the weapon.
+    """Keep pelvis/torso/weapon aligned across ALL masks and align quaternion hemispheres to the base stack.
 
-    In CS2's third-person skeleton, `spine_0` is parented to `pelvis` (lower body)
-    while `wpnPivot` -> `wpn` is parented to `root_motion`. Locomotion clips twist
-    `pelvis` by 30-45 degrees while counter-rotating `spine_0` to keep the torso
-    facing downrange. Re-expressing `spine_0`'s rotation and `wpnPivot`'s offset
-    relative to the base stack's `pelvis` keeps lower-body legs 100% untouched while
-    keeping the upper body aimed forward and the hands locked onto the weapon grip.
+    1. `MASK_UPPER`: counter-rotates `spine_0` against the underlying `pelvis` and tracks
+       `wpnPivot` (parented to `root_motion` in CS2) with `spine_0`'s new position.
+    2. `MASK_ARMS`: re-expresses `wpnPivot` rigidly relative to the underlying chest (`spine_3`)
+       so arms layered onto crouched/inair/leaning bases keep the weapon locked in both hands.
+    3. `MASK_LOWER`: counter-rotates `spine_0` against the layered `pelvis` and translates
+       `wpnPivot` by the exact pelvis height/position delta so standing upper bodies keep their
+       weapon locked in hand when layered over crouching/inair legs.
+    4. All masks (`upper`, `lower`, `arms`, `head`): aligns every bone's quaternion F-curves to
+       the underlying NLA stack's quaternion hemisphere so blend-in, blend-out, and partial
+       influence never trigger a 180-degree antipodal flip (e.g. `clavicle_L` or `wpnPivot`).
     """
     bones = armature.data.bones
     pose_bones = armature.pose.bones
-    if "pelvis" not in bones or "spine_0" not in bones:
-        return
-    if bones["spine_0"].parent is None or bones["spine_0"].parent.name != "pelvis":
-        return
-
     anim = armature.animation_data
     if anim is None or not chain_tracks(armature):
         return
 
+    has_pelvis_spine0 = (
+        "pelvis" in bones
+        and "spine_0" in bones
+        and bones["spine_0"].parent is not None
+        and bones["spine_0"].parent.name == "pelvis"
+    )
+    has_spine3 = "spine_3" in bones and "spine_3" in pose_bones
     has_wpn_pivot = "wpnPivot" in bones and "wpnPivot" in pose_bones
+
     scene = context.scene
     saved_frame = scene.frame_current
     saved_subframe = scene.frame_subframe
@@ -459,10 +633,14 @@ def _compensate_upper_pelvis_alignment(
     saved_slot = anim.action_slot
     saved_nla_states = [(track, track.mute) for track in anim.nla_tracks]
 
-    rest_pelvis = bones["pelvis"].matrix_local
-    rest_spine0 = bones["spine_0"].matrix_local
-    pelvis_to_spine0 = rest_pelvis.inverted() @ rest_spine0
-    pelvis_to_spine0_3x3_inv = pelvis_to_spine0.to_3x3().inverted()
+    if has_pelvis_spine0:
+        rest_pelvis = bones["pelvis"].matrix_local
+        rest_spine0 = bones["spine_0"].matrix_local
+        pelvis_to_spine0 = rest_pelvis.inverted() @ rest_spine0
+        pelvis_to_spine0_3x3_inv = pelvis_to_spine0.to_3x3().inverted()
+    else:
+        pelvis_to_spine0 = None
+        pelvis_to_spine0_3x3_inv = None
 
     if has_wpn_pivot:
         wpn_parent_bone = bones["wpnPivot"].parent
@@ -473,67 +651,156 @@ def _compensate_upper_pelvis_alignment(
         wpn_parent_to_pivot_inv = None
         wpn_parent_name = ""
 
-    frames = list(range(0, max(1, int(length)) + 1))
+    n_frames = max(1, int(length))
+    frames = list(range(0, n_frames + 1))
+    need_compensation = (
+        (mask == nla_core.MASK_UPPER and has_pelvis_spine0)
+        or (mask == nla_core.MASK_LOWER and has_pelvis_spine0)
+        or (mask == nla_core.MASK_ARMS and has_spine3 and has_wpn_pivot)
+    )
+    sample_indices = sorted({0, min(2, n_frames), n_frames // 2, max(0, n_frames - 2), n_frames})
+    sample_frames = [float(i) for i in sample_indices]
+    sample_index_set = set(sample_indices)
+
+    tracked_bones = set(_bone_quat_fcurves(masked_action).keys())
+    if has_pelvis_spine0:
+        tracked_bones.add("spine_0")
+    if has_wpn_pivot:
+        tracked_bones.add("wpnPivot")
+
+    base_pelvis_mats: list[Matrix] = []
+    base_spine0_mats: list[Matrix] = []
+    base_spine0_loc_bases: list[Vector] = []
+    base_spine3_mats: list[Matrix] = []
+    base_wpn_mats: list[Matrix] = []
+    base_wpn_parent_mats: list[Matrix] = []
+    base_quats_by_bone: dict[str, list[tuple[float, float, float, float]]] = {bn: [] for bn in tracked_bones}
+
+    new_spine0_rots = []
+    new_wpn_locs = []
+    new_wpn_rots = []
 
     try:
-        # 1. Sample the base NLA chain (no active action, layer tracks muted).
+        # 1. Sample the underlying NLA stack (muting only tracks of `mask` that will be replaced).
         anim.action = None
-        for track, _was_muted in saved_nla_states:
-            track.mute = is_layer_track(track)
-        base_pelvis_mats: list[Matrix] = []
-        base_wpn_parent_mats: list[Matrix] = []
-        for frame in frames:
+        for track, was_muted in saved_nla_states:
+            if is_layer_track(track) and replace and _track_matches_mask(track, mask):
+                track.mute = True
+            else:
+                track.mute = was_muted
+
+        eval_frames = frames if need_compensation else sample_indices
+        for frame in eval_frames:
             scene.frame_set(start + frame)
             context.view_layer.update()
-            base_pelvis_mats.append(pose_bones["pelvis"].matrix.copy())
-            if has_wpn_pivot:
-                base_wpn_parent_mats.append(
-                    pose_bones[wpn_parent_name].matrix.copy() if wpn_parent_name else Matrix.Identity(4)
-                )
+            if frame in sample_index_set:
+                for bn in tracked_bones:
+                    pb = pose_bones.get(bn)
+                    if pb is not None:
+                        base_quats_by_bone[bn].append(tuple(pb.rotation_quaternion))
+            if need_compensation:
+                if has_pelvis_spine0:
+                    base_pelvis_mats.append(pose_bones["pelvis"].matrix.copy())
+                    base_spine0_mats.append(pose_bones["spine_0"].matrix.copy())
+                    base_spine0_loc_bases.append(pose_bones["spine_0"].location.copy())
+                if has_spine3:
+                    base_spine3_mats.append(pose_bones["spine_3"].matrix.copy())
+                if has_wpn_pivot:
+                    base_wpn_mats.append(pose_bones["wpnPivot"].matrix.copy())
+                    base_wpn_parent_mats.append(
+                        pose_bones[wpn_parent_name].matrix.copy() if wpn_parent_name else Matrix.Identity(4)
+                    )
 
-        # 2. Sample the source upper-body clip alone to read its authored world-space torso & weapon poses.
-        for track, _was_muted in saved_nla_states:
-            track.mute = True
-        anim.action = source_action
-        chosen = _slot_for(source_action, source_slot)
-        if chosen is not None:
-            anim.action_slot = chosen
+        # 2. Sample the source clip alone to compute skeleton-aware compensation curves.
+        if need_compensation:
+            for track, _was_muted in saved_nla_states:
+                track.mute = True
+            anim.action = source_action
+            chosen = _slot_for(source_action, source_slot)
+            if chosen is not None:
+                anim.action_slot = chosen
 
-        new_spine0_rots = []
-        new_wpn_locs = []
-        new_wpn_rots = []
-        prev_s0_q = None
-        prev_wpn_q = None
+            # Seed quaternion hemisphere directly from the underlying NLA stack's frame-0 pose!
+            s0_seed = base_quats_by_bone.get("spine_0")
+            wpn_seed = base_quats_by_bone.get("wpnPivot")
+            prev_s0_q = Quaternion(s0_seed[0]) if s0_seed else None
+            prev_wpn_q = Quaternion(wpn_seed[0]) if wpn_seed else None
 
-        for idx, frame in enumerate(frames):
-            scene.frame_set(frame)
-            context.view_layer.update()
-            src_spine0_mat = pose_bones["spine_0"].matrix.copy()
-            src_spine0_loc_basis = pose_bones["spine_0"].location.copy()
-            base_pelvis_mat = base_pelvis_mats[idx]
+            for idx, frame in enumerate(frames):
+                scene.frame_set(frame)
+                context.view_layer.update()
 
-            # Counter-rotate spine_0 so its armature-space orientation matches the source clip.
-            rot_basis_3x3 = pelvis_to_spine0_3x3_inv @ base_pelvis_mat.to_3x3().inverted() @ src_spine0_mat.to_3x3()
-            s0_q = rot_basis_3x3.to_quaternion().normalized()
-            if prev_s0_q is not None and s0_q.dot(prev_s0_q) < 0.0:
-                s0_q = -s0_q
-            prev_s0_q = s0_q
-            new_spine0_rots.append((s0_q.w, s0_q.x, s0_q.y, s0_q.z))
+                if mask == nla_core.MASK_UPPER and has_pelvis_spine0:
+                    src_spine0_mat = pose_bones["spine_0"].matrix.copy()
+                    src_spine0_loc_basis = pose_bones["spine_0"].location.copy()
+                    base_pelvis_mat = base_pelvis_mats[idx]
 
-            if has_wpn_pivot:
-                # Compute where spine_0's head lands on top of the base pelvis, and translate wpnPivot by the exact delta.
-                comp_spine0_head = (base_pelvis_mat @ pelvis_to_spine0 @ Matrix.Translation(src_spine0_loc_basis)).translation
-                delta_pos = comp_spine0_head - src_spine0_mat.translation
-                src_wpn_mat = pose_bones["wpnPivot"].matrix.copy()
-                target_wpn_mat = Matrix.Translation(delta_pos) @ src_wpn_mat
-                basis_wpn = wpn_parent_to_pivot_inv @ base_wpn_parent_mats[idx].inverted() @ target_wpn_mat
-                w_loc = basis_wpn.to_translation()
-                w_q = basis_wpn.to_quaternion().normalized()
-                if prev_wpn_q is not None and w_q.dot(prev_wpn_q) < 0.0:
-                    w_q = -w_q
-                prev_wpn_q = w_q
-                new_wpn_locs.append((w_loc.x, w_loc.y, w_loc.z))
-                new_wpn_rots.append((w_q.w, w_q.x, w_q.y, w_q.z))
+                    rot_basis_3x3 = pelvis_to_spine0_3x3_inv @ base_pelvis_mat.to_3x3().inverted() @ src_spine0_mat.to_3x3()
+                    s0_q = rot_basis_3x3.to_quaternion().normalized()
+                    if prev_s0_q is not None and s0_q.dot(prev_s0_q) < 0.0:
+                        s0_q = -s0_q
+                    prev_s0_q = s0_q
+                    new_spine0_rots.append((s0_q.w, s0_q.x, s0_q.y, s0_q.z))
+
+                    if has_wpn_pivot:
+                        comp_spine0_head = (
+                            base_pelvis_mat @ pelvis_to_spine0 @ Matrix.Translation(src_spine0_loc_basis)
+                        ).translation
+                        delta_pos = comp_spine0_head - src_spine0_mat.translation
+                        src_wpn_mat = pose_bones["wpnPivot"].matrix.copy()
+                        target_wpn_mat = Matrix.Translation(delta_pos) @ src_wpn_mat
+                        basis_wpn = wpn_parent_to_pivot_inv @ base_wpn_parent_mats[idx].inverted() @ target_wpn_mat
+                        w_loc = basis_wpn.to_translation()
+                        w_q = basis_wpn.to_quaternion().normalized()
+                        if prev_wpn_q is not None and w_q.dot(prev_wpn_q) < 0.0:
+                            w_q = -w_q
+                        prev_wpn_q = w_q
+                        new_wpn_locs.append((w_loc.x, w_loc.y, w_loc.z))
+                        new_wpn_rots.append((w_q.w, w_q.x, w_q.y, w_q.z))
+
+                elif mask == nla_core.MASK_ARMS and has_spine3 and has_wpn_pivot:
+                    src_spine3_mat = pose_bones["spine_3"].matrix.copy()
+                    src_wpn_mat = pose_bones["wpnPivot"].matrix.copy()
+                    rel_chest_to_wpn = src_spine3_mat.inverted() @ src_wpn_mat
+                    target_wpn_mat = base_spine3_mats[idx] @ rel_chest_to_wpn
+                    basis_wpn = wpn_parent_to_pivot_inv @ base_wpn_parent_mats[idx].inverted() @ target_wpn_mat
+                    w_loc = basis_wpn.to_translation()
+                    w_q = basis_wpn.to_quaternion().normalized()
+                    if prev_wpn_q is not None and w_q.dot(prev_wpn_q) < 0.0:
+                        w_q = -w_q
+                    prev_wpn_q = w_q
+                    new_wpn_locs.append((w_loc.x, w_loc.y, w_loc.z))
+                    new_wpn_rots.append((w_q.w, w_q.x, w_q.y, w_q.z))
+
+                elif mask == nla_core.MASK_LOWER and has_pelvis_spine0:
+                    layer_pelvis_mat = pose_bones["pelvis"].matrix.copy()
+                    base_spine0_mat = base_spine0_mats[idx]
+                    base_spine0_loc = base_spine0_loc_bases[idx]
+
+                    rot_basis_3x3 = pelvis_to_spine0_3x3_inv @ layer_pelvis_mat.to_3x3().inverted() @ base_spine0_mat.to_3x3()
+                    s0_q = rot_basis_3x3.to_quaternion().normalized()
+                    if prev_s0_q is not None and s0_q.dot(prev_s0_q) < 0.0:
+                        s0_q = -s0_q
+                    prev_s0_q = s0_q
+                    new_spine0_rots.append((s0_q.w, s0_q.x, s0_q.y, s0_q.z))
+
+                    if has_wpn_pivot:
+                        layer_wpn_parent_mat = (
+                            pose_bones[wpn_parent_name].matrix.copy() if wpn_parent_name else Matrix.Identity(4)
+                        )
+                        comp_spine0_head = (
+                            layer_pelvis_mat @ pelvis_to_spine0 @ Matrix.Translation(base_spine0_loc)
+                        ).translation
+                        delta_pos = comp_spine0_head - base_spine0_mat.translation
+                        target_wpn_mat = Matrix.Translation(delta_pos) @ base_wpn_mats[idx]
+                        basis_wpn = wpn_parent_to_pivot_inv @ layer_wpn_parent_mat.inverted() @ target_wpn_mat
+                        w_loc = basis_wpn.to_translation()
+                        w_q = basis_wpn.to_quaternion().normalized()
+                        if prev_wpn_q is not None and w_q.dot(prev_wpn_q) < 0.0:
+                            w_q = -w_q
+                        prev_wpn_q = w_q
+                        new_wpn_locs.append((w_loc.x, w_loc.y, w_loc.z))
+                        new_wpn_rots.append((w_q.w, w_q.x, w_q.y, w_q.z))
     finally:
         for track, was_muted in saved_nla_states:
             track.mute = was_muted
@@ -543,9 +810,13 @@ def _compensate_upper_pelvis_alignment(
         scene.frame_set(saved_frame, subframe=saved_subframe)
         context.view_layer.update()
 
-    _rewrite_bone_curves(masked_action, "spine_0", frames, rotations=new_spine0_rots)
+    if new_spine0_rots:
+        _rewrite_bone_curves(masked_action, "spine_0", frames, rotations=new_spine0_rots)
     if has_wpn_pivot and new_wpn_locs:
         _rewrite_bone_curves(masked_action, "wpnPivot", frames, locations=new_wpn_locs, rotations=new_wpn_rots)
+
+    # Align ALL bones in `masked_action` (clavicle_L, arm_upper_L, leg_upper_R, wpnPivot, etc.) to base hemispheres.
+    _align_action_quaternions_to_base(masked_action, base_quats_by_bone, sample_frames)
 
 
 def _apply_strip_influence(strip: bpy.types.NlaStrip, influence: float) -> None:
@@ -817,8 +1088,20 @@ def layer_clip(
     _clear_active(weapon)
 
     start = int(base_start) if start_frame is None else max(0, int(start_frame))
-    if mask == nla_core.MASK_UPPER and chain_tracks(armature):
-        _compensate_upper_pelvis_alignment(context, armature, action, source_slot, masked, start, layer_length)
+    if chain_tracks(armature):
+        _compensate_and_align_layer(
+            context,
+            armature,
+            action,
+            source_slot,
+            masked,
+            mask,
+            start,
+            layer_length,
+            replace=replace,
+        )
+    if mask in (nla_core.MASK_UPPER, nla_core.MASK_ARMS) and weapon is not None and weapon_action is not None and chain_tracks(weapon):
+        weapon_action = _align_chained_action(context, weapon, weapon_action, start)
     should_repeat = bool(match_base_length) and base_span > 0 and nla_core.is_looping_clip(clip)
     repeat = nla_core.compute_layer_repeat(base_span, layer_length, match_base=should_repeat)
     total_length = max(1, int(round(layer_length * repeat)))

@@ -290,3 +290,24 @@ def test_compute_layer_repeat_and_loop_detection():
     assert nla.clamp_layer_blend(4, 5) == 2
     assert nla.clamp_layer_blend(4, 2) == 0
     assert nla.clamp_layer_blend(4, 1) == 0
+
+
+def test_quaternion_continuity_and_hemisphere_alignment():
+    # Identical rotation stored in opposite hemispheres (dot = -1.0) triggers flip.
+    base = [(0.96, 0.12, 0.20, 0.15), (0.95, 0.14, 0.21, 0.17)]
+    opposing = [(-0.97, -0.10, -0.18, -0.12), (-0.96, -0.12, -0.19, -0.14)]
+    assert nla.should_flip_quat_track(opposing, base) is True
+    aligned, flipped = nla.align_quat_sequence(opposing, base)
+    assert flipped is True
+    assert all(nla.quat_dot(a, b) > 0.99 for a, b in zip(aligned, base))
+
+    # Same hemisphere leaves sequence untouched.
+    aligned_same, flipped_same = nla.align_quat_sequence(base, base)
+    assert flipped_same is False
+    assert aligned_same == base
+
+    # Internal mid-clip sign jump gets healed before hemisphere check.
+    jumpy = [(0.995, 0.10, 0.0, 0.0), (-0.993, -0.12, 0.0, 0.0), (0.990, 0.14, 0.0, 0.0)]
+    cont = nla.ensure_quat_continuity(jumpy)
+    assert all(q[0] > 0.95 for q in cont)
+    assert all(nla.quat_dot(cont[i], cont[i + 1]) > 0.99 for i in range(len(cont) - 1))
