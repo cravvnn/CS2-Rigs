@@ -31,8 +31,8 @@ Import any CT or T agent with a 71-control full-body rig (or first-person viewmo
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/showcase-asset-browser.png" alt="CS2 Rigs pure-black Visual Asset & Loadout Browser with real CS2 econ icons, live 3D loadout preview, 7-slot CT loadout strip and CS2L1 share code"></td>
-    <td width="50%"><img src="docs/showcase-radar-workshop.png" alt="Clickable CS2 Radar Minimap popout showing Dust II callout pins, orange drag-box crop around Bombsite A, and the live cropped Cycles diorama"></td>
+    <td width="50%"><img src="docs/showcase-asset-browser.png" alt="Live Blender 5.3 screenshot of the CS2 Rigs Visual Asset & Loadout Browser showing real CS2 AK-47 finish econ icons, rarity bars, live Wear and Seed sliders, and Loadout tab"></td>
+    <td width="50%"><img src="docs/showcase-radar-workshop.png" alt="Live Blender 5.3 CS2 Radar Minimap popout for de_dust2 with Shift+Drag box crop around Bombsite A alongside the Cycles Bombsite A render"></td>
   </tr>
   <tr>
     <td align="center"><sub><b>Visual Asset & Loadout Browser</b> · Real CS2 econ icons across 14,300+ assets, 7-slot CT/T loadout & <code>CS2L1:</code> share codes</sub></td>
