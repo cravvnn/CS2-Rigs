@@ -58,13 +58,14 @@ C4_PLUG_MARGIN = 0.018  # metres in from the C4's edges
 # Placement of the multimeter root in the left hand's weapon_hand_l grip frame.
 # In weapon_hand_l space, +X runs out the back of the hand, -X faces out of the
 # palm toward the agent, +Y runs toward the wrist, -Y toward the fingertips, and
-# +Z runs toward the thumb/up. The multimeter has its LCD screen & dial on +Z,
-# cable jacks at the top (-Y), and ribbed back on -Z. Rotating by (-70°, 0, +90°)
-# puts the screen right-side up facing the agent, cradles the back in the curled
-# fingers clear of the thumb, and aims the top jacks forward toward the C4.
-DEFUSER_GRIP_OFFSET = Vector((-0.024, -0.048, 0.006))
-DEFUSER_GRIP_TILT = Euler((-math.radians(70.0), 0.0, math.pi / 2.0), "XYZ")
-DEFUSER_PORT_HANDLE = 0.13  # metres along -Y so cables exit straight out of the jacks
+# +Z runs toward the thumb. The multimeter has its LCD screen & dial on +Z,
+# cable jacks at the top (-Y), and ribbed back on -Z. Rotating by (0, -90°, 0)
+# aligns +Z (LCD) with -X (up out of the palm toward the agent), +Y (bottom)
+# with +Y (heel of palm, clear of the vest), -Y (cable jacks) with -Y (forward
+# past the fingertips toward the C4), and +X (width) with +Z (thumb to pinky).
+DEFUSER_GRIP_OFFSET = Vector((0.008, -0.062, 0.008))
+DEFUSER_GRIP_TILT = Euler((0.0, -math.pi / 2.0, 0.0), "XYZ")
+DEFUSER_PORT_HANDLE = 0.06  # metres along -Y so cables exit smoothly out of the jacks
 
 
 # --------------------------------------------------------------------------- #
@@ -740,8 +741,8 @@ def _hand_grip_matrix(session: Session, agent: bpy.types.Object) -> Matrix:
 
 
 def _cable_target_ground(agent: bpy.types.Object) -> Vector:
-    """A spot on the floor in front of the agent, where the cable target rests with no C4."""
-    point = agent.matrix_world @ Vector((0.14, -0.58, 0.0))
+    """A spot on the floor in front of the crouched agent, where the cables rest with no C4."""
+    point = agent.matrix_world @ Vector((-0.05, -0.78, 0.0))
     return Vector((point.x, point.y, props_mod.DEFUSER_TARGET_GROUND_Z))
 
 
@@ -903,14 +904,28 @@ def attach_defuser(context: bpy.types.Context, session: Session, root, agent, sa
     return True
 
 
-def load_defuse_pose(context: bpy.types.Context, session: Session, agent: bpy.types.Object) -> str:
-    """Put the agent into CS2's crouching defuse clip so the handheld multimeter sits naturally."""
+def load_defuse_pose(
+    context: bpy.types.Context,
+    session: Session,
+    agent: bpy.types.Object,
+    *,
+    standing: bool = False,
+) -> str:
+    """Put the agent into CS2's weapon-aware defuse clip so the handheld multimeter sits naturally."""
     if agent is None or agent.type != "ARMATURE" or importer.is_viewmodel_arms(agent):
         raise RuntimeError("Select a third-person agent first.")
     clips = session.catalog().get("clips", [])
-    chosen = next((c for c in clips if c.endswith("/defuse_crouch_loop")), "")
-    if not chosen:
-        chosen = next((c for c in clips if "defuse_crouch_loop" in c), "")
+    held = importer.held_weapon_root(agent)
+    held_key = str(held.get(targets.WEAPON_KEY_PROP, "") or "") if held is not None else ""
+    held_kind = ""
+    if held_key:
+        for row in session.catalog().get("weapons", ()):
+            if row.get("key") == held_key:
+                held_kind = str(row.get("kind", "") or "")
+                break
+        if not held_kind and held_key.startswith("knife"):
+            held_kind = "knife"
+    chosen = props_mod.choose_defuse_clip(clips, held_key, held_kind, standing=standing)
     if not chosen:
         raise RuntimeError("No defuse animation clip was found in the game files.")
     action = importer.load_clip(context, session, agent, chosen)
@@ -919,11 +934,21 @@ def load_defuse_pose(context: bpy.types.Context, session: Session, agent: bpy.ty
     context.scene.frame_set(min(end, start + 10))
     context.view_layer.update()
     for root in prop_roots():
-        if defuser_is(root) and defuser_agent(root) is agent:
+        if not defuser_is(root):
+            continue
+        owner_agent = defuser_agent(root)
+        if owner_agent is None:
+            attach_defuser(context, session, root, agent)
+            continue
+        if owner_agent is agent:
+            ensure_defuser_rig(context, root)
+            _parent_to_bone(root, agent, props_mod.DEFUSER_HAND_BONE, _hand_grip_matrix(session, agent))
             if defuser_c4(root) is None:
                 c4_root = preferred_c4(agent)
                 if c4_root is not None:
                     connect_defuser_to_c4(context, root, c4_root)
+                else:
+                    _place_target_in_front(context, root, agent)
             _apply_defuser_sag(root)
             root.update_tag()
     context.view_layer.update()

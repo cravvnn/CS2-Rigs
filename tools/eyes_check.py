@@ -85,7 +85,11 @@ def check_agent(key, driven):
     rig.set_clip_mode(armature, True)
     if driven:
         animation = body.data.shape_keys.animation_data
+        # Default eye_override=True keeps eye posing live even in Clip Mode.
+        assert not any(fcurve.mute for fcurve in animation.drivers if rig._is_look_driver(fcurve))
+        rig.set_eye_override(armature, False)
         assert all(fcurve.mute for fcurve in animation.drivers if rig._is_look_driver(fcurve))
+        rig.set_eye_override(armature, True)
     rig.set_clip_mode(armature, False)
     if driven:
         animation = body.data.shape_keys.animation_data

@@ -65,6 +65,63 @@ CABLE_SAG_MAX = 1.0
 # Where the cable target rests on the floor when there is no C4 to plug into.
 DEFUSER_TARGET_GROUND_Z = 0.03
 
+_RIFLE_DEFUSE_KINDS = frozenset({"rif", "smg", "snip", "shot", "mach"})
+_PISTOL_DEFUSE_KEYS = frozenset({"taser"})
+
+
+def choose_defuse_clip(
+    clips,
+    held_weapon_key: str = "",
+    held_weapon_kind: str = "",
+    *,
+    standing: bool = False,
+) -> str:
+    """Pick the CS2 defuse loop clip matching the agent's held weapon and stance.
+
+    CS2 ships crouching defuse loops for empty hands, rifles/SMGs/shotguns/snipers,
+    pistols, knives, and the Talon Knife, plus standing loops for armed hands.
+    When `standing=True` with empty hands (which has no standalone standing clip in
+    CS2), this falls back cleanly to `defuse_crouch_loop`.
+    """
+    clip_list = [str(c) for c in (clips or ()) if c]
+    if not clip_list:
+        return ""
+
+    key = str(held_weapon_key or "").strip().lower()
+    kind = str(held_weapon_kind or "").strip().lower()
+
+    if key == "knife_talon" or ("talon" in key and (kind == "knife" or key.startswith("knife"))):
+        suffixes = ("_knife_talon", "_knife", "")
+    elif kind == "knife" or key.startswith("knife"):
+        suffixes = ("_knife", "")
+    elif kind == "pist" or key in _PISTOL_DEFUSE_KEYS:
+        suffixes = ("_pistol", "")
+    elif kind in _RIFLE_DEFUSE_KINDS:
+        suffixes = ("_rifle", "")
+    else:
+        suffixes = ("",)
+
+    bases = ("defuse_loop", "defuse_crouch_loop") if standing else ("defuse_crouch_loop",)
+
+    def _find_exact(stem: str) -> str:
+        suffix = "/" + stem
+        for clip in clip_list:
+            if clip == stem or clip.endswith(suffix):
+                return clip
+        return ""
+
+    for base in bases:
+        for suf in suffixes:
+            found = _find_exact(base + suf)
+            if found:
+                return found
+
+    for token in ("defuse_loop", "defuse_crouch_loop") if standing else ("defuse_crouch_loop", "defuse_loop"):
+        for clip in clip_list:
+            if token in clip:
+                return clip
+    return ""
+
 # CS2's own bomb code, the one the display shows in game.
 DEFAULT_C4_CODE = "7355608"
 C4_CODE_MAX_LEN = 8

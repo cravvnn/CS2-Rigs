@@ -10,17 +10,21 @@ node groups that match the game's projection, iris sizing, hue/saturation and pu
 from __future__ import annotations
 
 from pathlib import Path
+import math
 
 import bpy
 from mathutils import Matrix, Vector
 
-from . import importer
+from . import importer, rig
 from .core import eyes as eyes_core
+from .core import rigdata
 from .core.eyes import EyeParams
 from .session import Session
 
 EYE_NODE_TAG = "cs2rig_eye"
 EYE_FRAME_PROP = "cs2rig_eye_frame"
+EYE_YAW_PROP = "cs2rig_eye_yaw"
+EYE_PITCH_PROP = "cs2rig_eye_pitch"
 EYE_GROUP_VERSION = 1
 EYE_GROUP_VERSION_PROP = "cs2rig_eye_group_version"
 UV_GROUP_NAME = "CS2Rig Eye UV"
@@ -641,3 +645,213 @@ def fix_selected_eyes(context: bpy.types.Context, session: Session) -> tuple[int
             agents_fixed += 1
             materials_rebuilt += count
     return agents_fixed, materials_rebuilt
+
+
+# --------------------------------------------------------------------------- #
+# direct gaze API (works in both Rig Mode and Clip Mode, rigged or unrigged)
+# --------------------------------------------------------------------------- #
+def _has_eye_frames(armature: bpy.types.Object) -> bool:
+    sides = {
+        obj.get(EYE_FRAME_PROP)
+        for obj in armature.children
+        if obj.type == "EMPTY" and obj.get(EYE_FRAME_PROP) in ("L", "R")
+    }
+    return len(sides) == 2
+
+
+def _has_bound_or_morph_eyes(armature: bpy.types.Object) -> bool:
+    for obj in armature.children_recursive:
+        if obj.type != "MESH" or obj.data is None:
+            continue
+        if obj.get("cs2rig_eye_backup"):
+            return True
+        keys = obj.data.shape_keys
+        if keys is not None and any(eyes_core.look_morph_direction(k.name) is not None for k in keys.key_blocks):
+            return True
+    return False
+
+
+def has_posable_eyes(armature) -> bool:
+    """True when `armature` is a third-person agent with eyeball bones and posable eye frames, bound eyes, or morphs."""
+    if armature is None or armature.type != "ARMATURE" or importer.is_viewmodel_arms(armature):
+        return False
+    bones = armature.data.bones
+    if EYE_BONES["L"] not in bones or EYE_BONES["R"] not in bones:
+        return False
+    return _has_eye_frames(armature) or _has_bound_or_morph_eyes(armature) or rig.has_rig(armature)
+
+
+def eye_gaze(armature) -> tuple[float, float]:
+    """Stored `(yaw_deg, pitch_deg)` eye gaze angles on `armature`."""
+    if armature is None:
+        return (0.0, 0.0)
+    return eyes_core.clamp_gaze_angles(
+        armature.get(EYE_YAW_PROP, 0.0),
+        armature.get(EYE_PITCH_PROP, 0.0),
+    )
+
+
+def _head_eye_frame(armature: bpy.types.Object) -> tuple[Matrix, Vector] | None:
+    """Canonical head-aligned frame in armature space (`+X` agent left, `-Y` forward, `+Z` up) at eyeball midpoint."""
+    bones = armature.data.bones
+    pose = armature.pose.bones
+    eye_l = bones.get(EYE_BONES["L"])
+    eye_r = bones.get(EYE_BONES["R"])
+    head_rest = bones.get(HEAD_BONE)
+    head_pose = pose.get(HEAD_BONE)
+    if eye_l is None or eye_r is None or head_rest is None or head_pose is None:
+        return None
+    eyes_mid_rest = (eye_l.head_local + eye_r.head_local) * 0.5
+    head_delta = head_pose.matrix @ head_rest.matrix_local.inverted()
+    return head_delta @ Matrix.Translation(eyes_mid_rest), eyes_mid_rest
+
+
+def _set_unrigged_look_morphs(armature: bpy.types.Object, pitch_deg: float) -> None:
+    pitch_rad = math.radians(pitch_deg)
+    for obj in armature.children_recursive:
+        if obj.type != "MESH" or obj.data is None or obj.data.shape_keys is None:
+            continue
+        for key in obj.data.shape_keys.key_blocks:
+            direction = eyes_core.look_morph_direction(key.name)
+            if direction is None:
+                continue
+            key.mute = False
+            key.value = eyes_core.look_morph_value(pitch_rad, direction)
+
+
+def set_eye_gaze(armature, yaw_deg: float, pitch_deg: float) -> bool:
+    """Aim an agent's eyes to `(yaw_deg, pitch_deg)` on both rigged (Rig/Clip Mode) and unrigged agents."""
+    if not has_posable_eyes(armature):
+        return False
+    yaw, pitch = eyes_core.clamp_gaze_angles(yaw_deg, pitch_deg)
+    armature[EYE_YAW_PROP] = float(yaw)
+    armature[EYE_PITCH_PROP] = float(pitch)
+
+    bpy.context.view_layer.update()
+    frame_info = _head_eye_frame(armature)
+    if frame_info is None:
+        return False
+    frame_arm, eyes_mid_rest = frame_info
+
+    ctl_name = f"{rigdata.CTL}{rigdata.EYE_TARGET}"
+    if rig.has_rig(armature) and ctl_name in armature.pose.bones:
+        if rig.clip_mode(armature) and not rig.eye_override(armature):
+            rig.set_eye_override(armature, True)
+            bpy.context.view_layer.update()
+            frame_info = _head_eye_frame(armature)
+            if frame_info is not None:
+                frame_arm, eyes_mid_rest = frame_info
+        rest_ctl = armature.data.bones.get(ctl_name)
+        dist = (rest_ctl.head_local - eyes_mid_rest).length if rest_ctl is not None else rigdata.EYE_TARGET_DISTANCE
+        if dist < 0.05:
+            dist = rigdata.EYE_TARGET_DISTANCE
+        offset = Vector(eyes_core.gaze_target_offset(yaw, pitch, dist))
+        ctl = armature.pose.bones[ctl_name]
+        if rest_ctl is not None:
+            # When unlocked, CHILD_OF(head_0) already carries CTL_eye_target with head_0,
+            # so matrix_basis only carries the rest-space offset from rest_ctl.head_local.
+            # When world-locked (CHILD_OF influence == 0), position directly in armature space.
+            if rig.eye_world_lock(armature):
+                desired_arm = frame_arm @ offset
+            else:
+                desired_arm = eyes_mid_rest + offset
+            local_delta = rest_ctl.matrix_local.to_3x3().inverted() @ (desired_arm - rest_ctl.head_local)
+            ctl.matrix_basis = Matrix.Translation(local_delta)
+        else:
+            mat = ctl.matrix.copy()
+            mat.translation = frame_arm @ offset
+            ctl.matrix = mat
+    else:
+        # Unrigged agent: rotate eyeball_l & eyeball_r in canonical head-local axes
+        # so bone-parented eye-frame empties shift the projected irises cleanly,
+        # and drive look_up / look_down lid morphs proportionally to pitch.
+        rot_head = (
+            Matrix.Rotation(math.radians(yaw), 3, "Z")
+            @ Matrix.Rotation(math.radians(-pitch), 3, "X")
+        )
+        for side_key in ("L", "R"):
+            bone_name = EYE_BONES[side_key]
+            rest_bone = armature.data.bones.get(bone_name)
+            pose_bone = armature.pose.bones.get(bone_name)
+            if rest_bone is None or pose_bone is None:
+                continue
+            rest_rot = rest_bone.matrix_local.to_3x3()
+            basis_rot = rest_rot.inverted() @ rot_head @ rest_rot
+            pose_bone.matrix_basis = basis_rot.to_4x4()
+        _set_unrigged_look_morphs(armature, pitch)
+
+    armature.update_tag()
+    bpy.context.view_layer.update()
+    return True
+
+
+def _active_camera_world_pos(context: bpy.types.Context) -> Vector | None:
+    scene = getattr(context, "scene", None)
+    if scene is not None and scene.camera is not None:
+        return scene.camera.matrix_world.translation.copy()
+    r3d = getattr(context, "region_data", None)
+    if r3d is not None and hasattr(r3d, "view_matrix"):
+        return r3d.view_matrix.inverted().translation.copy()
+    screen = getattr(context, "screen", None)
+    if screen is not None:
+        for area in screen.areas:
+            if area.type == "VIEW_3D" and area.spaces.active is not None:
+                space_r3d = getattr(area.spaces.active, "region_3d", None)
+                if space_r3d is not None:
+                    return space_r3d.view_matrix.inverted().translation.copy()
+    return None
+
+
+def look_at_camera(context: bpy.types.Context, armature) -> tuple[float, float] | None:
+    """Aim the agent's eyes directly at the active scene camera (or active 3D viewport camera)."""
+    if not has_posable_eyes(armature):
+        return None
+    context.view_layer.update()
+    cam_pos = _active_camera_world_pos(context)
+    if cam_pos is None:
+        return None
+    frame_info = _head_eye_frame(armature)
+    if frame_info is None:
+        return None
+    frame_arm, _eyes_mid = frame_info
+    frame_world = armature.matrix_world @ frame_arm
+    local_dir = frame_world.inverted() @ cam_pos
+    yaw, pitch = eyes_core.angles_from_direction((local_dir.x, local_dir.y, local_dir.z))
+    if not set_eye_gaze(armature, yaw, pitch):
+        return None
+    return (yaw, pitch)
+
+
+def reset_eye_gaze(armature) -> bool:
+    """Reset the agent's eyes to straight-ahead `(0.0, 0.0)`."""
+    if not has_posable_eyes(armature):
+        return False
+    armature[EYE_YAW_PROP] = 0.0
+    armature[EYE_PITCH_PROP] = 0.0
+    ctl_name = f"{rigdata.CTL}{rigdata.EYE_TARGET}"
+    if rig.has_rig(armature) and ctl_name in armature.pose.bones:
+        ctl = armature.pose.bones[ctl_name]
+        if rig.eye_world_lock(armature):
+            bpy.context.view_layer.update()
+            frame_info = _head_eye_frame(armature)
+            rest_ctl = armature.data.bones.get(ctl_name)
+            if frame_info is not None and rest_ctl is not None:
+                frame_arm, eyes_mid_rest = frame_info
+                dist = (rest_ctl.head_local - eyes_mid_rest).length
+                if dist < 0.05:
+                    dist = rigdata.EYE_TARGET_DISTANCE
+                desired_arm = frame_arm @ Vector((0.0, -dist, 0.0))
+                local_delta = rest_ctl.matrix_local.to_3x3().inverted() @ (desired_arm - rest_ctl.head_local)
+                ctl.matrix_basis = Matrix.Translation(local_delta)
+        else:
+            ctl.location = (0.0, 0.0, 0.0)
+            ctl.matrix_basis.identity()
+    else:
+        for side_key in ("L", "R"):
+            pose_bone = armature.pose.bones.get(EYE_BONES[side_key])
+            if pose_bone is not None:
+                pose_bone.matrix_basis.identity()
+        _set_unrigged_look_morphs(armature, 0.0)
+    armature.update_tag()
+    bpy.context.view_layer.update()
+    return True

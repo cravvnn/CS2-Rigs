@@ -194,3 +194,15 @@ def test_rear_slide_mounted_charm_hangs_cleanly_behind_backplate_without_clippin
         state, q2_s, q3_s = cp.step_pendulum(state, (0.0, y, 0.0), mount, 1.0 / 60.0, frame=frame)
         d = cp.mat3_mul_vec(cp.mat3_from_quat(cp.quat_mul(q2_s, q3_s)), cp.REST_HANG_DIR)
         assert d[0] >= -1e-5
+
+
+def test_step_pendulum_tilted_inward_never_droops_below_outward_clearance():
+    # Tilted AK-47 handguard (-55 deg roll inward): gravity pushes the charm toward the curved wood.
+    # Dynamic substeps must hold arm_dir.x >= DEFAULT_MIN_OUTWARD_X on every frame (zero droop/clip).
+    mount = _rot_y(-55.0)
+    params = cp.CharmPhysicsParams()
+    state = cp.initial_state((0.0, 0.0, 0.0), mount, params=params, frame=0)
+    for frame in range(1, 61):
+        state, q2, q3 = cp.step_pendulum(state, (0.0, 0.0, 0.0), mount, 1.0 / 60.0, params=params, frame=frame)
+        arm_dir = cp.mat3_mul_vec(cp.mat3_from_quat(cp.quat_mul(q2, q3)), cp.REST_HANG_DIR)
+        assert arm_dir[0] >= cp.DEFAULT_MIN_OUTWARD_X - 1e-4

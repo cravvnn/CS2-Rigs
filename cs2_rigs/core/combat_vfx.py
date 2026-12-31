@@ -40,6 +40,41 @@ MODES: tuple[tuple[str, str, str], ...] = (
     ),
 )
 
+FIRE_MODE_SINGLE = "single"
+FIRE_MODE_BURST3 = "burst3"
+FIRE_MODE_SPRAY = "spray"
+FIRE_MODE_FULL_AUTO = "full_auto"
+FIRE_MODES: tuple[tuple[str, str, str], ...] = (
+    (
+        FIRE_MODE_SINGLE,
+        "Single Tap",
+        "Single precision shot synced to the weapon's real CS2 profile with clean recoil recovery",
+    ),
+    (
+        FIRE_MODE_BURST3,
+        "3-Round Burst",
+        "Tight 3-round burst synced to the weapon's real CS2 RPM",
+    ),
+    (
+        FIRE_MODE_SPRAY,
+        "8-Round Spray",
+        "Controlled 8-round spray with progressive climb, brass rain and barrel smoke",
+    ),
+    (
+        FIRE_MODE_FULL_AUTO,
+        "Full-Auto Mag",
+        "Sustained full-auto fire with RPM-synced brass, tracer cadence and spray recoil",
+    ),
+)
+MAX_RPM_BURST_SHOTS = 30
+_FIRE_MODE_DEFAULT_SHOTS: dict[str, int] = {
+    FIRE_MODE_SINGLE: 1,
+    FIRE_MODE_BURST3: 3,
+    FIRE_MODE_SPRAY: 8,
+    FIRE_MODE_FULL_AUTO: 15,
+}
+_VALID_FIRE_MODES: frozenset[str] = frozenset(_FIRE_MODE_DEFAULT_SHOTS.keys())
+
 # Real CS2 VFX textures (verified in pak01_dir.vpk).
 TEX_MUZZLE_STAR = "materials/effects/muzzleflashx.vtex_c"
 TEX_MUZZLE_CORE = "materials/effects/muzzleflash2.vtex_c"
@@ -586,6 +621,9 @@ class VfxState:
     shells_on: bool = True
     tracer_on: bool = True
     smoke_on: bool = True
+    fire_mode: str = FIRE_MODE_BURST3
+    recoil_kick: bool = True
+    tracer_every: int = 0
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), sort_keys=True)
@@ -608,6 +646,9 @@ class VfxState:
         preset = str(data.get("preset", "authentic"))
         if preset not in PRESETS:
             preset = "authentic"
+        fire_mode = str(data.get("fire_mode", FIRE_MODE_BURST3))
+        if fire_mode not in _VALID_FIRE_MODES:
+            fire_mode = FIRE_MODE_BURST3
         return cls(
             weapon_key=str(data.get("weapon_key") or fallback_weapon),
             preset=preset,
@@ -625,6 +666,9 @@ class VfxState:
             shells_on=bool(data.get("shells_on", True)),
             tracer_on=bool(data.get("tracer_on", True)),
             smoke_on=bool(data.get("smoke_on", True)),
+            fire_mode=fire_mode,
+            recoil_kick=bool(data.get("recoil_kick", True)),
+            tracer_every=max(0, min(MAX_RPM_BURST_SHOTS, _as_int(data.get("tracer_every"), 0))),
         )
 
 
@@ -642,6 +686,18 @@ class ShotEvent:
     index: int
     fire_frame: float
     barrel: int  # 0 = primary, 1 = secondary (Dual Berettas)
+
+
+@dataclass(frozen=True)
+class RpmShotEvent:
+    index: int
+    frame: float
+    time_sec: float
+    has_tracer: bool
+    recoil_pitch_deg: float
+    recoil_kick_m: float
+    recoil_yaw_deg: float
+    barrel: int = 0  # 0 = primary, 1 = secondary (Dual Berettas)
 
 
 def _as_int(value, fallback: int) -> int:
@@ -1396,6 +1452,174 @@ def shot_schedule(
             )
         )
     return events
+
+
+# Per-class procedural recoil profiles: (base_pitch_deg, climb_max_deg, base_kick_m, yaw_sway_deg).
+_CLASS_RECOIL_SPEC: dict[str, tuple[float, float, float, float]] = {
+    "rifle": (2.4, 6.5, 0.018, 1.6),
+    "silenced": (1.6, 4.4, 0.012, 1.1),
+    "smg": (1.5, 4.6, 0.011, 1.8),
+    "pistol": (2.8, 5.2, 0.014, 0.9),
+    "sniper": (5.8, 7.0, 0.032, 0.6),
+    "shotgun": (5.4, 7.2, 0.028, 1.0),
+    "lmg": (2.6, 7.2, 0.020, 2.3),
+    "taser": (1.0, 1.5, 0.006, 0.3),
+}
+
+_WEAPON_RECOIL_OVERRIDES: dict[str, tuple[float, float, float, float]] = {
+    "deagle": (5.0, 7.5, 0.024, 1.1),
+    "revolver": (5.2, 7.6, 0.025, 1.0),
+    "ak47": (2.7, 7.2, 0.020, 1.9),
+    "m4a4": (2.2, 6.0, 0.017, 1.5),
+    "m4a1_silencer": (1.6, 4.4, 0.012, 1.1),
+    "mp9": (1.4, 4.4, 0.010, 1.9),
+    "p90": (1.5, 4.8, 0.011, 2.0),
+    "awp": (6.2, 7.4, 0.034, 0.6),
+}
+
+
+def default_shots_for_mode(fire_mode: str) -> int:
+    """Return the default shot count for `fire_mode` (1..MAX_RPM_BURST_SHOTS)."""
+    return _FIRE_MODE_DEFAULT_SHOTS.get(str(fire_mode), 3)
+
+
+def _effective_tracer_cadence(profile: WeaponVfxProfile, shots: int, tracer_every: int) -> int:
+    if int(tracer_every) > 0:
+        return int(tracer_every)
+    if shots <= 1:
+        return 1
+    if profile.weapon_class in ("rifle", "smg"):
+        return 3
+    return 1
+
+
+def build_rpm_burst_plan(
+    profile: WeaponVfxProfile,
+    *,
+    start_frame: float = 1.0,
+    fps: float = 30.0,
+    fire_mode: str = FIRE_MODE_BURST3,
+    shots: int | None = None,
+    tracer_every: int = 0,
+    seed: int = 0,
+) -> list[RpmShotEvent]:
+    """Build an exact RPM-synced full-auto / burst firing plan for `profile`.
+
+    Uses `profile.cycle_time * fps` for frame spacing, authentic CS2 tracer cadence
+    (`tracer_every=0`), and deterministic progressive vertical climb with subtle
+    alternating horizontal spray sway.
+    """
+    mode = str(fire_mode) if str(fire_mode) in _VALID_FIRE_MODES else FIRE_MODE_BURST3
+    raw_shots = default_shots_for_mode(mode) if shots is None else int(shots)
+    count = max(1, min(MAX_RPM_BURST_SHOTS, raw_shots))
+    fps_val = max(1.0, float(fps))
+    cycle_s = max(0.01, float(profile.cycle_time))
+    step_frames = cycle_s * fps_val
+    start_f = float(start_frame)
+    cadence = _effective_tracer_cadence(profile, count, tracer_every)
+
+    recoil_key = "silenced" if profile.tracer_style == "suppressed" else profile.weapon_class
+    base_pitch, climb_max, base_kick, yaw_amp = _WEAPON_RECOIL_OVERRIDES.get(
+        profile.weapon_key,
+        _CLASS_RECOIL_SPEC.get(recoil_key, _CLASS_RECOIL_SPEC["rifle"]),
+    )
+    if profile.tracer_style == "suppressed" and profile.weapon_key in _WEAPON_RECOIL_OVERRIDES:
+        base_pitch *= 0.78
+        climb_max *= 0.78
+        base_kick *= 0.78
+        yaw_amp *= 0.78
+
+    rng = random.Random(int(seed) * 1000003 + count * 131 + 29)
+    sway_phase = rng.uniform(0.0, math.tau)
+
+    events: list[RpmShotEvent] = []
+    for i in range(count):
+        climb_frac = 1.0 - math.exp(-i / 4.5)
+        pitch_deg = (base_pitch + (climb_max - base_pitch) * climb_frac) * rng.uniform(0.93, 1.07)
+        kick_m = base_kick * (1.0 + 0.35 * climb_frac) * rng.uniform(0.92, 1.08)
+        sway_env = 0.15 if i == 0 else min(1.0, i / 4.0)
+        # Alternating CS2-style S-pattern spray sway once sustained fire climbs.
+        yaw_deg = yaw_amp * sway_env * (math.sin(i * 0.85 + sway_phase) + rng.uniform(-0.18, 0.18))
+        events.append(
+            RpmShotEvent(
+                index=i,
+                frame=start_f + i * step_frames,
+                time_sec=i * cycle_s,
+                has_tracer=(i % cadence == 0),
+                recoil_pitch_deg=round(pitch_deg, 4),
+                recoil_kick_m=round(kick_m, 6),
+                recoil_yaw_deg=round(yaw_deg, 4),
+                barrel=(i % 2) if profile.dual_wield else 0,
+            )
+        )
+    return events
+
+
+def recoil_curve_samples(
+    events: list[RpmShotEvent],
+    *,
+    cycle_time: float,
+    fps: float = 30.0,
+) -> list[tuple[float, float, float, float]]:
+    """Build `(frame, pitch_rad, yaw_rad, kick_y_m)` keyframes with sharp per-shot kick and smooth recovery."""
+    if not events:
+        return []
+    fps_val = max(1.0, float(fps))
+    cycle_s = max(0.01, float(cycle_time))
+    samples: list[tuple[float, float, float, float]] = []
+
+    first_f = float(events[0].frame)
+    pre_f = first_f - min(1.0, max(0.5, cycle_s * fps_val * 0.4))
+    samples.append((pre_f, 0.0, 0.0, 0.0))
+
+    for idx, ev in enumerate(events):
+        f = float(ev.frame)
+        pitch = math.radians(ev.recoil_pitch_deg)
+        yaw = math.radians(ev.recoil_yaw_deg)
+        kick = float(ev.recoil_kick_m)
+        samples.append((f, pitch, yaw, kick))
+
+        if idx + 1 < len(events):
+            next_f = float(events[idx + 1].frame)
+            gap = next_f - f
+            if gap >= 1.5:
+                gap_s = gap / fps_val
+                if gap_s >= 0.45:
+                    # Slow-cycling weapon (e.g., AWP / shotgun): recover fully before next round.
+                    mid_f = f + min(gap * 0.35, 0.12 * fps_val)
+                    rest_f = f + min(gap * 0.72, 0.32 * fps_val)
+                    samples.append((mid_f, pitch * 0.35, yaw * 0.35, kick * 0.30))
+                    samples.append((rest_f, 0.0, 0.0, 0.0))
+                    if next_f - rest_f > 1.2:
+                        samples.append((next_f - 1.0, 0.0, 0.0, 0.0))
+                else:
+                    # Rapid-fire weapon: crisp partial dip between rounds so recoil visibly chatters.
+                    dip_f = f + gap * 0.65
+                    decay = max(0.28, min(0.72, math.exp(-(gap_s * 0.65) / 0.16)))
+                    samples.append((dip_f, pitch * decay, yaw * decay, kick * (decay * 0.85)))
+
+    last = events[-1]
+    last_f = float(last.frame)
+    last_pitch = math.radians(last.recoil_pitch_deg)
+    last_yaw = math.radians(last.recoil_yaw_deg)
+    last_kick = float(last.recoil_kick_m)
+
+    mid_rec_f = last_f + max(2.0, round(0.10 * fps_val, 2))
+    end_rec_f = last_f + max(5.0, round(0.28 * fps_val, 2))
+    samples.append((mid_rec_f, last_pitch * 0.32, last_yaw * 0.25, last_kick * 0.25))
+    samples.append((end_rec_f, 0.0, 0.0, 0.0))
+    return samples
+
+
+def rpm_summary(profile: WeaponVfxProfile, shots: int, fps: float = 30.0) -> str:
+    """One-line RPM & burst timing readout, e.g. 'AK-47 · 600 RPM (3.0 fr/shot · 15 shots = 1.5s)'."""
+    count = max(1, min(MAX_RPM_BURST_SHOTS, int(shots)))
+    fps_val = max(1.0, float(fps))
+    cycle_s = max(0.01, float(profile.cycle_time))
+    fr_per_shot = cycle_s * fps_val
+    duration_s = count * cycle_s
+    unit = "shot" if count == 1 else "shots"
+    return f"{profile.label} · {profile.rpm} RPM ({fr_per_shot:.1f} fr/shot · {count} {unit} = {duration_s:.1f}s)"
 
 
 def _normalize(v: tuple[float, float, float], fallback: tuple[float, float, float]) -> tuple[float, float, float]:

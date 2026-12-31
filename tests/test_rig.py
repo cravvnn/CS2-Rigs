@@ -96,8 +96,10 @@ def test_clip_property_matches_the_importer():
 
 
 def test_version_and_switch_constants():
-    assert rigdata.RIG_VERSION == 5
+    assert rigdata.RIG_VERSION == 6
     assert rigdata.RIG_VERSION_PROP == "cs2rig_rig_version"
+    assert rigdata.EYE_OVERRIDE_PROP == "cs2rig_eye_override"
+    assert rigdata.EYE_TARGET_DISTANCE == 0.50
     assert rigdata.SWITCHES == ("ik_arm_L", "ik_arm_R", "ik_leg_L", "ik_leg_R")
     assert "hand_L_on_weapon" in rigdata.FOLLOWS
     assert rigdata.EYE_LOCK_PROP == "eye_world_lock"

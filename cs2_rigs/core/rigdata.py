@@ -6,11 +6,13 @@ The rig itself (``cs2_rigs/rig.py``) builds these names onto a real skeleton.
 
 from __future__ import annotations
 
-RIG_VERSION = 5
+RIG_VERSION = 6
 RIG_VERSION_PROP = "cs2rig_rig_version"
 CLIP_PROP = "cs2rig_clip"  # must match core.targets.CLIP_KEY_PROP
 PROP_IK = "ik_fk"
 PROP_CLIP = "cs2rig_clip_mode"
+EYE_OVERRIDE_PROP = "cs2rig_eye_override"
+EYE_TARGET_DISTANCE = 0.50  # metres in front of eyeball midpoint for CTL_eye_target
 BLINK_KEY = "blink_eyes"
 
 CTL = "CTL_"

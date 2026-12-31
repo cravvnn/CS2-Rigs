@@ -8,12 +8,146 @@ also models a real overlap for callers that lay clips out on separate tracks.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 TRACK_NAME = "CS2 Rigs"
+LAYER_TRACK_PREFIX = "CS2 Rigs Layer"
+LAYER_MASK_PROP = "cs2rig_layer_mask"
+LAYER_SOURCE_PROP = "cs2rig_layer_source"
 IN_PLACE_CONSTRAINT = "In-Place Root Motion"
 IN_PLACE_PROP = "cs2rig_in_place"
 DEFAULT_BLEND_FRAMES = 4
+
+MASK_UPPER = "upper"
+MASK_LOWER = "lower"
+MASK_ARMS = "arms"
+MASK_HEAD = "head"
+
+LAYER_MASKS: tuple[tuple[str, str, str], ...] = (
+    (
+        MASK_UPPER,
+        "Upper Body",
+        "Spine, head, arms, hands, fingers and weapon bone — layers over running/crouching legs",
+    ),
+    (
+        MASK_LOWER,
+        "Lower Body",
+        "Root motion, pelvis, legs, ankles and toes — layers over upper-body poses",
+    ),
+    (
+        MASK_ARMS,
+        "Arms & Weapon",
+        "Clavicles, arms, hands, fingers and weapon bone — keeps torso/head from base clip",
+    ),
+    (
+        MASK_HEAD,
+        "Head & Neck",
+        "Neck, head and eyeballs only",
+    ),
+)
+
+VALID_LAYER_MASKS = frozenset(item[0] for item in LAYER_MASKS)
+_MASK_SHORT_LABELS: dict[str, str] = {
+    MASK_UPPER: "Upper",
+    MASK_LOWER: "Lower",
+    MASK_ARMS: "Arms",
+    MASK_HEAD: "Head",
+}
+
+_FCURVE_BONE_RE = re.compile(r'^pose\.bones\[(?:"([^"]+)"|\'([^\']+)\')\]')
+
+_HEAD_EXACT = frozenset({"neck", "head", "eye_target"})
+_HEAD_PREFIXES = ("neck_", "head_", "eyeball_", "eye_")
+
+_ARMS_EXACT = frozenset({"wpn", "weapon"})
+_ARMS_PREFIXES = (
+    "clavicle_",
+    "arm_",
+    "armupper",
+    "armlower",
+    "hand_",
+    "finger_",
+    "scapula_",
+    "wpn",
+    "weapon_",
+)
+
+_LOWER_EXACT = frozenset({"root_motion", "pelvis"})
+_LOWER_PREFIXES = ("leg_", "ankle_", "ball_", "thigh_", "calf_", "foot_", "toe_", "hip")
+_LOWER_JIGGLE_TOKENS = (
+    "holster",
+    "pouch",
+    "thigh",
+    "leg",
+    "hip",
+    "pelvis",
+    "skirt",
+    "waist",
+    "knee",
+    "ankle",
+    "boot",
+)
+
+_UPPER_EXACT = frozenset({"spine", "chest", "torso"})
+_UPPER_PREFIXES = (
+    "spine_",
+    "scap_",
+    "chest_",
+    "torso_",
+    "collar",
+    "backpack",
+    "bag_",
+    "hair_",
+    "hat_",
+    "helmet_",
+    "visor_",
+    "mask_",
+)
+
+_ONE_SHOT_TOKENS = frozenset(
+    {
+        "reload",
+        "reload2",
+        "throw",
+        "flinch",
+        "draw",
+        "deploy",
+        "shoot",
+        "fire",
+        "inspect",
+        "attack",
+        "swing",
+        "frontswing",
+        "stab",
+        "backstab",
+        "death",
+        "die",
+        "jump",
+        "land",
+        "enter",
+        "exit",
+        "hit",
+        "plant",
+        "planting",
+    }
+)
+_LOOP_TOKENS = frozenset(
+    {
+        "idle",
+        "loop",
+        "run",
+        "walk",
+        "aim",
+        "sprint",
+        "crouch",
+        "crouching",
+        "ladder",
+        "strafe",
+        "inair",
+        "fall",
+    }
+)
 
 # Third-person CS2 clips animate the hips themselves; their 'root_motion' bone
 # stays at zero. First-person clips move the arms' own root bone instead.
@@ -130,3 +264,126 @@ def root_motion_channels(bone: str) -> dict[str, tuple[int, ...]]:
 def horizontal_lock(x: float, y: float) -> dict[str, float]:
     """Limit Location values that pin a bone's armature-space head to (x, y), leaving Z free."""
     return {"min_x": float(x), "max_x": float(x), "min_y": float(y), "max_y": float(y)}
+
+
+# --- Bone-masked NLA layering -----------------------------------------------
+
+
+def _is_head_bone(low: str) -> bool:
+    return low in _HEAD_EXACT or low.startswith(_HEAD_PREFIXES)
+
+
+def _is_arms_bone(low: str) -> bool:
+    return low in _ARMS_EXACT or low.startswith(_ARMS_PREFIXES)
+
+
+def _is_lower_jiggle(low: str) -> bool:
+    return low.startswith("jiggle_") and any(token in low for token in _LOWER_JIGGLE_TOKENS)
+
+
+def _is_lower_bone(low: str) -> bool:
+    return low in _LOWER_EXACT or low.startswith(_LOWER_PREFIXES) or _is_lower_jiggle(low)
+
+
+def _is_upper_bone(low: str) -> bool:
+    if _is_head_bone(low) or _is_arms_bone(low):
+        return True
+    if low in _UPPER_EXACT or low.startswith(_UPPER_PREFIXES):
+        return True
+    if low.startswith("jiggle_") and not _is_lower_jiggle(low):
+        return True
+    return False
+
+
+def bone_in_mask(bone_name: str, mask: str) -> bool:
+    """True when `bone_name` belongs to the CS2 third-person skeleton mask."""
+    low = (bone_name or "").strip().lower()
+    if not low:
+        return False
+    if mask == MASK_UPPER:
+        return _is_upper_bone(low)
+    if mask == MASK_LOWER:
+        return _is_lower_bone(low)
+    if mask == MASK_ARMS:
+        return _is_arms_bone(low)
+    if mask == MASK_HEAD:
+        return _is_head_bone(low)
+    return False
+
+
+def fcurve_bone_name(data_path: str) -> str:
+    """Extract the pose bone name from an F-curve data path, or '' when it targets no bone."""
+    if not data_path:
+        return ""
+    match = _FCURVE_BONE_RE.match(data_path)
+    if match is None:
+        return ""
+    return match.group(1) if match.group(1) is not None else (match.group(2) or "")
+
+
+def filter_fcurve_paths(data_paths, mask: str) -> list[str]:
+    """Return only F-curve data paths whose target bone belongs to `mask`."""
+    return [path for path in data_paths if bone_in_mask(fcurve_bone_name(path), mask)]
+
+
+def mask_short_label(mask: str) -> str:
+    """Short title for a mask key, e.g. 'upper' -> 'Upper'."""
+    key = (mask or "").strip().lower()
+    return _MASK_SHORT_LABELS.get(key, key.title() if key else "Upper")
+
+
+def layer_track_name(mask: str, index: int = 1) -> str:
+    """Name of a bone-masked NLA layer track, e.g. 'CS2 Rigs Layer Upper' or 'CS2 Rigs Layer Upper 2'."""
+    label = mask_short_label(mask)
+    idx = max(1, int(index))
+    return f"{LAYER_TRACK_PREFIX} {label}" if idx == 1 else f"{LAYER_TRACK_PREFIX} {label} {idx}"
+
+
+def layer_summary_text(entries: list[tuple[str, str, float]]) -> str:
+    """One-line summary for active NLA layers, e.g. 'Upper: reload_ak (100%)' or '2 layers · Upper, Head'."""
+    if not entries:
+        return ""
+    if len(entries) == 1:
+        mask, clip_name, influence = entries[0]
+        label = mask_short_label(mask)
+        short_clip = (clip_name or "").rsplit("/", 1)[-1] or "clip"
+        pct = int(round(max(0.0, min(1.0, float(influence))) * 100.0))
+        return f"{label}: {short_clip} ({pct}%)"
+    seen: list[str] = []
+    for mask, _clip_name, _influence in entries:
+        label = mask_short_label(mask)
+        if label not in seen:
+            seen.append(label)
+    return f"{len(entries)} layers · {', '.join(seen)}"
+
+
+def is_looping_clip(clip_name: str) -> bool:
+    """True for continuous locomotion/idle/loop clips that should repeat across a longer base span."""
+    stem = (clip_name or "").rsplit("/", 1)[-1].lower()
+    if not stem:
+        return False
+    tokens = {tok for tok in re.split(r"[^a-z0-9]+", stem) if tok}
+    if "loop" in tokens:
+        return True
+    if tokens & _ONE_SHOT_TOKENS:
+        return False
+    return bool(tokens & _LOOP_TOKENS)
+
+
+def compute_layer_repeat(base_span: int, layer_length: int, *, match_base: bool = True) -> float:
+    """Repeat factor for a layered strip so a shorter loop covers `base_span` cleanly."""
+    if not match_base:
+        return 1.0
+    span = int(base_span)
+    length = int(layer_length)
+    if span <= 0 or length <= 0 or length >= span:
+        return 1.0
+    return float(span) / float(length)
+
+
+def clamp_layer_blend(blend_frames: int, total_length: int) -> int:
+    """Symmetric blend_in/blend_out frames that never overlap inside a layer strip."""
+    length = max(1, int(total_length))
+    if length <= 1:
+        return 0
+    return max(0, min(int(blend_frames), (length - 1) // 2))

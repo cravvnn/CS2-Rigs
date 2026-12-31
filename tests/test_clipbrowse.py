@@ -40,12 +40,17 @@ def test_tree_order_and_dimmed_groups():
     keys = [node.key for node in tree]
     assert keys == [
         "all", "world", "world/rifle", "world/knife", "world/shared",
+        "action", "action/locomotion", "action/jump", "action/combat",
         "ui_anims", "ui_anims/buy_menu", "ui_anims/main_menu",
         "not_for_agents", "viewmodel", "chicken", "egg", "other",
     ]
     assert [node.label for node in tree if node.key.startswith("ui_anims/")] == ["Buy menu", "Main menu"]
     assert all(node.dimmed and node.reason for node in tree[keys.index("not_for_agents"):])
     assert not any(node.dimmed for node in tree[:keys.index("not_for_agents")])
+    # Zero duplicate entries in "All clips" even with the Actions section present.
+    all_clips = cb.clips_in(CLIPS, tree[0], "")
+    assert len(all_clips) == 7
+    assert len({c.path for c in all_clips}) == 7
 
 
 def test_counts_and_search():
@@ -233,3 +238,79 @@ def test_layout_stays_clear_of_overlapping_sidebars():
     assert lay.panel.x >= 40 and lay.panel.right <= 1600 - 320 and lay.panel.top <= 900 - 30
     narrow = cb.layout(800, 600, 1.0, covered=(40, 0, 320, 0))
     assert narrow.panel.right > 800 - 320  # too narrow to dodge them: the whole region is used
+
+
+def test_clip_matches_action_categories_and_excludes_non_world():
+    samples = [
+        cb.Clip("animation/anims/world/rifle/_default_rifle/run_n_rifle"),
+        cb.Clip("animation/anims/world/knife/_default_knife/ladder_back_crouch_knife"),
+        cb.Clip("animation/anims/world/shared/jump_additive_land"),
+        cb.Clip("animation/anims/world/knife/_default_knife/inair_crouch_n_knife"),
+        cb.Clip("animation/anims/world/rifle/rifle_ak/reload_ak"),
+        cb.Clip("animation/anims/world/grenade/_default_grenade/throw_overhand_grenade"),
+        cb.Clip("animation/anims/world/shared/flinch_chest"),
+        cb.Clip("animation/anims/world/shared/death_chest_a"),
+        cb.Clip("animation/anims/world/shared/defuse/defuse_crouch_loop_rifle"),
+        cb.Clip("animation/anims/world/equipment/c4/planting"),
+        cb.Clip("animation/anims/world/knife/_default_knife/planted_e2w_crossleg_knife"),
+        cb.Clip("animation/anims/chicken/world/walk"),
+        cb.Clip("animation/anims/viewmodel/rifle/rifle_ak/reload_ak"),
+        cb.Clip("animation/anims/ui_anims/main_menu/ct/run_pose"),
+    ]
+    by_key = {(c.group, c.name): c for c in samples}
+
+    assert cb.clip_matches_action(by_key[("world", "run_n_rifle")], "action/locomotion")
+    assert cb.clip_matches_action(by_key[("world", "ladder_back_crouch_knife")], "locomotion")
+    assert cb.clip_matches_action(by_key[("world", "jump_additive_land")], "action/jump")
+    assert cb.clip_matches_action(by_key[("world", "inair_crouch_n_knife")], "jump")
+    assert cb.clip_matches_action(by_key[("world", "reload_ak")], "action/combat")
+    assert cb.clip_matches_action(by_key[("world", "throw_overhand_grenade")], "combat")
+    assert cb.clip_matches_action(by_key[("world", "flinch_chest")], "action/flinch")
+    assert cb.clip_matches_action(by_key[("world", "death_chest_a")], "flinch")
+    assert cb.clip_matches_action(by_key[("world", "defuse_crouch_loop_rifle")], "action/defuse")
+    assert cb.clip_matches_action(by_key[("world", "planting")], "defuse")
+    # Foot-planted locomotion pivot must not leak into Defuse & Plant.
+    assert not cb.clip_matches_action(by_key[("world", "planted_e2w_crossleg_knife")], "action/defuse")
+    # Non-world clips (chicken, viewmodel, ui_anims) are always excluded.
+    assert not cb.clip_matches_action(by_key[("chicken", "walk")], "action/locomotion")
+    assert not cb.clip_matches_action(by_key[("viewmodel", "reload_ak")], "action/combat")
+    assert not cb.clip_matches_action(by_key[("ui_anims", "run_pose")], "action/locomotion")
+
+    tree = cb.build_tree(samples, mode="world")
+    keys = [n.key for n in tree]
+    assert keys[keys.index("action"):keys.index("ui_anims")] == [
+        "action", "action/locomotion", "action/jump", "action/combat", "action/flinch", "action/defuse",
+    ]
+    vm_tree = cb.build_tree(samples, mode="viewmodel")
+    assert not any(n.key.startswith("action") for n in vm_tree)
+
+
+def _rects_overlap(a: cb.Rect, b: cb.Rect) -> bool:
+    return a.x < b.right and b.x < a.right and a.y < b.top and b.y < a.top
+
+
+@pytest.mark.parametrize("width,height", ((1280, 720), (1600, 900), (1920, 1080)))
+@pytest.mark.parametrize("scale", (1.0, 1.25, 1.5))
+def test_footer_buttons_and_layout_rects_have_zero_overlap(width, height, scale):
+    lay = cb.layout(width, height, scale)
+    buttons = (lay.load_btn, lay.append_btn, lay.layer_btn)
+    for btn in buttons:
+        assert btn.w > 0 and btn.h > 0
+        assert lay.footer.x <= btn.x and btn.right <= lay.footer.right + 0.5
+        assert lay.footer.y <= btn.y and btn.top <= lay.footer.top + 0.5
+    assert lay.load_btn.right < lay.append_btn.x
+    assert lay.append_btn.right < lay.layer_btn.x
+    for i, a in enumerate(buttons):
+        for b in buttons[i + 1:]:
+            assert not _rects_overlap(a, b)
+        for region in (lay.header, lay.tree, lay.search, lay.list, lay.preview, lay.stage):
+            assert not _rects_overlap(a, region)
+
+
+def test_footer_button_hit_testing():
+    lay = cb.layout(1600, 900, 1.0)
+    assert cb.hit(lay, lay.load_btn.x + 4, lay.load_btn.y + 4, 10, 0, 50, 0) == ("load", -1)
+    assert cb.hit(lay, lay.append_btn.x + 4, lay.append_btn.y + 4, 10, 0, 50, 0) == ("append", -1)
+    assert cb.hit(lay, lay.layer_btn.x + 4, lay.layer_btn.y + 4, 10, 0, 50, 0) == ("layer", -1)
+    assert cb.hit(lay, lay.layer_btn.x + 4, lay.layer_btn.y + 4, 10, 0, 50, 0, can_layer=False) == ("panel", -1)
+    assert cb.hit(lay, lay.load_btn.x + 4, lay.load_btn.y + 4, 10, 0, 50, 0, footer_actions=False) == ("panel", -1)

@@ -1504,9 +1504,11 @@ def _newer_tiled(p, textures, size, wear, out, strip_rows: int | None = None):
 # glove cuff fit
 # --------------------------------------------------------------------------- #
 MIN_CUFF_SCALE = 0.74
-MAX_CUFF_SCALE = 1.18  # capped smooth outward expansion for thick muscular bare wrists
-MAX_CUFF_STRETCH = 1.18
-CUFF_CLEARANCE = 0.0025  # metres (~2.5 mm) of gap kept outside the wrist's radial contour
+MAX_CUFF_SCALE = 1.05  # snug cap so muscular bare cuffs never puff out bloated
+MAX_CUFF_STRETCH = 1.05
+CUFF_CLEARANCE = 0.0012  # metres (~1.2 mm) of snug gap outside the bare wrist's radial contour
+SLEEVE_CUFF_CLEARANCE = 0.0065  # metres (6.5 mm) clearance inside a sleeve's inner radial contour
+SLEEVE_CUFF_MAX_T = 1.090  # covers extended dress-shirt cuffs (e.g. Number K / Sally ~1.08) while staying proximal of hand/knuckles
 BARE_WRIST_MAX_RADIUS = 0.044  # metres: bare wrist skin threshold (sleeves sit at or above 4.4 cm)
 ARM_WEIGHT_MIN = 0.50  # minimum combined arm/hand bone weight for a body vertex to count as arm geometry
 BARE_ARM_ISLAND_T_MIN = 0.55  # forearm skin tubes extend proximally below t=0.55; watches/bracelets sit above
@@ -1523,12 +1525,163 @@ CUFF_INNER_SECTORS = 24
 
 
 def sleeved_cuff_bounds(t_sleeve_end: float) -> tuple[float, float, float, float]:
-    """Return `(t_geom_full, t_geom_fade, t_w_full, t_w_fade)` strictly clamped proximal to the wrist."""
-    t_geom_fade = min(float(t_sleeve_end) - 0.005, 0.990)
-    t_geom_full = min(float(t_sleeve_end) - 0.045, 0.935, t_geom_fade - 0.010)
-    t_w_fade = min(float(t_sleeve_end), 1.000)
-    t_w_full = min(float(t_sleeve_end) - 0.040, 0.945, t_w_fade - 0.010)
+    """Return `(t_geom_full, t_geom_fade, t_w_full, t_w_fade)` covering tight dress sleeves up to `SLEEVE_CUFF_MAX_T`."""
+    t_end = float(t_sleeve_end)
+    t_geom_full = min(t_end - 0.005, SLEEVE_CUFF_MAX_T)
+    t_geom_fade = min(t_geom_full + 0.025, SLEEVE_CUFF_MAX_T + 0.025)
+    t_w_full = min(t_end - 0.015, SLEEVE_CUFF_MAX_T - 0.015)
+    t_w_fade = min(t_end + 0.010, SLEEVE_CUFF_MAX_T + 0.010)
     return t_geom_full, t_geom_fade, t_w_full, t_w_fade
+
+
+def sleeved_cuff_shifts(
+    glove_t: np.ndarray,
+    glove_u: np.ndarray,
+    glove_v: np.ndarray,
+    sleeve_t: np.ndarray,
+    sleeve_u: np.ndarray,
+    sleeve_v: np.ndarray,
+    t_rim: float,
+    t_sleeve_end: float,
+    *,
+    clearance: float = SLEEVE_CUFF_CLEARANCE,
+    n_sectors: int = 16,
+    min_radius: float = 0.018,
+) -> tuple[np.ndarray, tuple[float, float]]:
+    """Per-vertex radial inward shifts (<= 0) keeping a glove cuff cleanly inside an overlapping sleeve.
+
+    Measures the sleeve's actual per-angle inner radius `r_sleeve(theta)` around
+    its tessellation-invariant bounding-box midpoint and per-angle distal reach
+    `t_end(theta)` (so angled dress-shirt cuffs like Number K / Getaway Sally
+    stay clear even under 60-degree wrist bends without pinching), and shrinks
+    ONLY glove vertices covered by the sleeve whose radius exceeds
+    `r_sleeve(theta) - clearance`.
+    """
+    gt = np.asarray(glove_t, dtype=np.float64)
+    gu = np.asarray(glove_u, dtype=np.float64)
+    gv = np.asarray(glove_v, dtype=np.float64)
+    shifts = np.zeros(len(gt), dtype=np.float64)
+    if len(gt) == 0:
+        return shifts, (0.0, 0.0)
+
+    st = np.asarray(sleeve_t, dtype=np.float64)
+    su = np.asarray(sleeve_u, dtype=np.float64)
+    sv = np.asarray(sleeve_v, dtype=np.float64)
+    band = np.isfinite(st) & np.isfinite(su) & np.isfinite(sv) & (st >= float(t_rim) - 0.03) & (st <= float(t_sleeve_end) + 0.030)
+    if int(np.sum(band)) < 6:
+        band = np.isfinite(st) & np.isfinite(su) & np.isfinite(sv)
+    if int(np.sum(band)) < 6:
+        return shifts, (0.0, 0.0)
+    st_b, su_b, sv_b = st[band], su[band], sv[band]
+
+    # Bounding-box midpoint of the distal sleeve hem: immune to dense button/placket
+    # tessellation (e.g. Number K / Getaway Sally's 50-vertex cuff placket) that
+    # would otherwise skew np.median() off-center by 10+ mm.
+    distal = st_b >= float(t_sleeve_end) - 0.08
+    if int(np.sum(distal)) >= 6:
+        cu = 0.5 * (float(np.min(su_b[distal])) + float(np.max(su_b[distal])))
+        cv = 0.5 * (float(np.min(sv_b[distal])) + float(np.max(sv_b[distal])))
+    else:
+        cu = 0.5 * (float(np.min(su_b)) + float(np.max(su_b)))
+        cv = 0.5 * (float(np.min(sv_b)) + float(np.max(sv_b)))
+
+    sr = np.hypot(su_b - cu, sv_b - cv)
+    valid_s = sr >= min_radius
+    if int(np.sum(valid_s)) < 6:
+        return shifts, (cu, cv)
+    st_b, su_b, sv_b, sr = st_b[valid_s], su_b[valid_s], sv_b[valid_s], sr[valid_s]
+    s_theta = np.arctan2(sv_b - cv, su_b - cu)
+    s_sec = np.clip(np.floor((s_theta + math.pi) / (2.0 * math.pi) * n_sectors).astype(np.int32), 0, n_sectors - 1)
+
+    # Per-sector inner cuff radius and per-sector distal reach (handles angled shirt cuffs).
+    distal_mask = st_b >= float(t_sleeve_end) - 0.08
+    sector_edges = np.linspace(-math.pi, math.pi, n_sectors + 1)
+    sector_centres = 0.5 * (sector_edges[:-1] + sector_edges[1:])
+    sector_clear = np.full(n_sectors, np.nan, dtype=np.float64)
+    sector_t_end = np.full(n_sectors, np.nan, dtype=np.float64)
+    for s in range(n_sectors):
+        in_s = s_sec == s
+        vals_all = sr[in_s]
+        vals_dist = sr[in_s & distal_mask]
+        cands = []
+        if len(vals_all) > 0:
+            cands.append(float(np.percentile(vals_all, 15)))
+        if len(vals_dist) > 0:
+            cands.append(float(np.percentile(vals_dist, 15)))
+        if cands:
+            sector_clear[s] = max(min_radius, min(cands) - float(clearance))
+        if int(np.sum(in_s)) >= 2:
+            sector_t_end[s] = min(float(np.percentile(st_b[in_s], 95)), SLEEVE_CUFF_MAX_T)
+
+    # Periodically interpolate any sparse/empty angular sectors so no sharp step or buckle pinch occurs.
+    valid_r = np.isfinite(sector_clear)
+    if not np.any(valid_r):
+        return shifts, (cu, cv)
+    if not np.all(valid_r):
+        va = sector_centres[valid_r]
+        vr = sector_clear[valid_r]
+        ext_a = np.concatenate((va - 2.0 * math.pi, va, va + 2.0 * math.pi))
+        ext_r = np.concatenate((vr, vr, vr))
+        sector_clear = np.interp(sector_centres, ext_a, ext_r)
+    valid_t = np.isfinite(sector_t_end)
+    if np.any(valid_t) and not np.all(valid_t):
+        va = sector_centres[valid_t]
+        vt = sector_t_end[valid_t]
+        ext_a = np.concatenate((va - 2.0 * math.pi, va, va + 2.0 * math.pi))
+        ext_t = np.concatenate((vt, vt, vt))
+        sector_t_end = np.interp(sector_centres, ext_a, ext_t)
+    elif not np.any(valid_t):
+        sector_t_end[:] = min(float(t_sleeve_end), SLEEVE_CUFF_MAX_T)
+
+    # Smooth adjacent sectors conservatively so no thin gap opens between sparse sleeve polygons.
+    smooth_clear = sector_clear.copy()
+    smooth_t_end = sector_t_end.copy()
+    for s in range(n_sectors):
+        prev_s = (s - 1) % n_sectors
+        next_s = (s + 1) % n_sectors
+        smooth_clear[s] = min(sector_clear[s], 0.5 * (sector_clear[prev_s] + sector_clear[next_s]) + 0.002)
+        smooth_t_end[s] = max(sector_t_end[s], 0.5 * (sector_t_end[prev_s] + sector_t_end[next_s]))
+
+    # Periodic interpolation tables for smooth continuous per-angle lookup (zero sector seams).
+    ext_centres = np.concatenate((sector_centres - 2.0 * math.pi, sector_centres, sector_centres + 2.0 * math.pi))
+    ext_clear = np.concatenate((smooth_clear, smooth_clear, smooth_clear))
+    ext_t_end = np.concatenate((smooth_t_end, smooth_t_end, smooth_t_end))
+
+    t_geom_full_global, t_geom_fade_global, _t_w_full, _t_w_fade = sleeved_cuff_bounds(t_sleeve_end)
+    for idx in range(len(gt)):
+        t = float(gt[idx])
+        if t > t_geom_fade_global + 0.015:
+            continue
+        ar = float(gu[idx]) - cu
+        br = float(gv[idx]) - cv
+        r0 = math.hypot(ar, br)
+        if r0 < CUFF_INNER_MIN_RADIUS:
+            continue
+        ang = math.atan2(br, ar)
+        b_idx = int(((ang + math.pi) / (2.0 * math.pi)) * n_sectors) % n_sectors
+        sec_full = min(float(np.interp(ang, ext_centres, ext_t_end)) + 0.006, SLEEVE_CUFF_MAX_T)
+        sec_fade = min(sec_full + 0.025, SLEEVE_CUFF_MAX_T + 0.025)
+        t_full = max(t_geom_full_global, sec_full)
+        t_fade = max(t_geom_fade_global, sec_fade)
+        if t > t_fade:
+            continue
+        if t <= t_full:
+            geom_w = 1.0
+        else:
+            x = 1.0 - (t - t_full) / max(t_fade - t_full, 1e-6)
+            geom_w = x * x * (3.0 - 2.0 * x)
+        if geom_w <= 1e-4:
+            continue
+        clear_r = float(np.interp(ang, ext_centres, ext_clear))
+        local_slice = (s_sec == b_idx) & (np.abs(st_b - t) <= 0.045)
+        if int(np.sum(local_slice)) >= 2:
+            r_local = float(np.percentile(sr[local_slice], 15)) - float(clearance)
+            clear_r = max(min_radius, min(clear_r, r_local))
+        if r0 > clear_r:
+            shift = (clear_r - r0) * geom_w
+            if shift < -1e-6:
+                shifts[idx] = shift
+    return shifts, (cu, cv)
 
 
 def accessory_overlaps_cuff_rim(t_min: float, t_max: float, t_rim: float) -> bool:

@@ -18,10 +18,13 @@ import gpu
 from bpy.app.handlers import persistent
 from gpu_extras.batch import batch_for_shader
 
-from . import importer, session
+from . import importer, nla, session
 from .core import catalog as catalog_mod
 from .core import clipbrowse as cb
 from .core import log as log_mod
+
+
+STAGE_BG: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
 
 
 def _hex(value: str, alpha: float = 1.0) -> tuple[float, float, float, float]:
@@ -35,9 +38,16 @@ COLORS = {
     "panel": _hex("2b2b2b"),
     "header": _hex("303030"),
     "pane": _hex("232323"),
+    "stage": STAGE_BG,
     "rule": _hex("3d3d3d"),
     "hover": _hex("383838"),
     "selected": _hex("334d80"),
+    "btn": _hex("334d80"),
+    "btn-hot": _hex("40609e"),
+    "btn-sec": _hex("2e3035"),
+    "btn-sec-hot": _hex("393c42"),
+    "btn-layer": _hex("255e44"),
+    "btn-layer-hot": _hex("2e7555"),
     "field": _hex("1d1d1d"),
     "badge": _hex("ffffff", 0.06),
     "bar": _hex("5a5a5a"),
@@ -289,7 +299,7 @@ class Browser:
     def node_label(self, clip: cb.Clip) -> str:
         """'Rifle', 'Main menu', 'First-person arms': the tree label a clip sits under."""
         for node in reversed(self.tree):
-            if node.depth == 1 and node.holds(clip):
+            if node.depth == 1 and not node.key.startswith(cb.ACTION_NODE + "/") and node.holds(clip):
                 return node.label
         return cb.folder_title(clip.group)
 
@@ -457,6 +467,7 @@ def _scrollbar(p: Painter, b: Browser, lay: cb.Layout, name: str, view: cb.Rect,
 def _draw_preview(p: Painter, b: Browser, lay: cb.Layout, now: float) -> None:
     s, pane, stage = lay.scale, lay.preview, lay.stage
     p.rect(pane, COLORS["pane"], 6 * s)
+    p.rect(stage, COLORS["stage"], 4 * s)
     clip = b.shown
     pad = 14 * s
     title_y = pane.top - pad - lay.title * 0.8
@@ -540,7 +551,7 @@ def _draw_skeleton(p: Painter, preview: cb.Preview, stage: cb.Rect, s: float, se
         if parent >= 0:
             p.segment(points[parent], points[i], 3 * s, shade)
         p.circle(points[i][0], points[i][1], 3.4 * s, shade)
-        p.circle(points[i][0], points[i][1], 1.5 * s, COLORS["pane"])
+        p.circle(points[i][0], points[i][1], 1.5 * s, COLORS["stage"])
     head = preview.bones.index("head_0") if "head_0" in preview.bones else -1
     if head >= 0:
         neck = preview.parents[head]
@@ -556,16 +567,75 @@ def _ellipse(x: float, y: float, rx: float, ry: float) -> list[tuple[float, floa
     return [(px, y + (py - y) * ry / rx) for px, py in _arc(x, y, rx, 0, 360, 24)[:-1]]
 
 
+def _draw_footer_button(
+    p: Painter,
+    r: cb.Rect,
+    label: str,
+    size: float,
+    scale: float,
+    *,
+    fill,
+    hot_fill,
+    hot: bool,
+    enabled: bool,
+) -> None:
+    if r.w <= 0 or r.h <= 0:
+        return
+    bg = (hot_fill if hot else fill) if enabled else COLORS["field"]
+    p.rect(r, COLORS["rule"], 4 * scale)
+    p.rect(r.inset(max(1.0, round(scale))), bg, max(0.0, 3 * scale))
+    text_col = COLORS["text"] if enabled else COLORS["faint"]
+    fitted = p.fit(label, size, max(8.0, r.w - 10 * scale))
+    tw = p.width(fitted, size)
+    p.text(r.x + (r.w - tw) / 2, _baseline(r, size), fitted, size, text_col)
+
+
 def _draw_footer(p: Painter, b: Browser, lay: cb.Layout) -> None:
     s, f = lay.scale, lay.footer
     p.rect(cb.Rect(f.x + lay.pad, f.top - 1, f.w - 2 * lay.pad, max(1, round(s))), COLORS["rule"])
+    usable = b.shown is not None and b.shown.usable_for(b.mode)
+    msg_x = f.x + lay.pad + 4 * s
+    msg_room = max(40.0 * s, lay.load_btn.x - msg_x - 12 * s)
     if b.message:
-        p.text(f.x + lay.pad + 4 * s, _baseline(f, lay.small), p.fit(b.message, lay.small, f.w * 0.6), lay.small, COLORS["warn"])
+        p.text(msg_x, _baseline(f, lay.small), p.fit(b.message, lay.small, msg_room), lay.small, COLORS["warn"])
     else:
-        target = f"Click a clip to load it on {b.agent}" if b.agent else "Select an imported agent to load clips onto"
-        p.text(f.x + lay.pad + 4 * s, _baseline(f, lay.small), p.fit(target, lay.small, f.w * 0.5), lay.small, COLORS["dim"])
-    keys = "Up/Down and Enter   Wheel or drag the bar to scroll   Esc or right-click closes"
-    p.text(f.right - lay.pad - 4 * s - p.width(keys, lay.small), _baseline(f, lay.small), keys, lay.small, COLORS["faint"])
+        target = f"Click a clip to load on {b.agent} · Hover + footer buttons to chain or layer" if b.agent else "Select an imported agent to load clips onto"
+        p.text(msg_x, _baseline(f, lay.small), p.fit(target, lay.small, msg_room), lay.small, COLORS["dim"])
+
+    _draw_footer_button(
+        p,
+        lay.load_btn,
+        "Load Clip",
+        lay.small,
+        s,
+        fill=COLORS["btn"],
+        hot_fill=COLORS["btn-hot"],
+        hot=b.hover[0] == "load",
+        enabled=usable,
+    )
+    _draw_footer_button(
+        p,
+        lay.append_btn,
+        "Append NLA",
+        lay.small,
+        s,
+        fill=COLORS["btn-sec"],
+        hot_fill=COLORS["btn-sec-hot"],
+        hot=b.hover[0] == "append",
+        enabled=usable,
+    )
+    if b.mode == "world":
+        _draw_footer_button(
+            p,
+            lay.layer_btn,
+            "Layer Upper",
+            lay.small,
+            s,
+            fill=COLORS["btn-layer"],
+            hot_fill=COLORS["btn-layer-hot"],
+            hot=b.hover[0] == "layer",
+            enabled=usable,
+        )
 
 
 # The operator.
@@ -740,8 +810,18 @@ class CS2RIG_OT_browse_clips(bpy.types.Operator):
             return {"PASS_THROUGH"}
         lay = cb.layout(region.width, region.height, _ui_scale(context), _covered(context.area, region))
         x, y = event.mouse_x - region.x, event.mouse_y - region.y
-        target = cb.hit(lay, x, y, len(browser.tree), browser.tree_scroll, len(browser.visible), browser.list_scroll,
-                        button=browser.can_build and not browser.has_previews and browser.shown is not None)
+        target = cb.hit(
+            lay,
+            x,
+            y,
+            len(browser.tree),
+            browser.tree_scroll,
+            len(browser.visible),
+            browser.list_scroll,
+            button=browser.can_build and not browser.has_previews and browser.shown is not None,
+            footer_actions=browser.shown is not None,
+            can_layer=browser.shown is not None and browser.mode == "world",
+        )
         context.area.tag_redraw()
         return self._handle(context, event, browser, lay, target)
 
@@ -789,6 +869,12 @@ class CS2RIG_OT_browse_clips(bpy.types.Operator):
                 browser.refilter()
             elif kind == "list":
                 return self._load(context, browser, browser.visible[index])
+            elif kind == "load" and browser.shown is not None:
+                return self._load(context, browser, browser.shown)
+            elif kind == "append" and browser.shown is not None:
+                return self._append_nla(context, browser, browser.shown)
+            elif kind == "layer" and browser.shown is not None:
+                return self._layer_upper(context, browser, browser.shown)
             elif kind == "button":
                 if not bpy.ops.cs2rig.build_clip_previews.poll():
                     browser.message = "Press Refresh first, or wait for the previews being built to finish."
@@ -862,6 +948,63 @@ class CS2RIG_OT_browse_clips(bpy.types.Operator):
         except RuntimeError:
             pass  # the operator has reported why
         return {"FINISHED"}
+
+    def _append_nla(self, context, browser: Browser, clip: cb.Clip):
+        if not clip.usable_for(browser.mode):
+            reason = clip.reason_for(browser.mode)
+            browser.message = f"{clip.name} cannot be appended: {reason[:1].lower()}{reason[1:]}."
+            return {"RUNNING_MODAL"}
+        armature = importer.find_character_rig(context)
+        if armature is None:
+            browser.message = "Select an imported agent or first-person rig first."
+            return {"RUNNING_MODAL"}
+        wm = context.window_manager
+        try:
+            sess = session.get()
+            with importer.working_on(context, armature):
+                nla.append_clip(context, sess, armature, clip.path, wm.cs2rig_blend_frames)
+        except (RuntimeError, ValueError) as exc:
+            browser.message = str(exc)
+            return {"RUNNING_MODAL"}
+        wm.cs2rig_clip = clip.label
+        summary = nla.summary_text(armature)
+        browser.message = f"Appended {clip.name}" + (f" · {summary}" if summary else "")
+        return {"RUNNING_MODAL"}
+
+    def _layer_upper(self, context, browser: Browser, clip: cb.Clip):
+        if browser.mode != "world":
+            browser.message = "Upper/Lower NLA layering is for third-person agent rigs."
+            return {"RUNNING_MODAL"}
+        if not clip.usable_for(browser.mode):
+            reason = clip.reason_for(browser.mode)
+            browser.message = f"{clip.name} cannot be layered: {reason[:1].lower()}{reason[1:]}."
+            return {"RUNNING_MODAL"}
+        armature = importer.find_character_rig(context)
+        if armature is None:
+            browser.message = "Select an imported agent first."
+            return {"RUNNING_MODAL"}
+        if importer.is_viewmodel_arms(armature):
+            browser.message = "Upper/Lower NLA layering is for third-person agent rigs, not first-person arms."
+            return {"RUNNING_MODAL"}
+        wm = context.window_manager
+        try:
+            sess = session.get()
+            with importer.working_on(context, armature):
+                nla.layer_clip(
+                    context,
+                    sess,
+                    armature,
+                    clip.path,
+                    mask="upper",
+                    blend_frames=wm.cs2rig_blend_frames,
+                )
+        except (RuntimeError, ValueError) as exc:
+            browser.message = str(exc)
+            return {"RUNNING_MODAL"}
+        wm.cs2rig_clip = clip.label
+        summary = nla.layer_summary(armature)
+        browser.message = f"Layered {clip.name} (Upper)" + (f" · {summary}" if summary else "")
+        return {"RUNNING_MODAL"}
 
     def cancel(self, context):
         close_browser()

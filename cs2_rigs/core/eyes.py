@@ -32,6 +32,11 @@ DEFAULT_SATURATION = 1.0
 PUPIL_FEATHER = 0.03
 EYE_ROUGHNESS = 0.1
 MAX_GAZE_RAD = math.radians(40.0)
+EYE_YAW_MIN = -35.0
+EYE_YAW_MAX = 35.0
+EYE_PITCH_MIN = -25.0
+EYE_PITCH_MAX = 25.0
+EYE_TARGET_DISTANCE = 0.50
 LUMA_WEIGHTS = (0.2125, 0.7154, 0.0721)
 # The game's CBoneConstraintDotToMorph moves the lid morphs across 20 degrees
 # of vertical gaze (90 -> 110 degrees for look down, 90 -> 70 for look up).
@@ -307,3 +312,54 @@ def eyes_bound(bound: object, min_vertices: int = MIN_EYE_ISLAND_VERTICES) -> bo
         if count < min_vertices:
             return False
     return True
+
+
+def _safe_angle(value: object) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(out):
+        return 0.0
+    return out
+
+
+def clamp_gaze_angles(yaw_deg: float, pitch_deg: float) -> tuple[float, float]:
+    """Clamp horizontal yaw and vertical pitch degrees into natural eye range."""
+    yaw = max(EYE_YAW_MIN, min(EYE_YAW_MAX, _safe_angle(yaw_deg)))
+    pitch = max(EYE_PITCH_MIN, min(EYE_PITCH_MAX, _safe_angle(pitch_deg)))
+    return yaw, pitch
+
+
+def gaze_target_offset(
+    yaw_deg: float,
+    pitch_deg: float,
+    distance: float = EYE_TARGET_DISTANCE,
+) -> Vec3:
+    """Head-local target offset from eyeball midpoint for `(yaw_deg, pitch_deg)`.
+
+    In canonical head-local space: `-Y` is straight ahead, `+X` is agent's LEFT
+    (viewer's RIGHT when facing the agent), and `+Z` is UP. Positive yaw looks
+    toward `+X` (agent's LEFT / viewer's RIGHT); positive pitch looks UP (`+Z`).
+    """
+    yaw, pitch = clamp_gaze_angles(yaw_deg, pitch_deg)
+    dist = max(1e-4, _safe_angle(distance) or EYE_TARGET_DISTANCE)
+    y_rad = math.radians(yaw)
+    p_rad = math.radians(pitch)
+    cos_p = math.cos(p_rad)
+    return (
+        math.sin(y_rad) * cos_p * dist,
+        -math.cos(y_rad) * cos_p * dist,
+        math.sin(p_rad) * dist,
+    )
+
+
+def angles_from_direction(local_dir: Vec3) -> tuple[float, float]:
+    """Clamped `(yaw_deg, pitch_deg)` for a direction in canonical head-local space (`-Y` fwd, `+X` agent left, `+Z` up)."""
+    dx, dy, dz = _normalize(
+        (_safe_angle(local_dir[0]), _safe_angle(local_dir[1]), _safe_angle(local_dir[2])),
+        (0.0, -1.0, 0.0),
+    )
+    pitch_deg = math.degrees(math.asin(max(-1.0, min(1.0, dz))))
+    yaw_deg = 0.0 if math.hypot(dx, dy) < 1e-8 else math.degrees(math.atan2(dx, -dy))
+    return clamp_gaze_angles(yaw_deg, pitch_deg)

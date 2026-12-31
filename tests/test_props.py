@@ -488,3 +488,40 @@ def test_chicken_skins_cache_round_trips_alongside_props(tmp_path):
     assert converter.calls == 1
     assert len(props1) == 16
 
+
+# --------------------------------------------------------------------------- #
+# weapon-aware defuse clip selection
+# --------------------------------------------------------------------------- #
+DEFUSE_CLIPS = [
+    "animation/anims/world/shared/defuse/defuse_crouch_loop",
+    "animation/anims/world/shared/defuse/defuse_crouch_loop_knife",
+    "animation/anims/world/shared/defuse/defuse_crouch_loop_knife_talon",
+    "animation/anims/world/shared/defuse/defuse_crouch_loop_pistol",
+    "animation/anims/world/shared/defuse/defuse_crouch_loop_rifle",
+    "animation/anims/world/shared/defuse/defuse_loop_knife",
+    "animation/anims/world/shared/defuse/defuse_loop_knife_talon",
+    "animation/anims/world/shared/defuse/defuse_loop_pistol",
+    "animation/anims/world/shared/defuse/defuse_loop_rifle",
+]
+
+
+def test_choose_defuse_clip_matches_every_weapon_family_crouching():
+    assert pr.choose_defuse_clip(DEFUSE_CLIPS).endswith("/defuse_crouch_loop")
+    assert pr.choose_defuse_clip(DEFUSE_CLIPS, "knife_talon", "knife").endswith("/defuse_crouch_loop_knife_talon")
+    assert pr.choose_defuse_clip(DEFUSE_CLIPS, "knife_butterfly", "knife").endswith("/defuse_crouch_loop_knife")
+    assert pr.choose_defuse_clip(DEFUSE_CLIPS, "knife_karambit", "").endswith("/defuse_crouch_loop_knife")
+    assert pr.choose_defuse_clip(DEFUSE_CLIPS, "usp_silencer", "pist").endswith("/defuse_crouch_loop_pistol")
+    assert pr.choose_defuse_clip(DEFUSE_CLIPS, "taser", "other").endswith("/defuse_crouch_loop_pistol")
+    for key, kind in (("ak47", "rif"), ("mp9", "smg"), ("awp", "snip"), ("xm1014", "shot"), ("negev", "mach")):
+        assert pr.choose_defuse_clip(DEFUSE_CLIPS, key, kind).endswith("/defuse_crouch_loop_rifle")
+
+
+def test_choose_defuse_clip_standing_and_clean_fallbacks():
+    assert pr.choose_defuse_clip(DEFUSE_CLIPS, "knife_talon", "knife", standing=True).endswith("/defuse_loop_knife_talon")
+    assert pr.choose_defuse_clip(DEFUSE_CLIPS, "knife_butterfly", "knife", standing=True).endswith("/defuse_loop_knife")
+    assert pr.choose_defuse_clip(DEFUSE_CLIPS, "usp_silencer", "pist", standing=True).endswith("/defuse_loop_pistol")
+    assert pr.choose_defuse_clip(DEFUSE_CLIPS, "ak47", "rif", standing=True).endswith("/defuse_loop_rifle")
+    # Standing empty hands has no clip in CS2 -> falls back cleanly to crouching empty-hands loop.
+    assert pr.choose_defuse_clip(DEFUSE_CLIPS, "", "", standing=True).endswith("/defuse_crouch_loop")
+    assert pr.choose_defuse_clip([]) == ""
+

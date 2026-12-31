@@ -321,7 +321,7 @@ head.rotation_mode = "XYZ"
 head.rotation_euler = (0.0, math.radians(20.0), 0.0)
 context.view_layer.update()
 unlocked_move = (eye_target.matrix.translation - locked_at).length
-assert unlocked_move > 0.5, f"unlocked eye target barely moved on 20 deg head yaw: {unlocked_move:.4f} m"
+assert unlocked_move > 0.15, f"unlocked eye target barely moved on 20 deg head yaw: {unlocked_move:.4f} m"
 head.rotation_euler = (0.0, 0.0, 0.0)
 context.view_layer.update()
 assert (eye_target.matrix.translation - locked_at).length < 0.0001
@@ -390,8 +390,16 @@ assert all(
     constraint.mute
     for pose_bone in armature.pose.bones
     for constraint in pose_bone.constraints
+    if constraint.name.startswith(rig.RIG_CON) and not constraint.name.startswith(rig.RIG_CON + "EYE")
+)
+rig.set_eye_override(armature, False)
+assert all(
+    constraint.mute
+    for pose_bone in armature.pose.bones
+    for constraint in pose_bone.constraints
     if constraint.name.startswith(rig.RIG_CON)
 )
+rig.set_eye_override(armature, True)
 rig.enter_rig_mode(armature)
 
 # 11. Weapon follow switches move nothing when toggled and carry the follower.

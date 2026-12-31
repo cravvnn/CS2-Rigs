@@ -24,7 +24,7 @@ DEFAULT_LENGTH = 0.035  # metres (~3.5 cm effective charm pendulum length)
 DEFAULT_DAMPING = 0.35  # 0..1 user damping parameter
 DEFAULT_STIFFNESS = 0.15  # subtle swivel centering stiffness
 DEFAULT_MAX_TILT_DEG = 80.0
-DEFAULT_MIN_OUTWARD_X = 0.12  # ~6.9 deg (~4 mm) clearance off receiver/handguard when gravity pushes inward
+DEFAULT_MIN_OUTWARD_X = 0.16  # ~9.2 deg (~5.6 mm) clearance off curved receiver/handguard when gravity pushes inward
 DEFAULT_SECONDARY_SPLIT = 0.25  # fraction of static bend carried by joint3
 DEFAULT_SUBSTEPS = 8
 MAX_PIVOT_ACCEL = 40.0  # m/s^2 clamp to keep flicks/clip jumps numerically rock-solid
@@ -293,24 +293,42 @@ def armature_quat_to_bone_local(q_arm: Quat, bone_rot: Mat3) -> Quat:
     return quat_from_mat3(r_local)
 
 
+def _effective_outward_x(grav_arm: Vec3, min_outward_x: float) -> float:
+    """Smooth outward standoff floor when gravity pushes the charm into the weapon (`grav_arm.x < 0`).
+
+    Keeps upright vertical weapons (`grav_arm.x >= 0`) at exact `0.0` so charms
+    hang straight down without artificial standoff, while giving tilted weapons
+    (e.g. crouched AK-47 wood handguards + flat dog-tag slabs) a consistent
+    non-drooping outward plane floor across every physics substep.
+    """
+    outward = max(0.0, float(min_outward_x))
+    if outward <= 0.0 or grav_arm[0] >= -1e-6:
+        return 0.0
+    return outward * min(1.0, max(0.0, -grav_arm[0] / 0.22))
+
+
 def clamp_direction_in_armature(
     dir_arm: Vec3,
     rest_hang: Vec3 = REST_HANG_DIR,
     max_tilt_deg: float = DEFAULT_MAX_TILT_DEG,
     min_outward_x: float = DEFAULT_MIN_OUTWARD_X,
+    *,
+    hard_floor: bool = False,
 ) -> tuple[Vec3, bool]:
     """Clamp an armature-space hang vector to stay outside the weapon plane and within the tilt cone.
 
     In CS2 charm armature space, the weapon receiver lies on the ``-X`` side and
-    the swivel mounts on the ``+X`` side. Whenever ``dir_arm.x < 0``, the vector
-    is pushed out to ``min_outward_x`` so the charm rests along the receiver
-    rather than clipping inside it.
+    the swivel mounts on the ``+X`` side. When ``hard_floor`` is True, any
+    vector with ``dir_arm.x < min_outward_x`` is clamped onto ``min_outward_x``
+    (preventing dynamic droop/bounce on curved handguards); otherwise triggers
+    whenever ``dir_arm.x < 0``.
     """
     rest = vec_normalize(rest_hang, REST_HANG_DIR)
     d = vec_normalize(dir_arm, rest)
     hit_plane = False
     outward = max(0.0, float(min_outward_x))
-    if d[0] < 0.0:
+    threshold = outward if hard_floor else 0.0
+    if d[0] < threshold:
         hit_plane = True
         yz_sq = d[1] * d[1] + d[2] * d[2]
         if yz_sq < 1e-8:
@@ -331,7 +349,7 @@ def clamp_direction_in_armature(
             axis = (0.0, -1.0, 0.0)
         q_clamped = quat_from_axis_angle(axis, max_rad)
         d = vec_normalize(mat3_mul_vec(mat3_from_quat(q_clamped), rest), rest)
-        if d[0] < 0.0:
+        if d[0] < threshold:
             hit_plane = True
             yz_sq = d[1] * d[1] + d[2] * d[2]
             if yz_sq < 1e-8:
@@ -378,11 +396,13 @@ def static_gravity_hang(
     w = orthonormalize_mat3(mount_rot)
     rest = vec_normalize(params.rest_hang, REST_HANG_DIR)
     grav_arm = mat3_t_mul_vec(w, WORLD_GRAVITY_DIR)
+    eff_outward = _effective_outward_x(grav_arm, params.min_outward_x)
     target_arm, _hit = clamp_direction_in_armature(
         grav_arm,
         rest_hang=rest,
         max_tilt_deg=params.max_tilt_deg,
-        min_outward_x=params.min_outward_x,
+        min_outward_x=eff_outward,
+        hard_floor=True,
     )
     q_total = shortest_arc_quat(rest, target_arm)
     split = _clamp(float(params.secondary_split), 0.0, 0.5)
@@ -404,11 +424,13 @@ def initial_state(
     w = orthonormalize_mat3(mount_rot)
     rest = vec_normalize(params.rest_hang, REST_HANG_DIR)
     grav_arm = mat3_t_mul_vec(w, WORLD_GRAVITY_DIR)
+    eff_outward = _effective_outward_x(grav_arm, params.min_outward_x)
     target_arm, _ = clamp_direction_in_armature(
         grav_arm,
         rest_hang=rest,
         max_tilt_deg=params.max_tilt_deg,
-        min_outward_x=params.min_outward_x,
+        min_outward_x=eff_outward,
+        hard_floor=True,
     )
     dir_world = vec_normalize(mat3_mul_vec(w, target_arm), WORLD_GRAVITY_DIR)
     return PendulumState(
@@ -469,6 +491,8 @@ def step_pendulum(
 
     gravity_vec = vec_scale(WORLD_GRAVITY_DIR, max(0.0, float(params.gravity)))
     a_eff = vec_sub(gravity_vec, pivot_accel)
+    grav_arm = mat3_t_mul_vec(w, WORLD_GRAVITY_DIR)
+    eff_outward = _effective_outward_x(grav_arm, params.min_outward_x)
 
     length1 = max(0.008, float(params.length))
     length2 = max(0.006, length1 * 0.55)
@@ -507,7 +531,8 @@ def step_pendulum(
             d1_arm_raw,
             rest_hang=rest,
             max_tilt_deg=params.max_tilt_deg,
-            min_outward_x=params.min_outward_x,
+            min_outward_x=eff_outward,
+            hard_floor=True,
         )
         if hit1 or vec_dot(d1_arm_raw, d1_arm) < 1.0 - 1e-6:
             d1 = vec_normalize(mat3_mul_vec(w, d1_arm), d1)
@@ -530,7 +555,8 @@ def step_pendulum(
             d2_arm_raw,
             rest_hang=rest,
             max_tilt_deg=params.max_tilt_deg,
-            min_outward_x=params.min_outward_x,
+            min_outward_x=eff_outward,
+            hard_floor=True,
         )
         if hit2 or vec_dot(d2_arm_raw, d2_arm) < 1.0 - 1e-6:
             d2 = vec_normalize(mat3_mul_vec(w, d2_arm), d1)
@@ -541,13 +567,15 @@ def step_pendulum(
         mat3_t_mul_vec(w, d1),
         rest_hang=rest,
         max_tilt_deg=params.max_tilt_deg,
-        min_outward_x=params.min_outward_x,
+        min_outward_x=eff_outward,
+        hard_floor=True,
     )
     d2_arm, _ = clamp_direction_in_armature(
         mat3_t_mul_vec(w, d2),
         rest_hang=rest,
         max_tilt_deg=params.max_tilt_deg,
-        min_outward_x=params.min_outward_x,
+        min_outward_x=eff_outward,
+        hard_floor=True,
     )
     q2, q3 = _dirs_to_quats(d1_arm, d2_arm, rest, bone2_rot, bone3_rot, params.secondary_split)
     new_state = PendulumState(

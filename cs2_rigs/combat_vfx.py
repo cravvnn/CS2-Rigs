@@ -7,6 +7,7 @@ Cycles + Blender 5.3 EEVEE shaders, keyframes, and zero-orphan teardown.
 
 from __future__ import annotations
 
+from dataclasses import replace as dc_replace
 import math
 import random
 import uuid
@@ -25,10 +26,12 @@ VFX_ROLE = vfx_core.VFX_ROLE
 VFX_STATE_PROP = vfx_core.VFX_STATE_PROP
 VFX_PART_PROP = vfx_core.VFX_PART_PROP
 VFX_OWNER_PROP = vfx_core.VFX_OWNER_PROP
+VFX_RECOIL_PROP = "cs2rig_vfx_recoil"
+VFX_RECOIL_ACTION_PROP = "cs2rig_vfx_recoil_action"
 MODE_FREEZE = vfx_core.MODE_FREEZE
 MODE_BURST = vfx_core.MODE_BURST
 
-_MAX_BURST_SHELLS = 20
+_MAX_BURST_SHELLS = vfx_core.MAX_RPM_BURST_SHOTS
 _EMISSION_NODE_NAME = "VFX_EMISSION"
 _EMISSION_BASE_NODE_NAME = "VFX_EMISSION_BASE"
 _OPACITY_NODE_NAME = "VFX_OPACITY"
@@ -133,6 +136,13 @@ def _owner(root: bpy.types.Object) -> str:
                 if other_vfx:
                     for child in other_vfx:
                         child[VFX_OWNER_PROP] = fresh
+                    if other.get(VFX_RECOIL_PROP) == old:
+                        other[VFX_RECOIL_PROP] = fresh
+                    o_act = other.animation_data.action if other.animation_data is not None else None
+                    k_act = keeper.animation_data.action if keeper.animation_data is not None else None
+                    if o_act is not None and o_act is not k_act and o_act.get(VFX_RECOIL_ACTION_PROP) == old:
+                        o_act[VFX_RECOIL_ACTION_PROP] = fresh
+                        o_act[VFX_OWNER_PROP] = fresh
                     # Move separated duplicate's VFX children into a dedicated collection so removing the original never unlinks them.
                     dup_col = bpy.data.collections.new(_unique_name(f"{other.name} Combat FX", bpy.data.collections))
                     dup_col[VFX_OWNER_PROP] = fresh
@@ -145,9 +155,20 @@ def _owner(root: bpy.types.Object) -> str:
                                 old_c.objects.unlink(child)
                         if child.name not in dup_col.objects:
                             dup_col.objects.link(child)
-                elif VFX_STATE_PROP in other.keys():
-                    # Duplicate without its own FX objects should not falsely claim the original's FX.
-                    del other[VFX_STATE_PROP]
+                else:
+                    if VFX_STATE_PROP in other.keys():
+                        # Duplicate without its own FX objects should not falsely claim the original's FX.
+                        del other[VFX_STATE_PROP]
+                    k_act = keeper.animation_data.action if keeper.animation_data is not None else None
+                    o_act = other.animation_data.action if other.animation_data is not None else None
+                    if o_act is not None and o_act is k_act:
+                        # Linked duplicate shares keeper's action: only clear local prop/deltas on `other`.
+                        if other.get(VFX_RECOIL_PROP) == old:
+                            del other[VFX_RECOIL_PROP]
+                        other.delta_location = Vector((0.0, 0.0, 0.0))
+                        other.delta_rotation_euler = Euler((0.0, 0.0, 0.0), "XYZ")
+                    else:
+                        _clear_recoil_kick(other, old)
             return str(root.get(targets.INSTANCE_PROP, ""))
 
     new = importer.instance_id(root)
@@ -200,6 +221,35 @@ def _iter_action_fcurves(action: bpy.types.Action | None):
         return
     for fc in getattr(action, "fcurves", ()):
         yield fc
+
+
+def _remove_action_fcurves(action: bpy.types.Action | None, data_paths: set[str]) -> int:
+    """Remove FCurves matching `data_paths` from `action` (Blender 5.3 layered + legacy). Returns remaining count."""
+    if action is None:
+        return 0
+    remaining = 0
+    layers = getattr(action, "layers", None)
+    if layers:
+        for layer in layers:
+            for strip in getattr(layer, "strips", ()):
+                for bag in getattr(strip, "channelbags", ()):
+                    fcs = getattr(bag, "fcurves", None)
+                    if fcs is None:
+                        continue
+                    for fc in [c for c in fcs if c.data_path in data_paths]:
+                        fcs.remove(fc)
+                    remaining += len(fcs)
+        return remaining
+    fcs = getattr(action, "fcurves", None)
+    if fcs is not None:
+        for fc in [c for c in fcs if c.data_path in data_paths]:
+            fcs.remove(fc)
+        remaining += len(fcs)
+    return remaining
+
+
+def _ev_frame(ev) -> float:
+    return float(getattr(ev, "frame", getattr(ev, "fire_frame", 1.0)))
 
 
 def _set_constant_interpolation(id_block, data_paths: set[str]) -> None:
@@ -1397,7 +1447,7 @@ def _spawn_burst_shells(
             if resolved is None:
                 continue
             pt, attach_mat = resolved
-            start_frame = int(round(ev.fire_frame))
+            start_frame = int(round(_ev_frame(ev)))
             # Evaluate the weapon's live pose/world matrix at this exact shot frame so moving rigs never drift.
             context.scene.frame_set(start_frame)
             world_mat = _live_socket_world_matrix(root, pt.parent_bone, attach_mat)
@@ -1462,7 +1512,7 @@ def _spawn_burst_shells(
 def _keyframe_burst_muzzle(
     obj: bpy.types.Object,
     materials: list[bpy.types.Material],
-    events: list[vfx_core.ShotEvent],
+    events: list,
     fps: float,
     owner: str,
 ) -> None:
@@ -1470,8 +1520,8 @@ def _keyframe_burst_muzzle(
     if not events:
         return
     dur_frames = max(2, int(math.ceil(0.065 * fps)) + 1)
-    first_f = int(math.floor(events[0].fire_frame))
-    last_f = int(math.ceil(events[-1].fire_frame)) + dur_frames + 1
+    first_f = int(math.floor(_ev_frame(events[0])))
+    last_f = int(math.ceil(_ev_frame(events[-1]))) + dur_frames + 1
 
     base_strengths = []
     for mat in materials:
@@ -1480,7 +1530,7 @@ def _keyframe_burst_muzzle(
 
     prev_vis = None
     for frame in range(first_f - 1, last_f + 1):
-        env = max(vfx_core.flash_envelope((frame - ev.fire_frame) / fps) for ev in events)
+        env = max(vfx_core.flash_envelope((frame - _ev_frame(ev)) / fps) for ev in events)
         vis = env > 1e-4
         if vis != prev_vis or frame in (first_f - 1, last_f):
             obj.hide_viewport = not vis
@@ -1502,7 +1552,7 @@ def _keyframe_burst_muzzle(
 
 def _keyframe_burst_light(
     light_obj: bpy.types.Object,
-    events: list[vfx_core.ShotEvent],
+    events: list,
     base_power: float,
     fps: float,
     owner: str,
@@ -1510,11 +1560,11 @@ def _keyframe_burst_light(
     if not events or light_obj.data is None:
         return
     dur_frames = max(3, int(math.ceil(0.085 * fps)) + 1)
-    first_f = int(math.floor(events[0].fire_frame))
-    last_f = int(math.ceil(events[-1].fire_frame)) + dur_frames + 1
+    first_f = int(math.floor(_ev_frame(events[0])))
+    last_f = int(math.ceil(_ev_frame(events[-1]))) + dur_frames + 1
 
     for frame in range(first_f - 1, last_f + 1):
-        env = max(vfx_core.light_envelope((frame - ev.fire_frame) / fps) for ev in events)
+        env = max(vfx_core.light_envelope((frame - _ev_frame(ev)) / fps) for ev in events)
         light_obj.data.energy = max(0.0, base_power * env)
         light_obj.data.keyframe_insert("energy", frame=frame)
 
@@ -1524,15 +1574,16 @@ def _keyframe_burst_light(
 def _keyframe_burst_smoke(
     smoke_obj: bpy.types.Object,
     materials: list[bpy.types.Material],
-    events: list[vfx_core.ShotEvent],
+    events: list,
     fps: float,
     owner: str,
 ) -> None:
     if not events:
         return
-    dur_frames = max(6, int(math.ceil(0.60 * fps)) + 2)
-    first_f = int(math.floor(events[0].fire_frame))
-    last_f = int(math.ceil(events[-1].fire_frame)) + dur_frames + 1
+    smoke_dur = 0.78 if len(events) > 3 else 0.60
+    dur_frames = max(6, int(math.ceil(smoke_dur * fps)) + 2)
+    first_f = int(math.floor(_ev_frame(events[0])))
+    last_f = int(math.ceil(_ev_frame(events[-1]))) + dur_frames + 1
 
     base_ops = []
     for mat in materials:
@@ -1557,10 +1608,22 @@ def _keyframe_burst_smoke(
     step = 2 if (last_f - first_f) > 40 else 1
     sample_frames = sorted(set(range(first_f - 1, last_f + 1, step)) | {first_f - 1, first_f, last_f})
     for frame in sample_frames:
-        env = max(vfx_core.smoke_envelope((frame - ev.fire_frame) / fps) for ev in events)
+        # Progressive barrel smoke buildup across sustained full-auto fire, clamped for clean translucency.
+        peak_env = 0.0
+        accum_env = 0.0
+        for ev in events:
+            age_s = (frame - _ev_frame(ev)) / fps
+            if age_s < 0.0:
+                continue
+            e = vfx_core.smoke_envelope(age_s, duration_s=smoke_dur)
+            if e > peak_env:
+                peak_env = e
+            if e > 0.0:
+                accum_env += e * 0.42
+        env = min(1.85, max(peak_env, accum_env))
         for mat, op_node, base_o in base_ops:
             if op_node is not None:
-                op_node.outputs[0].default_value = base_o * env
+                op_node.outputs[0].default_value = min(0.95, base_o * env)
                 op_node.outputs[0].keyframe_insert("default_value", frame=frame)
 
     for mat, _op, _base_o in base_ops:
@@ -1570,13 +1633,13 @@ def _keyframe_burst_smoke(
 
 def _keyframe_burst_tracer(
     tracer_obj: bpy.types.Object,
-    ev: vfx_core.ShotEvent,
+    ev,
     eff: vfx_core.WeaponVfxProfile,
     fps: float,
     owner: str,
 ) -> None:
     """Animate one tracer flying along -Y for `ev`, visible only during its flight."""
-    start_f = int(round(ev.fire_frame))
+    start_f = int(round(_ev_frame(ev)))
     flight_frames = max(3, int(round(0.10 * fps)))
     end_f = start_f + flight_frames
 
@@ -1604,6 +1667,66 @@ def _keyframe_burst_tracer(
     _tag_action(tracer_obj, owner)
 
 
+def _keyframe_burst_recoil(
+    root: bpy.types.Object,
+    events: list[vfx_core.RpmShotEvent],
+    eff: vfx_core.WeaponVfxProfile,
+    fps: float,
+    owner: str,
+) -> None:
+    """Keyframe procedural recoil kickback & muzzle climb on `root`'s delta transforms.
+
+    Uses `delta_location` and `delta_rotation_euler` so user transforms and bone clips
+    are never disturbed, working identically on standalone and held weapons.
+    """
+    samples = vfx_core.recoil_curve_samples(events, cycle_time=eff.cycle_time, fps=fps)
+    if not samples:
+        return
+    had_action = root.animation_data is not None and root.animation_data.action is not None
+    for frame, pitch_rad, yaw_rad, kick_y_m in samples:
+        root.delta_location = Vector((0.0, kick_y_m, 0.0))
+        root.delta_rotation_euler = Euler((-pitch_rad, 0.0, yaw_rad), "XYZ")
+        root.keyframe_insert("delta_location", frame=frame)
+        root.keyframe_insert("delta_rotation_euler", frame=frame)
+
+    root[VFX_RECOIL_PROP] = owner
+    if not had_action and root.animation_data is not None and root.animation_data.action is not None:
+        root.animation_data.action[VFX_RECOIL_ACTION_PROP] = owner
+        root.animation_data.action[VFX_OWNER_PROP] = owner
+
+
+def _clear_recoil_kick(root: bpy.types.Object, owner: str) -> bool:
+    """Strip procedural recoil delta F-curves/action from `root` and zero its deltas cleanly."""
+    had_recoil = VFX_RECOIL_PROP in root.keys()
+    anim = root.animation_data
+    act = anim.action if anim is not None else None
+    if act is not None:
+        is_own_recoil_act = act.get(VFX_RECOIL_ACTION_PROP) == owner
+        if is_own_recoil_act:
+            had_recoil = True
+            anim.action = None
+            try:
+                if act.users == 0:
+                    bpy.data.actions.remove(act)
+            except ReferenceError:
+                pass
+        elif root.get(VFX_RECOIL_PROP) == owner and act.users == 1:
+            remaining = _remove_action_fcurves(act, {"delta_location", "delta_rotation_euler"})
+            if remaining == 0:
+                anim.action = None
+                try:
+                    if act.users == 0:
+                        bpy.data.actions.remove(act)
+                except ReferenceError:
+                    pass
+    if had_recoil:
+        root.delta_location = Vector((0.0, 0.0, 0.0))
+        root.delta_rotation_euler = Euler((0.0, 0.0, 0.0), "XYZ")
+        if VFX_RECOIL_PROP in root.keys():
+            del root[VFX_RECOIL_PROP]
+    return had_recoil
+
+
 # ---------------------------------------------------------------------------
 # Public Runtime API: apply_fx, remove_fx, sync_fire_frame
 # ---------------------------------------------------------------------------
@@ -1620,7 +1743,8 @@ def remove_fx(target: bpy.types.Object | None) -> bool:
     collections = {col for col in bpy.data.collections if col.get(VFX_OWNER_PROP) == owner}
     collections.update(col for obj in objects for col in obj.users_collection if col.get(VFX_OWNER_PROP) == owner)
 
-    had_anything = bool(objects or collections or VFX_STATE_PROP in root.keys())
+    had_recoil = _clear_recoil_kick(root, owner)
+    had_anything = bool(objects or collections or had_recoil or VFX_STATE_PROP in root.keys())
 
     # Collect directly referenced datablocks before deleting objects so duplicated Shift+D
     # datablocks (whose VFX_OWNER_PROP may still point at the original owner) also clean up with 0 leaks.
@@ -1714,6 +1838,9 @@ def remove_fx(target: bpy.types.Object | None) -> bool:
     return had_anything
 
 
+remove = remove_fx
+
+
 def _can_fast_update(
     old_state: vfx_core.VfxState | None,
     new_state: vfx_core.VfxState,
@@ -1734,6 +1861,9 @@ def _can_fast_update(
         or old_state.smoke_on != new_state.smoke_on
         or old_state.fire_frame != new_state.fire_frame
         or old_state.burst_count != new_state.burst_count
+        or old_state.fire_mode != new_state.fire_mode
+        or old_state.recoil_kick != new_state.recoil_kick
+        or old_state.tracer_every != new_state.tracer_every
         or old_state.seed != new_state.seed
         or abs(old_state.floor_z - new_state.floor_z) > 1e-6
     ):
@@ -1952,15 +2082,20 @@ def apply_fx(
         _spawn_freeze_shells(context, sess, col, root, profile, eff, state, owner)
 
     else:
-        # Animated Burst mode.
+        # Animated Burst mode (RPM-Synced Full-Auto / Burst Firing Engine).
         burst_n = max(1, min(_MAX_BURST_SHELLS, int(state.burst_count)))
-        events = vfx_core.shot_schedule(
-            state.fire_frame,
-            burst_n,
-            eff.cycle_time,
-            fps,
-            dual_wield=profile.dual_wield,
+        events = vfx_core.build_rpm_burst_plan(
+            eff,
+            start_frame=float(state.fire_frame),
+            fps=fps,
+            fire_mode=state.fire_mode,
+            shots=burst_n,
+            tracer_every=state.tracer_every,
+            seed=state.seed,
         )
+        if state.recoil_kick:
+            _keyframe_burst_recoil(root, events, eff, fps, owner)
+
         barrels_used = sorted({ev.barrel for ev in events})
         for barrel in barrels_used:
             barrel_events = [ev for ev in events if ev.barrel == barrel]
@@ -2020,6 +2155,8 @@ def apply_fx(
 
             if state.tracer_on:
                 for ev in barrel_events:
+                    if not ev.has_tracer:
+                        continue
                     t_tail = 0.05
                     t_head = t_tail + eff.tracer_length
                     tracer_obj, _tmats = _build_tracer_object(
@@ -2041,9 +2178,80 @@ def apply_fx(
                     _keyframe_burst_tracer(tracer_obj, ev, eff, fps, owner)
 
         _spawn_burst_shells(context, sess, col, root, profile, eff, state, events, fps, owner)
+        # Re-evaluate active playhead so recoil deltas and FX visibility match current frame.
+        context.scene.frame_set(context.scene.frame_current, subframe=context.scene.frame_subframe)
 
     vfx_pool.sync_vfx_asset_library(sess)
     root[VFX_STATE_PROP] = persisted.to_json()
+    return persisted
+
+
+def apply_rpm_burst(
+    context: bpy.types.Context,
+    sess: Session,
+    root: bpy.types.Object,
+    *,
+    fire_mode: str = vfx_core.FIRE_MODE_FULL_AUTO,
+    shots: int | None = 10,
+    start_frame: int | None = None,
+    recoil_kick: bool = True,
+    tracer_every: int = 0,
+    extend_scene: bool = True,
+    floor_z: float | None = None,
+    intensity: float | None = None,
+    scale: float | None = None,
+    seed: int | None = None,
+) -> vfx_core.VfxState:
+    """Apply an RPM-synced burst or full-auto spray starting at `start_frame` (default current frame)."""
+    weapon_root = importer.weapon_root(root)
+    if weapon_root is None:
+        raise RuntimeError("Select a held or standalone weapon first.")
+    if importer.is_holstered_weapon(weapon_root):
+        raise RuntimeError("Combat VFX is only available on held or standalone firearms (not holstered weapons).")
+
+    wkey = importer.weapon_key(weapon_root)
+    if not is_firearm(wkey):
+        raise RuntimeError(f"Combat VFX is only available for firearms and Zeus x27 (not '{wkey}').")
+
+    profile = sess.vfx_profile(wkey)
+    fire_frame = max(1, int(start_frame)) if start_frame is not None else max(1, int(context.scene.frame_current))
+    burst_n = vfx_core.default_shots_for_mode(fire_mode) if shots is None else int(shots)
+    burst_n = max(1, min(_MAX_BURST_SHELLS, burst_n))
+
+    existing = fx_state(weapon_root)
+    base = existing if existing is not None else vfx_core.default_state(profile, fire_frame=fire_frame, preset="burst")
+    state = dc_replace(
+        base,
+        weapon_key=wkey,
+        mode=MODE_BURST,
+        fire_frame=fire_frame,
+        burst_count=burst_n,
+        fire_mode=fire_mode,
+        recoil_kick=bool(recoil_kick),
+        tracer_every=max(0, min(_MAX_BURST_SHELLS, int(tracer_every))),
+        floor_z=float(floor_z) if floor_z is not None else base.floor_z,
+        intensity=float(intensity) if intensity is not None else base.intensity,
+        scale=float(scale) if scale is not None else base.scale,
+        seed=int(seed) if seed is not None else base.seed,
+    )
+    persisted = apply_fx(context, sess, weapon_root, state)
+
+    if extend_scene:
+        fps = _scene_fps(context.scene)
+        plan = vfx_core.build_rpm_burst_plan(
+            profile,
+            start_frame=float(fire_frame),
+            fps=fps,
+            fire_mode=fire_mode,
+            shots=burst_n,
+            tracer_every=persisted.tracer_every,
+            seed=persisted.seed,
+        )
+        if plan:
+            tail_frames = max(15, int(math.ceil(0.85 * fps)))
+            needed_end = int(math.ceil(plan[-1].frame)) + tail_frames
+            if context.scene.frame_end < needed_end:
+                context.scene.frame_end = needed_end
     return persisted
 
 

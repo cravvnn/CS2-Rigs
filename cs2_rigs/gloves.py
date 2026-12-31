@@ -654,33 +654,25 @@ def _fit_sleeved_cuff(
     if t_sleeve_end <= t_rim + 0.015:
         return False
 
-    band_pts = [p for p in outer_pts if (t_rim - 0.03) <= p[0] <= (t_sleeve_end + 0.02)]
+    band_pts = [p for p in outer_pts if (t_rim - 0.03) <= p[0] <= (t_sleeve_end + 0.025)]
     if len(band_pts) < 6:
         band_pts = outer_pts
 
-    cu = float(np.median([p[1] for p in band_pts]))
-    cv = float(np.median([p[2] for p in band_pts]))
-    n_bins = 16
-    bin_r: list[list[float]] = [[] for _ in range(n_bins)]
-    all_r: list[float] = []
-    for _t, a, b, _w in band_pts:
-        ar, br = a - cu, b - cv
-        r = math.hypot(ar, br)
-        if r < 0.020:
-            continue
-        all_r.append(r)
-        ang = math.atan2(br, ar)
-        b_idx = int(((ang + math.pi) / (2.0 * math.pi)) * n_bins) % n_bins
-        bin_r[b_idx].append(r)
-    if not all_r:
-        return False
-    fallback_r = float(np.percentile(all_r, 25))
-    sector_clear = []
-    for vals in bin_r:
-        p25 = float(np.percentile(vals, 25)) if vals else fallback_r
-        sector_clear.append(max(0.020, min(p25 - 0.004, p25 * 0.90)))
+    st_arr = np.fromiter((p[0] for p in band_pts), dtype=np.float64, count=len(band_pts))
+    su_arr = np.fromiter((p[1] for p in band_pts), dtype=np.float64, count=len(band_pts))
+    sv_arr = np.fromiter((p[2] for p in band_pts), dtype=np.float64, count=len(band_pts))
+    shifts, (cu, cv) = gloves_mod.sleeved_cuff_shifts(
+        t_g[g_indices],
+        a_g[g_indices],
+        b_g[g_indices],
+        st_arr,
+        su_arr,
+        sv_arr,
+        t_rim,
+        t_sleeve_end,
+    )
 
-    t_geom_full, t_geom_fade, t_w_full, t_w_fade = gloves_mod.sleeved_cuff_bounds(t_sleeve_end)
+    _t_geom_full, t_geom_fade, t_w_full, t_w_fade = gloves_mod.sleeved_cuff_bounds(t_sleeve_end)
     groups: dict[str, bpy.types.VertexGroup] = {}
     rigid = rigid_t or {}
 
@@ -703,28 +695,22 @@ def _fit_sleeved_cuff(
         return cached
 
     modified = False
-    for raw_index in g_indices:
+    for local_pos, raw_index in enumerate(g_indices):
         index = int(raw_index)
         t = float(t_g[index])
         t_w = rigid.get(index, t)
-        if t > t_geom_fade and t_w > t_w_fade:
+        shift = float(shifts[local_pos])
+        if shift >= -1e-6 and t_w > t_w_fade:
             continue
         vertex = mesh.vertices[index]
-        geom_w = _smooth_weight(t, t_geom_full, t_geom_fade)
-        if geom_w > 1e-4:
+        if shift < -1e-6:
             a_rel = float(a_g[index]) - cu
             b_rel = float(b_g[index]) - cv
             r0 = math.hypot(a_rel, b_rel)
             if r0 >= gloves_mod.CUFF_INNER_MIN_RADIUS:
-                b_idx = int(((math.atan2(b_rel, a_rel) + math.pi) / (2.0 * math.pi)) * n_bins) % n_bins
-                clear_r = sector_clear[b_idx]
-                if r0 > clear_r:
-                    r_new = r0 + (clear_r - r0) * geom_w
-                    shift = r_new - r0
-                    if shift < -1e-6:
-                        rad_dir = (u_np * a_rel + v_np * b_rel) / r0
-                        vertex.co = arm_to_glove @ Vector(glove_coords[index] + rad_dir * shift)
-                        modified = True
+                rad_dir = (u_np * a_rel + v_np * b_rel) / r0
+                vertex.co = arm_to_glove @ Vector(glove_coords[index] + rad_dir * shift)
+                modified = True
 
         w_blend = _smooth_weight(t_w, t_w_full, t_w_fade)
         if w_blend > 1e-4:
@@ -911,7 +897,8 @@ def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dic
                     for idx, tv, av, bv in zip(arm_widx, t_all[arm_widx], a_all[arm_widx], b_all[arm_widx]):
                         arm_points.append((float(tv), float(av), float(bv), _vertex_weights(obj, int(idx))))
 
-        # Pass 2: separate disconnected interior wrist-cap/hem rings from true watches/bracelets.
+        # Pass 2: separate disconnected interior wrist-cap/hem rings from true watches/bracelets,
+        # and include tight separate shirt-cuff rings (e.g. Number K / Getaway Sally) in sleeve_points.
         for (
             t_min_isl,
             t_max_isl,
@@ -924,7 +911,10 @@ def _fit_glove_cuffs(armature: bpy.types.Object, glove: bpy.types.Object) -> dic
             a_w,
             b_w,
         ) in accessory_candidates:
-            if gloves_mod.is_interior_wrist_cap(
+            if has_sleeve and t_max_isl >= 1.02 and len(wrist_radii) > 0 and float(np.median(wrist_radii)) >= 0.032:
+                for idx, tv, av, bv in zip(arm_widx, t_w, a_w, b_w):
+                    sleeve_points.append((float(tv), float(av), float(bv), _vertex_weights(obj, int(idx))))
+            elif gloves_mod.is_interior_wrist_cap(
                 t_min_isl,
                 wrist_radii,
                 t_rim,

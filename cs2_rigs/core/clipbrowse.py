@@ -17,6 +17,17 @@ from .catalog import CLIP_PREFIX
 WORLD_FAMILIES = ("rifle", "knife", "pistol", "shared", "equipment", "grenade")
 VIEWMODEL_FAMILIES = vm_mod.VIEWMODEL_FAMILIES
 MENU_GROUP = "ui_anims"
+ACTION_NODE = "action"
+ACTION_CATEGORIES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("action/locomotion", "Locomotion", ("run", "walk", "sprint", "crouch", "move", "ladder", "strafe")),
+    ("action/jump", "Jump & In-Air", ("jump", "fall", "land", "air")),
+    ("action/combat", "Combat & Firing", ("shoot", "fire", "reload", "draw", "deploy", "inspect", "throw", "attack", "swing", "stab")),
+    ("action/flinch", "Flinch & Hit", ("flinch", "hit", "death", "die")),
+    ("action/defuse", "Defuse & Plant", ("defuse", "plant")),
+)
+_ACTION_KEYWORDS: dict[str, tuple[str, ...]] = {
+    key.split("/", 1)[1]: keywords for key, _label, keywords in ACTION_CATEGORIES
+}
 # Top folders whose clips target another skeleton, with the reason shown for them.
 NOT_FOR_AGENTS = {
     "viewmodel": ("First-person arms", "Made for the first-person arms, not an agent"),
@@ -118,6 +129,25 @@ class Clip:
         return NOT_FOR_VIEWMODEL.get(self.group, ("", OTHER_VIEWMODEL_REASON))[1]
 
 
+def clip_matches_action(clip: Clip, action_key: str) -> bool:
+    """True when a third-person world clip belongs to the given tactical action category."""
+    if clip.group != "world":
+        return False
+    raw = (action_key or "").strip().lower()
+    if not raw:
+        return False
+    if raw == ACTION_NODE:
+        return any(clip_matches_action(clip, key) for key, _label, _kws in ACTION_CATEGORIES)
+    key = raw[len(ACTION_NODE) + 1:] if raw.startswith(ACTION_NODE + "/") else raw
+    keywords = _ACTION_KEYWORDS.get(key)
+    if not keywords:
+        return False
+    name = clip.name.lower()
+    if key == "defuse":
+        return "defuse" in name or ("plant" in name and "planted" not in name)
+    return any(word in name for word in keywords)
+
+
 @dataclass(frozen=True)
 class TreeNode:
     key: str
@@ -137,6 +167,8 @@ class TreeNode:
         if self.key == "other":
             return _is_other(clip, self.mode)
         if self.mode == "world":
+            if self.key == ACTION_NODE or self.key.startswith(ACTION_NODE + "/"):
+                return clip_matches_action(clip, self.key)
             if self.key == MENU_GROUP:
                 return clip.group == MENU_GROUP or _is_agent_chicken_clip(clip)
             if self.key == "chicken_agent":
@@ -188,6 +220,14 @@ def build_tree(clips: list[Clip], mode: str = "world") -> list[TreeNode]:
         families = [f for f in WORLD_FAMILIES if f"world/{f}" in categories]
         families += sorted(c.split("/")[1] for c in categories if c.startswith("world/") and c.split("/")[1] not in WORLD_FAMILIES)
         nodes += [TreeNode(f"world/{family}", folder_title(family), 1) for family in families]
+        action_children = [
+            TreeNode(key, label, 1)
+            for key, label, _keywords in ACTION_CATEGORIES
+            if any(clip_matches_action(clip, key) for clip in clips)
+        ]
+        if action_children:
+            nodes.append(TreeNode(ACTION_NODE, "Actions", 0))
+            nodes += action_children
     has_chicken_agent = any(_is_agent_chicken_clip(clip) for clip in clips)
     if MENU_GROUP in groups or has_chicken_agent:
         nodes.append(TreeNode(MENU_GROUP, "Menu poses", 0))
@@ -404,6 +444,9 @@ class Layout:
     stage: Rect  # where the skeleton is drawn inside the preview
     button: Rect  # Build Clip Previews, inside the preview
     footer: Rect
+    load_btn: Rect  # Load Clip button in the footer
+    append_btn: Rect  # Append NLA button in the footer
+    layer_btn: Rect  # Layer Upper button in the footer (world mode)
     row: float  # height of a list or tree row
     pad: float
     text: float  # font sizes in pixels
@@ -428,7 +471,7 @@ def layout(width: float, height: float, scale: float, covered: tuple[float, floa
     panel_h = max(0, min(room_h - 2 * margin, round(660 * s)))
     panel = Rect(round(left + (room_w - panel_w) / 2), round(bottom + (room_h - panel_h) / 2), panel_w, panel_h)
     header_h = round(34 * s)
-    footer_h = round(26 * s)
+    footer_h = round(38 * s)
     header = Rect(panel.x, panel.top - header_h, panel.w, header_h)
     footer = Rect(panel.x, panel.y, panel.w, footer_h)
     close = Rect(header.right - header_h, header.y, header_h, header_h)
@@ -448,6 +491,25 @@ def layout(width: float, height: float, scale: float, covered: tuple[float, floa
     stage = Rect(preview.x + pad, preview.y + foot, preview.w - 2 * pad, max(0, preview.h - head - foot))
     button_w = min(stage.w, round(190 * s))
     button = Rect(stage.x + (stage.w - button_w) / 2, stage.y + stage.h / 2 - round(40 * s), button_w, round(26 * s))
+
+    # Footer action buttons right-aligned inside the footer, scaled cleanly on narrow panels.
+    btn_gap = round(6 * s)
+    btn_h = min(round(24 * s), max(14.0, footer.h - round(10 * s)))
+    btn_y = footer.y + round((footer.h - btn_h) / 2)
+    want_load, want_append, want_layer = round(92 * s), round(104 * s), round(104 * s)
+    avail_btns = max(0.0, footer.w - 2 * pad - 2 * btn_gap)
+    want_total = want_load + want_append + want_layer
+    ratio = min(1.0, avail_btns / want_total) if want_total > 0 else 1.0
+    load_w = round(want_load * ratio)
+    append_w = round(want_append * ratio)
+    layer_w = round(want_layer * ratio)
+    layer_x = footer.right - pad - layer_w
+    append_x = layer_x - btn_gap - append_w
+    load_x = append_x - btn_gap - load_w
+    load_btn = Rect(load_x, btn_y, load_w, btn_h)
+    append_btn = Rect(append_x, btn_y, append_w, btn_h)
+    layer_btn = Rect(layer_x, btn_y, layer_w, btn_h)
+
     return Layout(
         scale=s,
         panel=panel,
@@ -460,6 +522,9 @@ def layout(width: float, height: float, scale: float, covered: tuple[float, floa
         stage=stage,
         button=button,
         footer=footer,
+        load_btn=load_btn,
+        append_btn=append_btn,
+        layer_btn=layer_btn,
         row=round(22 * s),
         pad=pad,
         text=round(12 * s),
@@ -519,9 +584,19 @@ def scroll_to_show(scroll: float, index: int, row: float, view: Rect) -> float:
     return scroll
 
 
-def hit(lay: Layout, px: float, py: float, tree_rows: int, tree_scroll: float, list_rows: int, list_scroll: float,
-        button: bool = False) -> tuple[str, int]:
-    """What is under the mouse: ('tree', row), ('list', row), ('tree-bar'|'list-bar'|'close'|'search'|'button'|'panel'|'outside', -1)."""
+def hit(
+    lay: Layout,
+    px: float,
+    py: float,
+    tree_rows: int,
+    tree_scroll: float,
+    list_rows: int,
+    list_scroll: float,
+    button: bool = False,
+    footer_actions: bool = True,
+    can_layer: bool = True,
+) -> tuple[str, int]:
+    """What is under the mouse: ('tree', row), ('list', row), ('tree-bar'|'list-bar'|'close'|'search'|'button'|'load'|'append'|'layer'|'panel'|'outside', -1)."""
     if not lay.panel.contains(px, py):
         return ("outside", -1)
     if lay.close.contains(px, py):
@@ -539,6 +614,13 @@ def hit(lay: Layout, px: float, py: float, tree_rows: int, tree_scroll: float, l
         return ("list", index) if index >= 0 else ("panel", -1)
     if button and lay.button.contains(px, py):
         return ("button", -1)
+    if footer_actions:
+        if lay.load_btn.contains(px, py):
+            return ("load", -1)
+        if lay.append_btn.contains(px, py):
+            return ("append", -1)
+        if can_layer and lay.layer_btn.contains(px, py):
+            return ("layer", -1)
     return ("panel", -1)
 
 

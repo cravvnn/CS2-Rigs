@@ -621,30 +621,60 @@ def test_cuff_profile_fit_expands_smoothly_for_muscular_bare_wrist_with_cap():
     # Muscular bare wrist (4.1 x 3.5 cm, like Crasswater) inside a 3.5 cm rest cuff.
     arm = ellipse_points(24, 0.041, 0.035, 0.91)
     cuff = ellipse_points(24, 0.035, 0.035, 0.91)
-    fit = gloves.cuff_profile_fit(arm, cuff, clearance=0.0025)
+    fit = gloves.cuff_profile_fit(arm, cuff, clearance=gloves.CUFF_CLEARANCE)
     assert fit is not None
-    # Wide axis expands smoothly over the muscular wrist, capped at MAX_CUFF_STRETCH (1.18).
-    assert 1.10 < fit.scale_at(0.0) <= gloves.MAX_CUFF_STRETCH + 1e-9
-    assert fit.delta_at(0.0) > 0.005
+    # Wide axis expands snugly without bloating past MAX_CUFF_STRETCH (1.05).
+    assert 1.0 < fit.scale_at(0.0) <= gloves.MAX_CUFF_STRETCH + 1e-9
+    assert gloves.MAX_CUFF_SCALE <= 1.06 and gloves.MAX_CUFF_STRETCH <= 1.06
+    assert gloves.CUFF_CLEARANCE <= 0.0015
     # Even a very thick bare wrist (4.35 cm, just under BARE_WRIST_MAX_RADIUS) never balloons past cap.
     very_thick = ellipse_points(24, 0.0435, 0.043, 0.91)
     tiny_cuff = ellipse_points(24, 0.030, 0.030, 0.91)
-    capped = gloves.cuff_profile_fit(very_thick, tiny_cuff, clearance=0.0025)
+    capped = gloves.cuff_profile_fit(very_thick, tiny_cuff, clearance=gloves.CUFF_CLEARANCE)
     assert capped is not None
     for i in range(36):
         theta = -math.pi + 2.0 * math.pi * i / 36.0
         assert capped.scale_at(theta) == pytest.approx(gloves.MAX_CUFF_STRETCH, abs=1e-6)
 
 
-def test_sleeved_cuff_bounds_never_touch_hand_past_wrist():
+def test_sleeved_cuff_bounds_and_sleeve_radius_tuck():
     for t_end in (1.074, 1.095, 1.166):
         g_full, g_fade, w_full, w_fade = gloves.sleeved_cuff_bounds(t_end)
-        assert g_full < g_fade <= 0.990
-        assert w_full < w_fade <= 1.000
-    # Shorter sleeve ending before 0.99 scales proportionally and stays strictly ordered.
+        assert g_full < g_fade <= gloves.SLEEVE_CUFF_MAX_T + 0.025 + 1e-9
+        assert g_full <= gloves.SLEEVE_CUFF_MAX_T + 1e-9
+        assert w_full < w_fade <= gloves.SLEEVE_CUFF_MAX_T + 0.010 + 1e-9
+    # Shorter sleeve ending at 0.96 fades smoothly past 0.955..0.980.
     g_full, g_fade, w_full, w_fade = gloves.sleeved_cuff_bounds(0.96)
-    assert g_full < g_fade == pytest.approx(0.955)
-    assert w_full < w_fade == pytest.approx(0.960)
+    assert g_full == pytest.approx(0.955)
+    assert g_fade == pytest.approx(0.980)
+    assert w_full < w_fade == pytest.approx(0.970)
+
+    # Synthetic Number K / Getaway Sally dress shirt sleeve: wide upper jacket (55 mm at t=0.90)
+    # tapering into a tight white dress shirt cuff (40 mm at t=1.00..1.08), while a Sport Glove
+    # collar sits at 43 mm across t=0.91..1.05 and knuckles sit past t=1.12.
+    angles = np.linspace(-math.pi, math.pi, 32, endpoint=False)
+    sleeve_t, sleeve_u, sleeve_v = [], [], []
+    for t_s, r_s in ((0.90, 0.055), (0.95, 0.050), (1.01, 0.040), (1.04, 0.040), (1.07, 0.040)):
+        for a in angles:
+            sleeve_t.append(t_s)
+            sleeve_u.append(r_s * math.cos(a))
+            sleeve_v.append(r_s * math.sin(a))
+
+    # Glove test vertices: inside cuff at t=0.94 (r=43mm), under tight shirt hem at t=1.03 (r=43mm),
+    # already safely inside at t=1.03 (r=32mm), and knuckles past fade at t=1.13 (r=48mm).
+    glove_t = np.array([0.94, 1.03, 1.03, 1.13], dtype=np.float64)
+    glove_u = np.array([0.043, 0.043, 0.032, 0.048], dtype=np.float64)
+    glove_v = np.zeros(4, dtype=np.float64)
+    shifts, center = gloves.sleeved_cuff_shifts(glove_t, glove_u, glove_v, sleeve_t, sleeve_u, sleeve_v, 0.906, 1.07)
+    assert center == pytest.approx((0.0, 0.0), abs=1e-4)
+    expected_clear = 0.040 - gloves.SLEEVE_CUFF_CLEARANCE
+    # Both proximal cuff (t=0.94) and under-shirt-hem cuff (t=1.03) tuck inside 40 mm - clearance.
+    assert 0.043 + shifts[0] == pytest.approx(expected_clear, abs=1e-3)
+    assert 0.043 + shifts[1] == pytest.approx(expected_clear, abs=1e-3)
+    # Vertex already inside r_sleeve - clearance is untouched.
+    assert shifts[2] == 0.0
+    # Knuckle vertex past fade is 100% untouched.
+    assert shifts[3] == 0.0
 
 
 def test_accessory_overlap_and_interior_wrist_cap_classification():

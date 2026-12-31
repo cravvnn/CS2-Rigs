@@ -66,6 +66,8 @@ TWISTS = rigdata.TWISTS
 LIMBS = rigdata.LIMBS
 EYE_TARGET = rigdata.EYE_TARGET
 EYE_LOCK_PROP = rigdata.EYE_LOCK_PROP
+EYE_OVERRIDE_PROP = rigdata.EYE_OVERRIDE_PROP
+EYE_TARGET_DISTANCE = rigdata.EYE_TARGET_DISTANCE
 BLINK_KEY = rigdata.BLINK_KEY
 switch_prop = rigdata.switch_prop
 limb_bones = rigdata.limb_bones
@@ -75,6 +77,17 @@ FORWARD = Vector((0.0, -1.0, 0.0))
 UP = Vector((0.0, 0.0, 1.0))
 EYE_LOOK_PREFIX = "look"
 EYE_AIM_BONE = "MCH_eye_aim_r"
+COLL_EYE = "CS2 Eye Control"
+_EYE_OVERRIDE_BONES = frozenset(
+    {
+        EYE_TARGET,
+        f"{CTL}{EYE_TARGET}",
+        "MCH_eye_aim_l",
+        "MCH_eye_aim_r",
+        "eyeball_l",
+        "eyeball_r",
+    }
+)
 IK_CHAIN_NEXT = rigdata.CHAIN_NEXT
 
 
@@ -85,9 +98,40 @@ def has_rig(ob) -> bool:
     return bool(
         ob
         and ob.type == "ARMATURE"
-        and ob.get(RIG_VERSION_PROP) == RIG_VERSION
+        and ob.get(RIG_VERSION_PROP) in (5, RIG_VERSION)
         and any(b.name.startswith(CTL) for b in ob.data.bones)
     )
+
+
+def eye_override(ob) -> bool:
+    """True when eye controls stay active even while playing a Clip Mode animation."""
+    if not has_rig(ob):
+        return False
+    return bool(ob.get(EYE_OVERRIDE_PROP, True))
+
+
+def set_eye_override(ob, enabled: bool) -> bool:
+    """Enable or disable posing eyes on top of Clip Mode clips."""
+    if not has_rig(ob):
+        return False
+    ob[EYE_OVERRIDE_PROP] = bool(enabled)
+    if clip_mode(ob):
+        set_clip_mode(ob, True)
+    else:
+        eye_coll = ob.data.collections.get(COLL_EYE)
+        if eye_coll is not None:
+            eye_coll.is_visible = True
+        ob.update_tag()
+        bpy.context.view_layer.update()
+    return True
+
+
+def _is_eye_override_constraint(bone_name: str, constraint_name: str) -> bool:
+    if bone_name not in _EYE_OVERRIDE_BONES:
+        return False
+    if bone_name == f"{CTL}{EYE_TARGET}" and constraint_name == PARENT_CONSTRAINT:
+        return True
+    return constraint_name in (RIG_CON + "EYE", RIG_CON + "EYE_LIMIT")
 
 
 def rigged_limbs(armature) -> list[tuple[str, str]]:
@@ -247,12 +291,15 @@ def remove(ob, quiet=False) -> None:
         for key in ob.keys()
         if key in FOLLOWS
         or key.startswith("ik_")
-        or key in (RIG_VERSION_PROP, PROP_CLIP, "cs2rig_version", "cs2rig_originals")
+        or key in (RIG_VERSION_PROP, PROP_CLIP, EYE_OVERRIDE_PROP, "cs2rig_version", "cs2rig_originals")
     ]
     for key in doomed_keys:
         del ob[key]
 
     rig_layout.remove_shapes(ob)
+    eye_coll = ob.data.collections.get(COLL_EYE)
+    if eye_coll is not None:
+        ob.data.collections.remove(eye_coll)
     rig_layout.cleanup(ob)
     try:
         ob.data.display_type = "OCTAHEDRAL"
@@ -473,18 +520,27 @@ def build(ob, ik_default=True, make_widgets=True):
         )
 
     # --- eyes -------------------------------------------------------------- #
+    eye_target_head = None
     if EYE_TARGET in heads:
-        # Unparented at rest; a CHILD_OF(CTL_head_0) constraint driven by
-        # (1 - eye_world_lock) makes it follow the head normally and stay locked
-        # in place with zero drift when eye_world_lock is switched on.
-        ctl(f"CTL_{EYE_TARGET}", heads[EYE_TARGET], heads[EYE_TARGET] + FORWARD * 0.10, None)
+        if "eyeball_l" in heads and "eyeball_r" in heads:
+            eyes_mid = (heads["eyeball_l"] + heads["eyeball_r"]) * 0.5
+            eye_target_head = eyes_mid + FORWARD * EYE_TARGET_DISTANCE
+        else:
+            eye_target_head = heads[EYE_TARGET]
+        # Unparented at rest; a CHILD_OF(head_0) constraint driven by
+        # (1 - eye_world_lock) makes it follow the real head bone identically in
+        # both Rig Mode and Clip Mode, and stay locked with zero drift when
+        # eye_world_lock is switched on.
+        ctl(f"CTL_{EYE_TARGET}", eye_target_head, eye_target_head + FORWARD * 0.10, None)
 
     for eye_side in rigdata.EYES:
         eye = f"eyeball_{eye_side}"
         if eye not in heads or EYE_TARGET not in heads:
             continue
         aim = f"MCH_eye_aim_{eye_side}"
-        ctl(aim, heads[eye], heads[eye] + FORWARD * 0.07, CTL + "head_0", ref=UP)
+        # Parent to the real game bone `head_0` so eye tracking rides `head_0`
+        # identically in both Rig Mode and Clip Mode with zero drift.
+        ctl(aim, heads[eye], heads[eye] + FORWARD * 0.07, "head_0", ref=UP)
         xform(MCH + eye, eye, aim)
 
     bpy.ops.object.mode_set(mode="OBJECT")
@@ -624,17 +680,17 @@ def build(ob, ik_default=True, make_widgets=True):
         if owner_name not in pose_bones:
             continue
         if prop == EYE_LOCK_PROP:
-            head_ctl = CTL + "head_0"
-            if head_ctl not in pose_bones:
+            head_bone = "head_0"
+            if head_bone not in pose_bones:
                 continue
             _switch_ui(ob, prop, label, 0.0)
             constraint = pose_bones[owner_name].constraints.new("CHILD_OF")
             constraint.name = PARENT_CONSTRAINT
             constraint.target = ob
-            constraint.subtarget = head_ctl
+            constraint.subtarget = head_bone
             path = f'pose.bones["{owner_name}"].constraints["{PARENT_CONSTRAINT}"].influence'
             _drive(ob, path, prop, "1.0 - ik")
-            eye_follow_constraint = (constraint, head_ctl)
+            eye_follow_constraint = (constraint, head_bone)
             continue
         if target_name not in pose_bones:
             continue
@@ -662,6 +718,10 @@ def build(ob, ik_default=True, make_widgets=True):
 
     # --- display ------------------------------------------------------------ #
     rig_layout.organise(ob)
+    if f"{CTL}{EYE_TARGET}" in arm.bones:
+        eye_coll = arm.collections.get(COLL_EYE) or arm.collections.new(COLL_EYE)
+        eye_coll.is_visible = True
+        eye_coll.assign(arm.bones[f"{CTL}{EYE_TARGET}"])
     if make_widgets:
         try:
             rig_layout.add_shapes(ob)
@@ -685,6 +745,7 @@ def build(ob, ik_default=True, make_widgets=True):
 
     ob[RIG_VERSION_PROP] = RIG_VERSION
     ob[PROP_CLIP] = False
+    ob[EYE_OVERRIDE_PROP] = True
     ob.update_tag()
     bpy.context.view_layer.update()
     return ob
@@ -1082,28 +1143,34 @@ def _refresh_follows(ob) -> None:
 
 
 def set_clip_mode(ob, clip) -> None:
-    """Mute every rig constraint so imported game clips play untouched.
+    """Mute rig constraints so imported game clips play untouched, while optionally keeping eyes posable.
 
-    Also hands the eye-look morphs back to the game: in rig mode they are
-    muted because the eyeball bones drive the gaze, in clip mode they are live
-    again so the clip's own eye animation shows. The follow switches are muted
-    too: a weapon or hand that is still following a control would otherwise be
-    pulled away from the clip's own pose. Their state is kept, so Rig Mode
-    hands them back exactly as they were.
+    When `clip=True` and `eye_override(ob)` is True, the eye tracking constraints
+    (`RIG_EYE` / `RIG_EYE_LIMIT`), `CTL_eye_target`'s head follow constraint, look
+    morph drivers, and `CTL_eye_target` visibility remain active so the animator
+    can direct eye gaze on top of any CS2 clip. When `eye_override(ob)` is False,
+    they are muted so raw clip eye motion plays untouched.
     """
     if ob is None or not has_rig(ob):
         return
     if not clip:
         _refresh_follows(ob)
+    keep_eyes = bool(clip) and eye_override(ob)
     for pose_bone in ob.pose.bones:
         for constraint in pose_bone.constraints:
             if constraint.name.startswith(RIG_CON) or constraint.name == PARENT_CONSTRAINT:
-                constraint.mute = bool(clip)
-    driven = _mute_look_drivers(ob, bool(clip))
-    set_eye_look_keys(ob, (not clip) and not driven)
+                if keep_eyes and _is_eye_override_constraint(pose_bone.name, constraint.name):
+                    constraint.mute = False
+                else:
+                    constraint.mute = bool(clip)
+    driven = _mute_look_drivers(ob, bool(clip) and not keep_eyes)
+    set_eye_look_keys(ob, (not clip or keep_eyes) and not driven)
     ctrl_coll = ob.data.collections.get(rig_layout.COLL_CTRL)
     if ctrl_coll is not None:
         ctrl_coll.is_visible = not bool(clip)
+    eye_coll = ob.data.collections.get(COLL_EYE)
+    if eye_coll is not None:
+        eye_coll.is_visible = (not bool(clip)) or keep_eyes
     ob[PROP_CLIP] = bool(clip)
     ob.update_tag()
     bpy.context.view_layer.update()
@@ -1262,15 +1329,17 @@ def set_follow(context, armature, prop, on) -> None:
     owner_name, target_name, _label = FOLLOWS[prop]
     pose_bones = armature.pose.bones
     if prop == EYE_LOCK_PROP:
-        # CTL_eye_target is unparented and follows CTL_head_0 via CHILD_OF when
-        # eye_world_lock == 0.0 (influence = 1 - ik). Turning lock ON sets
-        # influence = 0.0 so no head, spine, pelvis or root bone motion moves it.
-        head_ctl = CTL + "head_0"
-        owner, target = pose_bones[owner_name], pose_bones[head_ctl]
+        # CTL_eye_target is unparented and follows head_0 (or CTL_head_0 on v5
+        # rigs) via CHILD_OF when eye_world_lock == 0.0 (influence = 1 - ik).
+        # Turning lock ON sets influence = 0.0 so no head, spine, pelvis or root
+        # bone motion moves it.
+        owner = pose_bones[owner_name]
         kept = owner.matrix.copy()
         constraint = owner.constraints.get(PARENT_CONSTRAINT)
         if constraint is None:
             raise RuntimeError(f"{owner_name} has no world lock constraint")
+        head_subtarget = constraint.subtarget or "head_0"
+        target = pose_bones.get(head_subtarget) or pose_bones[CTL + "head_0"]
         if not on:
             constraint.inverse_matrix = target.matrix.inverted()
         armature[prop] = 1.0 if on else 0.0

@@ -164,3 +164,40 @@ def test_eyes_bound_rejects_missing_and_tiny_islands():
     assert not eyes.eyes_bound({"l": ("body", 3), "r": ("body", None)})
     assert not eyes.eyes_bound({"r": ("body", 3)})
     assert eyes.eyes_bound({"l": ("body", eyes.MIN_EYE_ISLAND_VERTICES), "r": ("body", eyes.MIN_EYE_ISLAND_VERTICES)})
+
+
+def test_clamp_gaze_angles_enforces_natural_range_and_handles_bad_values():
+    assert eyes.EYE_YAW_MIN == -35.0 and eyes.EYE_YAW_MAX == 35.0
+    assert eyes.EYE_PITCH_MIN == -25.0 and eyes.EYE_PITCH_MAX == 25.0
+    assert eyes.clamp_gaze_angles(0.0, 0.0) == (0.0, 0.0)
+    assert eyes.clamp_gaze_angles(90.0, -90.0) == (35.0, -25.0)
+    assert eyes.clamp_gaze_angles(-60.0, 40.0) == (-35.0, 25.0)
+    assert eyes.clamp_gaze_angles(float("nan"), "bad") == (0.0, 0.0)
+
+
+def test_gaze_target_offset_and_angles_from_direction_round_trip():
+    # Straight ahead is (0, -distance, 0).
+    assert eyes.gaze_target_offset(0.0, 0.0, 0.50) == pytest.approx((0.0, -0.50, 0.0), abs=1e-6)
+    # Positive yaw looks toward +X (agent's left / viewer's right); positive pitch looks up (+Z).
+    off_left = eyes.gaze_target_offset(30.0, 0.0, 0.50)
+    assert off_left[0] > 0.2 and off_left[1] < -0.4 and abs(off_left[2]) < 1e-6
+    off_right = eyes.gaze_target_offset(-30.0, 0.0, 0.50)
+    assert off_right[0] < -0.2 and off_right[1] < -0.4 and abs(off_right[2]) < 1e-6
+    off_up = eyes.gaze_target_offset(0.0, 20.0, 0.50)
+    assert abs(off_up[0]) < 1e-6 and off_up[1] < -0.4 and off_up[2] > 0.15
+    off_down = eyes.gaze_target_offset(0.0, -20.0, 0.50)
+    assert abs(off_down[0]) < 1e-6 and off_down[1] < -0.4 and off_down[2] < -0.15
+
+    # Exact round-trip across the full clamped range.
+    for yaw in (-35.0, -28.0, -10.0, 0.0, 12.5, 28.0, 35.0):
+        for pitch in (-25.0, -18.0, 0.0, 10.0, 18.0, 25.0):
+            vec = eyes.gaze_target_offset(yaw, pitch, 0.50)
+            assert math.sqrt(sum(c * c for c in vec)) == pytest.approx(0.50, abs=1e-6)
+            got_y, got_p = eyes.angles_from_direction(vec)
+            assert got_y == pytest.approx(yaw, abs=1e-5)
+            assert got_p == pytest.approx(pitch, abs=1e-5)
+
+    # Extreme directions behind/beside the head clamp cleanly to the natural eye limits.
+    assert eyes.angles_from_direction((1.0, 0.0, 0.0)) == pytest.approx((35.0, 0.0))
+    assert eyes.angles_from_direction((-1.0, 0.0, 0.0)) == pytest.approx((-35.0, 0.0))
+    assert eyes.angles_from_direction((0.0, 0.0, 1.0)) == pytest.approx((0.0, 25.0))

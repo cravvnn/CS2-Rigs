@@ -109,6 +109,8 @@ _syncing_hdri = False
 _syncing_prop = False
 _syncing_live = False
 _syncing_vfx = False
+_syncing_eyes = False
+_syncing_nla = False
 _syncing_world_fx = False
 _syncing_weather = False
 _syncing_lamp = False
@@ -117,6 +119,31 @@ _vfx_preset_items: list[tuple[str, str, str]] = [
     for key in vfx_core.PRESET_ORDER
 ]
 _vfx_mode_items: list[tuple[str, str, str]] = list(vfx_core.MODES)
+_vfx_fire_mode_items: list[tuple[str, str, str]] = list(vfx_core.FIRE_MODES)
+_DEFAULT_NLA_LAYER_MASKS: tuple[tuple[str, str, str], ...] = (
+    ("upper", "Upper Body", "Layer clip onto spine, chest, arms and head over the base clip"),
+    ("lower", "Lower Body", "Layer clip onto pelvis and legs over the base clip"),
+    ("arms", "Arms Only", "Layer clip onto shoulders, arms and hands only"),
+    ("head", "Head & Neck", "Layer clip onto neck and head only"),
+)
+
+
+def _build_nla_mask_items() -> list[tuple[str, str, str]]:
+    raw = getattr(nla_core, "LAYER_MASKS", None)
+    if isinstance(raw, (list, tuple)) and raw and isinstance(raw[0], (list, tuple)) and len(raw[0]) >= 3:
+        return [(str(a), str(b), str(c)) for a, b, c, *_ in raw]
+    if isinstance(raw, dict):
+        fallback = {k: (lbl, desc) for k, lbl, desc in _DEFAULT_NLA_LAYER_MASKS}
+        out = []
+        for key in raw:
+            lbl, desc = fallback.get(str(key), (str(key).replace("_", " ").title(), f"Layer clip on {key} bones"))
+            out.append((str(key), lbl, desc))
+        if out:
+            return out
+    return list(_DEFAULT_NLA_LAYER_MASKS)
+
+
+_nla_mask_items: list[tuple[str, str, str]] = _build_nla_mask_items()
 _util_fx_kind_items: list[tuple[str, str, str]] = [
     (wf_core.UTILITY_SPECS[key].key, wf_core.UTILITY_SPECS[key].label, wf_core.UTILITY_SPECS[key].description)
     for key in wf_core.UTILITY_ORDER
@@ -927,6 +954,8 @@ def _vfx_state_from_wm(wm, weapon_key: str) -> vfx_core.VfxState:
         shells_on=bool(wm.cs2rig_vfx_shells),
         tracer_on=bool(wm.cs2rig_vfx_tracer),
         smoke_on=bool(wm.cs2rig_vfx_smoke),
+        fire_mode=str(wm.cs2rig_vfx_fire_mode),
+        recoil_kick=bool(wm.cs2rig_vfx_recoil_kick),
     )
 
 
@@ -945,7 +974,7 @@ def _sync_vfx_controls(context) -> None:
         wm.cs2rig_vfx_preset = st.preset if st.preset in vfx_core.PRESETS else "authentic"
         wm.cs2rig_vfx_mode = st.mode if st.mode in (vfx_core.MODE_FREEZE, vfx_core.MODE_BURST) else vfx_core.MODE_FREEZE
         wm.cs2rig_vfx_fire_frame = max(1, int(st.fire_frame))
-        wm.cs2rig_vfx_burst_count = max(1, min(20, int(st.burst_count)))
+        wm.cs2rig_vfx_burst_count = max(1, min(vfx_core.MAX_RPM_BURST_SHOTS, int(st.burst_count)))
         wm.cs2rig_vfx_shot_phase = max(0.0, min(1.0, float(st.shot_phase)))
         wm.cs2rig_vfx_intensity = max(0.0, min(5.0, float(st.intensity)))
         wm.cs2rig_vfx_scale = max(0.2, min(3.0, float(st.scale)))
@@ -957,6 +986,9 @@ def _sync_vfx_controls(context) -> None:
         wm.cs2rig_vfx_shells = bool(st.shells_on)
         wm.cs2rig_vfx_tracer = bool(st.tracer_on)
         wm.cs2rig_vfx_smoke = bool(st.smoke_on)
+        valid_fm = {item[0] for item in _vfx_fire_mode_items}
+        wm.cs2rig_vfx_fire_mode = st.fire_mode if st.fire_mode in valid_fm else vfx_core.FIRE_MODE_BURST3
+        wm.cs2rig_vfx_recoil_kick = bool(st.recoil_kick)
     finally:
         _syncing_vfx = False
 
@@ -978,7 +1010,7 @@ def _on_vfx_preset_changed(self, context) -> None:
     _syncing_vfx = True
     try:
         self.cs2rig_vfx_mode = updated.mode
-        self.cs2rig_vfx_burst_count = max(1, min(20, updated.burst_count))
+        self.cs2rig_vfx_burst_count = max(1, min(vfx_core.MAX_RPM_BURST_SHOTS, updated.burst_count))
         self.cs2rig_vfx_shot_phase = updated.shot_phase
         self.cs2rig_vfx_intensity = updated.intensity
         self.cs2rig_vfx_scale = updated.scale
@@ -1013,6 +1045,167 @@ def _on_vfx_setting_changed(self, context) -> None:
     except Exception as exc:
         log_mod.logger.exception("updating combat VFX settings failed")
         self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update Combat VFX."
+
+
+def _on_vfx_live_changed(self, context) -> None:
+    _on_vfx_setting_changed(self, context)
+
+
+def _on_vfx_fire_mode_changed(self, context) -> None:
+    """Update default shot count for the chosen RPM fire mode and refresh live burst FX."""
+    global _syncing_vfx
+    if _syncing_vfx or context is None:
+        return
+    default_shots = vfx_core.default_shots_for_mode(str(self.cs2rig_vfx_fire_mode))
+    _syncing_vfx = True
+    try:
+        self.cs2rig_vfx_burst_count = max(1, min(vfx_core.MAX_RPM_BURST_SHOTS, default_shots))
+    finally:
+        _syncing_vfx = False
+    _on_vfx_setting_changed(self, context)
+
+
+def _agent_has_posable_eyes(armature: bpy.types.Object | None) -> bool:
+    """True when `armature` is a third-person agent with posable eyes (guarded for standalone Track 3)."""
+    if armature is None or armature.type != "ARMATURE" or importer.is_viewmodel_arms(armature):
+        return False
+    fn = getattr(eyes, "has_posable_eyes", None)
+    if callable(fn):
+        try:
+            return bool(fn(armature))
+        except Exception:
+            return False
+    bones = armature.data.bones
+    return eyes.EYE_BONES["L"] in bones and eyes.EYE_BONES["R"] in bones
+
+
+def _sync_eye_controls(context) -> None:
+    """Sync the 3D Eye Posing sliders to the active agent's eye state (zero I/O, guarded)."""
+    global _syncing_eyes
+    if context is None or getattr(context, "window_manager", None) is None:
+        return
+    arm = importer.find_agent_armature(context)
+    if arm is None:
+        return
+    wm = context.window_manager
+    _syncing_eyes = True
+    try:
+        gaze_fn = getattr(eyes, "eye_gaze", None) or getattr(eyes, "get_eye_gaze", None)
+        if callable(gaze_fn):
+            res = gaze_fn(arm)
+            if isinstance(res, (tuple, list)) and len(res) >= 2:
+                wm.cs2rig_eye_yaw = max(-35.0, min(35.0, float(res[0])))
+                wm.cs2rig_eye_pitch = max(-25.0, min(25.0, float(res[1])))
+        ov_fn = getattr(eyes, "eye_override", None) or getattr(eyes, "get_eye_override", None)
+        if callable(ov_fn):
+            wm.cs2rig_eye_override = bool(ov_fn(arm))
+    except Exception:
+        pass
+    finally:
+        _syncing_eyes = False
+
+
+def _on_eye_gaze_changed(self, context) -> None:
+    """Drive the active agent's 3D eye gaze live when yaw/pitch sliders move."""
+    if _syncing_eyes or context is None:
+        return
+    arm = importer.find_agent_armature(context)
+    if arm is None:
+        return
+    fn = getattr(eyes, "set_eye_gaze", None)
+    if not callable(fn):
+        return
+    yaw = float(self.cs2rig_eye_yaw)
+    pitch = float(self.cs2rig_eye_pitch)
+    try:
+        fn(arm, yaw, pitch)
+    except TypeError:
+        try:
+            fn(context, arm, yaw, pitch)
+        except Exception as exc:
+            log_mod.logger.exception("updating eye gaze failed")
+            self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update eye gaze."
+    except Exception as exc:
+        log_mod.logger.exception("updating eye gaze failed")
+        self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update eye gaze."
+
+
+def _on_eye_override_changed(self, context) -> None:
+    """Toggle whether 3D eye posing stays active over a playing game clip."""
+    if _syncing_eyes or context is None:
+        return
+    arm = importer.find_agent_armature(context)
+    if arm is None:
+        return
+    fn = getattr(eyes, "set_eye_override", None)
+    if not callable(fn):
+        return
+    on = bool(self.cs2rig_eye_override)
+    try:
+        fn(arm, on)
+    except TypeError:
+        try:
+            fn(context, arm, on)
+        except Exception as exc:
+            log_mod.logger.exception("updating eye clip override failed")
+            self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update eye override."
+    except Exception as exc:
+        log_mod.logger.exception("updating eye clip override failed")
+        self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update eye override."
+
+
+def _sync_nla_layer_controls(context) -> None:
+    """Sync the NLA body-layer influence slider to the active agent's layered strips (guarded)."""
+    global _syncing_nla
+    if context is None or getattr(context, "window_manager", None) is None:
+        return
+    arm = importer.find_agent_armature(context)
+    if arm is None:
+        return
+    fn = getattr(nla, "layer_influence", None)
+    if not callable(fn):
+        return
+    _syncing_nla = True
+    try:
+        val = fn(arm)
+        if val is not None:
+            context.window_manager.cs2rig_nla_layer_influence = max(0.0, min(1.0, float(val)))
+    except Exception:
+        pass
+    finally:
+        _syncing_nla = False
+
+
+def _on_nla_layer_influence_changed(self, context) -> None:
+    """Adjust the blend influence of active upper/lower-body NLA layers live."""
+    if _syncing_nla or context is None:
+        return
+    arm = importer.find_agent_armature(context)
+    if arm is None:
+        return
+    inf = max(0.0, min(1.0, float(self.cs2rig_nla_layer_influence)))
+    fn = getattr(nla, "set_layer_influence", None)
+    if callable(fn):
+        try:
+            fn(arm, inf)
+        except TypeError:
+            try:
+                fn(arm, str(self.cs2rig_nla_mask), inf)
+            except Exception as exc:
+                log_mod.logger.exception("updating NLA layer influence failed")
+                self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update layer influence."
+        except Exception as exc:
+            log_mod.logger.exception("updating NLA layer influence failed")
+            self.cs2rig_error = str(exc).splitlines()[0] if str(exc) else "Could not update layer influence."
+        return
+    strips_fn = getattr(nla, "layer_strips", None)
+    if callable(strips_fn):
+        try:
+            for strip in strips_fn(arm):
+                strip.use_animated_influence = False
+                strip.influence = inf
+        except Exception:
+            pass
 
 
 def _util_state_from_wm(wm, fx_type: str | None = None, *, base: wf_core.UtilityFxState | None = None) -> wf_core.UtilityFxState:
@@ -1119,6 +1312,9 @@ def _on_active_object_changed() -> None:
         _sync_world_fx_controls(context)
     if active is not None and importer.weapon_root(active) is not None:
         _sync_vfx_controls(context)
+    if active is not None and importer.find_agent_armature(context) is not None:
+        _sync_eye_controls(context)
+        _sync_nla_layer_controls(context)
     if active is not None and _selected_map_lamp(context) is not None:
         _sync_lamp_controls(context)
 
@@ -1792,6 +1988,9 @@ def _sync_to_scene(context: bpy.types.Context) -> None:
         clip = action.get(importer.CLIP_KEY_PROP) if action is not None else None
         if clip and catalog_mod.clip_label(clip) in wm.cs2rig_clips:
             wm.cs2rig_clip = catalog_mod.clip_label(clip)
+        if not importer.is_viewmodel_arms(armature):
+            _sync_eye_controls(context)
+            _sync_nla_layer_controls(context)
     target = importer.find_weapon_target(context)
     if target is not None:
         _choose(wm, "cs2rig_weapon", importer.weapon_key(target), _weapon_items)
@@ -2247,6 +2446,61 @@ class CS2RIG_OT_fix_eyes(_AgentOperator):
         return {"FINISHED"}
 
 
+class CS2RIG_OT_eye_look_at_camera(_AgentOperator):
+    bl_idname = "cs2rig.eye_look_at_camera"
+    bl_label = "Look at Camera"
+    bl_description = "Aim the agent's 3D eyes directly at the active scene camera"
+
+    @_reports_errors
+    def execute(self, context):
+        arm = importer.find_agent_armature(context)
+        if arm is None:
+            _report_error(self, context, "Select a third-person agent first.")
+            return {"CANCELLED"}
+        fn = getattr(eyes, "look_at_camera", None)
+        if not callable(fn):
+            self.report({"INFO"}, "Eye look-at camera is not available on this eyes runtime.")
+            return {"FINISHED"}
+        res = fn(context, arm)
+        if isinstance(res, (tuple, list)) and len(res) >= 2:
+            global _syncing_eyes
+            _syncing_eyes = True
+            try:
+                context.window_manager.cs2rig_eye_yaw = max(-35.0, min(35.0, float(res[0])))
+                context.window_manager.cs2rig_eye_pitch = max(-25.0, min(25.0, float(res[1])))
+            finally:
+                _syncing_eyes = False
+        else:
+            _sync_eye_controls(context)
+        self.report({"INFO"}, "Aimed eyes at the active camera.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_eye_reset(_AgentOperator):
+    bl_idname = "cs2rig.eye_reset"
+    bl_label = "Reset Eyes"
+    bl_description = "Reset the agent's eye gaze straight ahead"
+
+    @_reports_errors
+    def execute(self, context):
+        global _syncing_eyes
+        arm = importer.find_agent_armature(context)
+        if arm is None:
+            _report_error(self, context, "Select a third-person agent first.")
+            return {"CANCELLED"}
+        fn = getattr(eyes, "reset_eye_gaze", None)
+        if callable(fn):
+            fn(arm)
+        _syncing_eyes = True
+        try:
+            context.window_manager.cs2rig_eye_yaw = 0.0
+            context.window_manager.cs2rig_eye_pitch = 0.0
+        finally:
+            _syncing_eyes = False
+        self.report({"INFO"}, "Reset eye gaze to neutral.")
+        return {"FINISHED"}
+
+
 class CS2RIG_OT_load_clip(_CharacterOperator):
     bl_idname = "cs2rig.load_clip"
     bl_label = "Load Clip"
@@ -2346,6 +2600,70 @@ class CS2RIG_OT_clear_nla(_CharacterOperator):
             self.report({"INFO"}, f"Cleared {removed} CS2 Rigs NLA track(s). The first clip now plays on its own.")
         else:
             self.report({"INFO"}, "There is no CS2 Rigs NLA chain to clear.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_layer_clip_nla(_AgentOperator):
+    bl_idname = "cs2rig.layer_clip_nla"
+    bl_label = "Layer Clip"
+    bl_description = "Layer the chosen clip onto a masked body region (Upper / Lower / Arms / Head) over the base animation"
+
+    @classmethod
+    def poll(cls, context):
+        if not _clip_labels:
+            cls.poll_message_set(_NEEDS_REFRESH)
+            return False
+        return super().poll(context)
+
+    @_reports_errors
+    def execute(self, context):
+        wm = context.window_manager
+        label = wm.cs2rig_clip
+        if not label:
+            _report_error(self, context, "Choose a clip first.")
+            return {"CANCELLED"}
+        armature = importer.find_agent_armature(context)
+        if armature is None:
+            _report_error(self, context, "Import a third-person agent first.")
+            return {"CANCELLED"}
+        fn = getattr(nla, "layer_clip", None)
+        if not callable(fn):
+            self.report({"INFO"}, "Body layering is not available on this NLA runtime.")
+            return {"FINISHED"}
+        with importer.working_on(context, armature):
+            fn(
+                context,
+                session.get(),
+                armature,
+                catalog_mod.CLIP_PREFIX + label,
+                mask=str(wm.cs2rig_nla_mask),
+                blend_frames=int(wm.cs2rig_blend_frames),
+                influence=float(wm.cs2rig_nla_layer_influence),
+            )
+        self.report({"INFO"}, f"Layered {label} ({wm.cs2rig_nla_mask}).")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_clear_nla_layers(_AgentOperator):
+    bl_idname = "cs2rig.clear_nla_layers"
+    bl_label = "Clear Layers"
+    bl_description = "Remove all upper/lower-body masked NLA layers from the agent"
+
+    @_reports_errors
+    def execute(self, context):
+        armature = importer.find_agent_armature(context)
+        if armature is None:
+            _report_error(self, context, "Import a third-person agent first.")
+            return {"CANCELLED"}
+        fn = getattr(nla, "clear_layers", None)
+        if not callable(fn):
+            self.report({"INFO"}, "There are no NLA body layers to clear.")
+            return {"FINISHED"}
+        removed = fn(armature)
+        if removed:
+            self.report({"INFO"}, f"Cleared {removed} NLA body layer(s).")
+        else:
+            self.report({"INFO"}, "There are no NLA body layers to clear.")
         return {"FINISHED"}
 
 
@@ -3671,8 +3989,14 @@ class CS2RIG_OT_disconnect_defuser_c4(bpy.types.Operator):
 class CS2RIG_OT_defuse_pose(bpy.types.Operator):
     bl_idname = "cs2rig.defuse_pose"
     bl_label = "Defuse Pose"
-    bl_description = "Put the agent into CS2's crouching defuse animation so the handheld multimeter and cables sit cleanly"
+    bl_description = "Put the agent into CS2's defuse animation (crouching or standing) so the handheld multimeter sits cleanly"
     bl_options = {"REGISTER", "UNDO"}
+
+    standing: BoolProperty(
+        name="Standing",
+        description="Use the standing defuse pose instead of crouching",
+        default=False,
+    )
 
     @classmethod
     def poll(cls, context):
@@ -3691,7 +4015,10 @@ class CS2RIG_OT_defuse_pose(bpy.types.Operator):
         if agent is None:
             _report_error(self, context, "Import a third-person agent first.")
             return {"CANCELLED"}
-        clip = props_mod.load_defuse_pose(context, session.get(), agent)
+        try:
+            clip = props_mod.load_defuse_pose(context, session.get(), agent, standing=self.standing)
+        except TypeError:
+            clip = props_mod.load_defuse_pose(context, session.get(), agent)
         _sync_to_scene(context)
         self.report({"INFO"}, f"Loaded {catalog_mod.clip_label(clip)}.")
         return {"FINISHED"}
@@ -5010,10 +5337,58 @@ class CS2RIG_OT_apply_combat_vfx(bpy.types.Operator):
                 shells_on=base.shells_on,
                 tracer_on=base.tracer_on,
                 smoke_on=base.smoke_on,
+                fire_mode=str(wm.cs2rig_vfx_fire_mode),
+                recoil_kick=bool(wm.cs2rig_vfx_recoil_kick),
             )
         combat_vfx.apply_fx(context, sess, root, state)
         _sync_vfx_controls(context)
         self.report({"INFO"}, f"Applied Combat VFX ({vfx_core.get_preset(state.preset).label}) to {profile.label}.")
+        return {"FINISHED"}
+
+
+class CS2RIG_OT_fire_rpm_burst(bpy.types.Operator):
+    bl_idname = "cs2rig.fire_rpm_burst"
+    bl_label = "Fire RPM Burst"
+    bl_description = "Keyframes an RPM-synced burst or full-auto spray starting on the current frame with procedural recoil and pooled 3D shells"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        target = importer.find_weapon_target(context)
+        root = importer.weapon_root(target) if target is not None else None
+        return (
+            root is not None
+            and not importer.is_holstered_weapon(root)
+            and combat_vfx.is_firearm(importer.weapon_key(root))
+        )
+
+    @_reports_errors
+    def execute(self, context):
+        wm = context.window_manager
+        target = importer.find_weapon_target(context)
+        root = importer.weapon_root(target)
+        if root is None:
+            _report_error(self, context, "Select or hold a firearm first.")
+            return {"CANCELLED"}
+        sess = session.get()
+        wkey = importer.weapon_key(root)
+        profile = sess.vfx_profile(wkey)
+        persisted = combat_vfx.apply_rpm_burst(
+            context,
+            sess,
+            root,
+            fire_mode=str(wm.cs2rig_vfx_fire_mode),
+            shots=max(1, min(vfx_core.MAX_RPM_BURST_SHOTS, int(wm.cs2rig_vfx_burst_count))),
+            start_frame=max(1, int(context.scene.frame_current)),
+            recoil_kick=bool(wm.cs2rig_vfx_recoil_kick),
+            floor_z=float(wm.cs2rig_vfx_floor_z),
+            intensity=float(wm.cs2rig_vfx_intensity),
+            scale=float(wm.cs2rig_vfx_scale),
+            seed=int(wm.cs2rig_vfx_seed),
+        )
+        _sync_vfx_controls(context)
+        fps = float(context.scene.render.fps) / max(1e-6, float(context.scene.render.fps_base))
+        self.report({"INFO"}, vfx_core.rpm_summary(profile, persisted.burst_count, fps=fps))
         return {"FINISHED"}
 
 
@@ -6036,12 +6411,26 @@ def _combat_vfx_header(target: bpy.types.Object | None) -> str:
     return f"{label} · Freeze"
 
 
+def _peek_vfx_profile(wkey: str) -> vfx_core.WeaponVfxProfile:
+    """Return cached firearm VFX profile without triggering converter I/O during panel redraws."""
+    try:
+        sess = session._session
+        cached = getattr(sess, "_vfx_profiles", None) if sess is not None else None
+        if isinstance(cached, dict) and wkey in cached:
+            return cached[wkey]
+    except Exception:
+        pass
+    return vfx_core.fallback_profile(wkey)
+
+
 def _draw_combat_vfx(layout, context, target: bpy.types.Object | None, wkey: str) -> None:
     body = _section(layout, "cs2rig_combat_vfx", "Combat VFX", _combat_vfx_header(target), default_closed=True)
     if body is None:
         return
     body.use_property_split = True
     wm = context.window_manager
+    prof = _peek_vfx_profile(wkey)
+    fps = float(context.scene.render.fps) / max(1e-6, float(context.scene.render.fps_base))
     op = body.operator("cs2rig.browse_combat_vfx", text="Browse Live FX", icon="VIEWZOOM")
     op.initial_tab = "weapon"
     body.prop(wm, "cs2rig_vfx_preset")
@@ -6051,6 +6440,15 @@ def _draw_combat_vfx(layout, context, target: bpy.types.Object | None, wkey: str
     row.operator("cs2rig.apply_combat_vfx", text="Update FX" if active else "Add Shot FX", icon="LIGHT_SUN")
     if active:
         row.operator("cs2rig.remove_combat_vfx", text="", icon="X")
+
+    rpm_box = body.box()
+    rpm_box.use_property_split = True
+    rpm_box.label(text=vfx_core.rpm_summary(prof, int(wm.cs2rig_vfx_burst_count), fps=fps), icon="TIME")
+    rpm_box.prop(wm, "cs2rig_vfx_fire_mode")
+    rpm_box.prop(wm, "cs2rig_vfx_burst_count", text="Shots", slider=True)
+    rpm_box.prop(wm, "cs2rig_vfx_recoil_kick")
+    rpm_box.operator("cs2rig.fire_rpm_burst", icon="PLAY")
+
     if not active:
         return
     body.separator()
@@ -6066,7 +6464,6 @@ def _draw_combat_vfx(layout, context, target: bpy.types.Object | None, wkey: str
         body.prop(wm, "cs2rig_vfx_shot_phase", slider=True)
     else:
         body.prop(wm, "cs2rig_vfx_fire_frame")
-        body.prop(wm, "cs2rig_vfx_burst_count")
         body.prop(wm, "cs2rig_vfx_floor_z")
         body.operator("cs2rig.sync_vfx_fire_frame", icon="TIME")
     body.prop(wm, "cs2rig_vfx_intensity", slider=True)
@@ -6129,6 +6526,22 @@ def _draw_animation(
         )
         op.on = not on
 
+        layer_box = body.box()
+        layer_box.label(text="Body Layering (Upper / Lower)", icon="MOD_MASK")
+        layer_summary_fn = getattr(nla, "layer_summary", None)
+        if callable(layer_summary_fn):
+            try:
+                lsum = layer_summary_fn(armature)
+                if lsum:
+                    layer_box.label(text=str(lsum), icon="NLA")
+            except Exception:
+                pass
+        layer_box.prop(wm, "cs2rig_nla_mask")
+        lrow = layer_box.row(align=True)
+        lrow.operator("cs2rig.layer_clip_nla", icon="ADD")
+        lrow.operator("cs2rig.clear_nla_layers", text="Clear Layers", icon="X")
+        layer_box.prop(wm, "cs2rig_nla_layer_influence", slider=True)
+
 
 def _draw_pov(layout, context, armature: bpy.types.Object) -> None:
     body = _section(layout, "cs2rig_pov", "POV Camera", _pov_header(armature))
@@ -6151,6 +6564,25 @@ def _pose_rig(armature: bpy.types.Object):
     return rig
 
 
+def _draw_eye_controls(body, context, armature: bpy.types.Object, *, rigged: bool) -> None:
+    """Draw compact 3D Eye Posing controls (works in both Rig Mode and Clip Mode)."""
+    if not _agent_has_posable_eyes(armature):
+        return
+    wm = context.window_manager
+    eye_box = body.box()
+    eye_box.label(text="Eyes", icon="HIDE_OFF")
+    eye_box.prop(wm, "cs2rig_eye_yaw", slider=True)
+    eye_box.prop(wm, "cs2rig_eye_pitch", slider=True)
+    blink = rig.blink_key(armature)
+    if blink is not None:
+        eye_box.prop(blink, "value", text="Eye Blink", slider=True)
+    erow = eye_box.row(align=True)
+    erow.operator("cs2rig.eye_look_at_camera", icon="CAMERA_DATA")
+    erow.operator("cs2rig.eye_reset", text="Reset", icon="LOOP_BACK")
+    if rigged:
+        eye_box.prop(wm, "cs2rig_eye_override")
+
+
 def _draw_pose(layout, context, armature: bpy.types.Object) -> None:
     module = _pose_rig(armature)
     added = module.has_rig(armature)
@@ -6161,6 +6593,7 @@ def _draw_pose(layout, context, armature: bpy.types.Object) -> None:
         return
     if not added:
         body.operator("cs2rig.build_rig", icon="CON_KINEMATIC")
+        _draw_eye_controls(body, context, armature, rigged=False)
         return
     row = body.row(align=True)
     op = row.operator("cs2rig.clip_mode", text="Rig Mode", depress=not clip, icon="ARMATURE_DATA")
@@ -6190,10 +6623,13 @@ def _draw_pose(layout, context, armature: bpy.types.Object) -> None:
             icon="CHECKBOX_HLT" if on else "CHECKBOX_DEHLT",
         )
         op.prop, op.on = prop, not on
-    blink = rig.blink_key(armature) if not importer.is_viewmodel_arms(armature) else None
-    if blink is not None:
-        row = body.row()
-        row.prop(blink, "value", text="Eye Blink", slider=True)
+    if _agent_has_posable_eyes(armature):
+        _draw_eye_controls(body, context, armature, rigged=True)
+    else:
+        blink = rig.blink_key(armature) if not importer.is_viewmodel_arms(armature) else None
+        if blink is not None:
+            row = body.row()
+            row.prop(blink, "value", text="Eye Blink", slider=True)
     body.operator("cs2rig.select_controls", icon="BONE_DATA")
     body.operator("cs2rig.remove_rig", icon="X")
 
@@ -6222,9 +6658,12 @@ def _draw_defuser_props(body, context, root: bpy.types.Object) -> None:
     attached = props_mod.defuser_attached(root)
     agent = props_mod.defuser_agent(root)
     if attached:
-        row = body.row(align=True)
-        row.operator("cs2rig.defuse_pose", icon="PLAY")
-        row.operator("cs2rig.detach_defuser", icon="X")
+        pose_row = body.row(align=True)
+        op_crouch = pose_row.operator("cs2rig.defuse_pose", text="Crouch Defuse", icon="PLAY")
+        op_crouch.standing = False
+        op_stand = pose_row.operator("cs2rig.defuse_pose", text="Stand Defuse", icon="PLAY")
+        op_stand.standing = True
+        body.operator("cs2rig.detach_defuser", icon="X")
         name = agent.name if agent is not None else "the agent"
         body.label(text=f"Held in {name}'s left hand.", icon="CHECKMARK")
     else:
@@ -6961,9 +7400,13 @@ _classes = (
     CS2RIG_OT_import_viewmodel,
     CS2RIG_OT_look_through_pov,
     CS2RIG_OT_fix_eyes,
+    CS2RIG_OT_eye_look_at_camera,
+    CS2RIG_OT_eye_reset,
     CS2RIG_OT_load_clip,
     CS2RIG_OT_append_clip_nla,
     CS2RIG_OT_clear_nla,
+    CS2RIG_OT_layer_clip_nla,
+    CS2RIG_OT_clear_nla_layers,
     CS2RIG_OT_toggle_in_place,
     CS2RIG_OT_build_clip_previews,
     CS2RIG_OT_cancel_clip_previews,
@@ -7048,6 +7491,7 @@ _classes = (
     CS2RIG_OT_load_studio_preset,
     CS2RIG_OT_delete_studio_preset,
     CS2RIG_OT_apply_combat_vfx,
+    CS2RIG_OT_fire_rpm_burst,
     CS2RIG_OT_remove_combat_vfx,
     CS2RIG_OT_sync_vfx_fire_frame,
     CS2RIG_OT_spawn_utility_fx,
@@ -7905,11 +8349,24 @@ def register():
     )
     wm.cs2rig_vfx_burst_count = IntProperty(
         name="Burst Count",
-        description="Number of rounds in an Animated Burst (capped at 20)",
+        description="Number of rounds in an RPM-synced burst or full-auto spray (1–30)",
         min=1,
-        max=20,
-        default=1,
+        max=vfx_core.MAX_RPM_BURST_SHOTS,
+        default=3,
         update=_on_vfx_setting_changed,
+    )
+    wm.cs2rig_vfx_fire_mode = EnumProperty(
+        name="Fire Mode",
+        description="RPM-synced firing pattern (Single Tap, 3-Round Burst, 8-Round Spray, Full-Auto Mag)",
+        items=_vfx_fire_mode_items,
+        default=vfx_core.FIRE_MODE_BURST3,
+        update=_on_vfx_fire_mode_changed,
+    )
+    wm.cs2rig_vfx_recoil_kick = BoolProperty(
+        name="Recoil Kick",
+        description="Procedural weapon recoil kickback and muzzle climb synced to exact RPM shot frames",
+        default=True,
+        update=_on_vfx_live_changed,
     )
     wm.cs2rig_vfx_shot_phase = FloatProperty(
         name="Shot Phase",
@@ -8196,6 +8653,48 @@ def register():
         update=_on_lamp_scale_changed,
         options={"SKIP_SAVE"},
     )
+    wm.cs2rig_eye_yaw = FloatProperty(
+        name="Look Left / Right",
+        description="Horizontal 3D eye gaze angle in degrees",
+        min=-35.0,
+        max=35.0,
+        default=0.0,
+        subtype="NONE",
+        precision=1,
+        update=_on_eye_gaze_changed,
+    )
+    wm.cs2rig_eye_pitch = FloatProperty(
+        name="Look Up / Down",
+        description="Vertical 3D eye gaze angle in degrees",
+        min=-25.0,
+        max=25.0,
+        default=0.0,
+        subtype="NONE",
+        precision=1,
+        update=_on_eye_gaze_changed,
+    )
+    wm.cs2rig_eye_override = BoolProperty(
+        name="Pose Eyes Over Clip",
+        description="Keep 3D eye controls active even while a game clip is playing",
+        default=True,
+        update=_on_eye_override_changed,
+    )
+    wm.cs2rig_nla_mask = EnumProperty(
+        name="Body Mask",
+        description="Body region driven by a layered NLA clip (Upper, Lower, Arms, Head)",
+        items=_nla_mask_items,
+        default=_nla_mask_items[0][0],
+    )
+    wm.cs2rig_nla_layer_influence = FloatProperty(
+        name="Layer Influence",
+        description="Blend weight of active upper/lower-body NLA layers",
+        min=0.0,
+        max=1.0,
+        default=1.0,
+        subtype="FACTOR",
+        precision=2,
+        update=_on_nla_layer_influence_changed,
+    )
     wm.cs2rig_error = StringProperty(name="Last Error")
 
 
@@ -8235,6 +8734,11 @@ def unregister():
     wm = bpy.types.WindowManager
     for name in (
         "cs2rig_error",
+        "cs2rig_nla_layer_influence",
+        "cs2rig_nla_mask",
+        "cs2rig_eye_override",
+        "cs2rig_eye_pitch",
+        "cs2rig_eye_yaw",
         "cs2rig_char_snow",
         "cs2rig_char_rain",
         "cs2rig_weather_affect_chars",
@@ -8273,6 +8777,8 @@ def unregister():
         "cs2rig_vfx_intensity",
         "cs2rig_vfx_shot_phase",
         "cs2rig_vfx_burst_count",
+        "cs2rig_vfx_recoil_kick",
+        "cs2rig_vfx_fire_mode",
         "cs2rig_vfx_fire_frame",
         "cs2rig_vfx_mode",
         "cs2rig_vfx_preset",

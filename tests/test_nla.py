@@ -141,3 +141,152 @@ def test_root_motion_channels_name_the_bone_and_leave_z_free():
 def test_horizontal_lock_returns_identical_min_and_max_values():
     limits = nla.horizontal_lock(0.07, 0.11)
     assert limits == {"min_x": 0.07, "max_x": 0.07, "min_y": 0.11, "max_y": 0.11}
+
+
+# --- Bone-masked NLA layering ------------------------------------------------
+
+
+REAL_CS2_AGENT_BONES = [
+    "root_motion", "pelvis",
+    "spine_0", "spine_1", "spine_2", "spine_3",
+    "neck_0", "head_0", "eyeball_l", "eyeball_r", "eye_target", "head_0_TWIST",
+    "clavicle_L", "arm_upper_L", "arm_lower_L", "hand_L",
+    "finger_middle_meta_L", "finger_middle_0_L", "finger_middle_1_L", "finger_middle_2_L",
+    "finger_pinky_meta_L", "finger_pinky_0_L", "finger_pinky_1_L", "finger_pinky_2_L",
+    "finger_index_meta_L", "finger_index_0_L", "finger_index_1_L", "finger_index_2_L",
+    "finger_thumb_0_L", "finger_thumb_1_L", "finger_thumb_2_L",
+    "finger_ring_meta_L", "finger_ring_0_L", "finger_ring_1_L", "finger_ring_2_L",
+    "arm_lower_L_TWIST", "arm_lower_L_TWIST1", "arm_upper_L_TWIST", "arm_upper_L_TWIST1",
+    "scapula_L",
+    "clavicle_R", "arm_upper_R", "arm_lower_R", "hand_R",
+    "finger_middle_meta_R", "finger_middle_0_R", "finger_middle_1_R", "finger_middle_2_R",
+    "finger_pinky_meta_R", "finger_pinky_0_R", "finger_pinky_1_R", "finger_pinky_2_R",
+    "finger_index_meta_R", "finger_index_0_R", "finger_index_1_R", "finger_index_2_R",
+    "finger_thumb_0_R", "finger_thumb_1_R", "finger_thumb_2_R",
+    "finger_ring_meta_R", "finger_ring_0_R", "finger_ring_1_R", "finger_ring_2_R",
+    "arm_lower_R_TWIST", "arm_lower_R_TWIST1", "arm_upper_R_TWIST", "arm_upper_R_TWIST1",
+    "scapula_R",
+    "jiggle_primary", "scap_AIMUP", "scap_R_AIMAT", "scap_L_AIMAT",
+    "leg_upper_L", "leg_lower_L", "ankle_L", "ball_L", "leg_upper_L_TWIST", "leg_upper_L_TWIST1",
+    "leg_upper_R", "leg_lower_R", "ankle_R", "ball_R", "leg_upper_R_TWIST", "leg_upper_R_TWIST1",
+    "wpnPivot", "wpn",
+]
+
+
+def test_layer_mask_constants_match_blender_enum_contract():
+    assert nla.LAYER_TRACK_PREFIX == "CS2 Rigs Layer"
+    assert (nla.MASK_UPPER, nla.MASK_LOWER, nla.MASK_ARMS, nla.MASK_HEAD) == (
+        "upper", "lower", "arms", "head",
+    )
+    assert len(nla.LAYER_MASKS) == 4
+    assert [item[0] for item in nla.LAYER_MASKS] == ["upper", "lower", "arms", "head"]
+    for key, label, desc in nla.LAYER_MASKS:
+        assert key and label and desc
+
+
+def test_upper_and_lower_masks_partition_every_real_cs2_agent_bone():
+    upper = {b for b in REAL_CS2_AGENT_BONES if nla.bone_in_mask(b, nla.MASK_UPPER)}
+    lower = {b for b in REAL_CS2_AGENT_BONES if nla.bone_in_mask(b, nla.MASK_LOWER)}
+    arms = {b for b in REAL_CS2_AGENT_BONES if nla.bone_in_mask(b, nla.MASK_ARMS)}
+    head = {b for b in REAL_CS2_AGENT_BONES if nla.bone_in_mask(b, nla.MASK_HEAD)}
+
+    assert upper.isdisjoint(lower)
+    assert upper | lower == set(REAL_CS2_AGENT_BONES)
+    assert arms < upper and head < upper
+    assert arms.isdisjoint(head)
+    assert arms.isdisjoint(lower) and head.isdisjoint(lower)
+
+    # Spot-check key anatomical & weapon bones.
+    for bone in ("spine_0", "spine_3", "neck_0", "head_0", "eyeball_l", "eye_target", "hand_R", "wpn", "wpnPivot", "jiggle_primary"):
+        assert nla.bone_in_mask(bone, "upper")
+        assert not nla.bone_in_mask(bone, "lower")
+    for bone in ("root_motion", "pelvis", "leg_upper_L", "leg_lower_R", "ankle_L", "ball_R", "leg_upper_L_TWIST"):
+        assert nla.bone_in_mask(bone, "lower")
+        assert not nla.bone_in_mask(bone, "upper")
+    for bone in ("clavicle_L", "arm_upper_R", "hand_L", "finger_index_0_R", "wpn", "wpnPivot", "weapon_mag"):
+        assert nla.bone_in_mask(bone, "arms")
+    for bone in ("spine_0", "spine_3", "neck_0", "head_0", "pelvis"):
+        assert not nla.bone_in_mask(bone, "arms")
+    for bone in ("neck_0", "head_0", "head_0_TWIST", "eyeball_l", "eyeball_r", "eye_target"):
+        assert nla.bone_in_mask(bone, "head")
+    assert not nla.bone_in_mask("spine_3", "head")
+    assert nla.bone_in_mask("jiggle_holster", "lower")
+    assert not nla.bone_in_mask("jiggle_holster", "upper")
+    assert not nla.bone_in_mask("spine_0", "nonexistent")
+    assert not nla.bone_in_mask("", "upper")
+
+
+def test_fcurve_bone_name_and_filter_fcurve_paths():
+    assert nla.fcurve_bone_name('pose.bones["spine_0"].rotation_quaternion') == "spine_0"
+    assert nla.fcurve_bone_name("pose.bones['hand_R'].location") == "hand_R"
+    assert nla.fcurve_bone_name('pose.bones["wpnPivot"].scale') == "wpnPivot"
+    assert nla.fcurve_bone_name("location") == ""
+    assert nla.fcurve_bone_name("") == ""
+
+    paths = [
+        'pose.bones["root_motion"].location',
+        'pose.bones["pelvis"].rotation_quaternion',
+        'pose.bones["leg_upper_L"].rotation_quaternion',
+        'pose.bones["spine_0"].rotation_quaternion',
+        'pose.bones["neck_0"].rotation_quaternion',
+        'pose.bones["head_0"].rotation_quaternion',
+        'pose.bones["clavicle_R"].rotation_quaternion',
+        'pose.bones["hand_R"].location',
+        'pose.bones["wpn"].rotation_quaternion',
+        'pose.bones["wpnPivot"].location',
+        "location",
+    ]
+    assert nla.filter_fcurve_paths(paths, "lower") == [
+        'pose.bones["root_motion"].location',
+        'pose.bones["pelvis"].rotation_quaternion',
+        'pose.bones["leg_upper_L"].rotation_quaternion',
+    ]
+    assert nla.filter_fcurve_paths(paths, "head") == [
+        'pose.bones["neck_0"].rotation_quaternion',
+        'pose.bones["head_0"].rotation_quaternion',
+    ]
+    assert nla.filter_fcurve_paths(paths, "arms") == [
+        'pose.bones["clavicle_R"].rotation_quaternion',
+        'pose.bones["hand_R"].location',
+        'pose.bones["wpn"].rotation_quaternion',
+        'pose.bones["wpnPivot"].location',
+    ]
+    assert len(nla.filter_fcurve_paths(paths, "upper")) == 7
+
+
+def test_layer_track_name_and_summary_text():
+    assert nla.layer_track_name("upper") == "CS2 Rigs Layer Upper"
+    assert nla.layer_track_name("upper", 1) == "CS2 Rigs Layer Upper"
+    assert nla.layer_track_name("upper", 2) == "CS2 Rigs Layer Upper 2"
+    assert nla.layer_track_name("lower") == "CS2 Rigs Layer Lower"
+    assert nla.layer_track_name("arms", 3) == "CS2 Rigs Layer Arms 3"
+    assert nla.layer_track_name("head") == "CS2 Rigs Layer Head"
+
+    assert nla.layer_summary_text([]) == ""
+    assert nla.layer_summary_text([("upper", "reload_ak", 1.0)]) == "Upper: reload_ak (100%)"
+    assert nla.layer_summary_text([("arms", "world/rifle/rifle_ak/reload_ak", 0.5)]) == "Arms: reload_ak (50%)"
+    assert nla.layer_summary_text([("head", "flinch_head", 1.5)]) == "Head: flinch_head (100%)"
+    assert nla.layer_summary_text([("upper", "reload_ak", 1.0), ("head", "flinch_head", 0.75)]) == "2 layers · Upper, Head"
+
+
+def test_compute_layer_repeat_and_loop_detection():
+    assert nla.compute_layer_repeat(66, 22, match_base=True) == pytest.approx(3.0)
+    assert nla.compute_layer_repeat(50, 22, match_base=True) == pytest.approx(50 / 22)
+    assert nla.compute_layer_repeat(22, 73, match_base=True) == 1.0
+    assert nla.compute_layer_repeat(66, 22, match_base=False) == 1.0
+    assert nla.compute_layer_repeat(0, 22, match_base=True) == 1.0
+    assert nla.compute_layer_repeat(66, 0, match_base=True) == 1.0
+
+    assert nla.is_looping_clip("world/rifle/_default_rifle/run_n_rifle")
+    assert nla.is_looping_clip("world/rifle/rifle_ak/idle_ak")
+    assert nla.is_looping_clip("world/shared/defuse/defuse_crouch_loop_rifle")
+    assert not nla.is_looping_clip("world/rifle/rifle_ak/reload_ak")
+    assert not nla.is_looping_clip("world/shared/flinch_chest")
+    assert not nla.is_looping_clip("world/grenade/_default_grenade/throw_overhand_grenade")
+    assert not nla.is_looping_clip("world/rifle/rifle_ak/draw_ak")
+    assert not nla.is_looping_clip("world/pistol/pistol_deagle/shoot_deagle")
+
+    assert nla.clamp_layer_blend(4, 73) == 4
+    assert nla.clamp_layer_blend(4, 5) == 2
+    assert nla.clamp_layer_blend(4, 2) == 0
+    assert nla.clamp_layer_blend(4, 1) == 0

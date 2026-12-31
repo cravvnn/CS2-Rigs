@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 
 import bpy
+from mathutils import Matrix, Vector
 
 from . import importer, weapon_rig
 from .core import clipdata
@@ -24,28 +25,61 @@ from .core.targets import held_weapon_root, is_viewmodel_arms
 from .session import Session
 
 TRACK_NAME = nla_core.TRACK_NAME
+LAYER_TRACK_PREFIX = nla_core.LAYER_TRACK_PREFIX
+LAYER_MASK_PROP = nla_core.LAYER_MASK_PROP
+LAYER_SOURCE_PROP = nla_core.LAYER_SOURCE_PROP
+LAYER_MASKS = nla_core.LAYER_MASKS
 IN_PLACE_CONSTRAINT = nla_core.IN_PLACE_CONSTRAINT
 IN_PLACE_PROP = nla_core.IN_PLACE_PROP
 DEFAULT_BLEND_FRAMES = nla_core.DEFAULT_BLEND_FRAMES
 
 
+def is_layer_track(track: bpy.types.NlaTrack) -> bool:
+    """True for bone-masked CS2 Rigs animation layer tracks."""
+    return track.name == LAYER_TRACK_PREFIX or track.name.startswith(LAYER_TRACK_PREFIX + " ")
+
+
+def layer_tracks(obj: bpy.types.Object) -> list[bpy.types.NlaTrack]:
+    anim = obj.animation_data if obj is not None else None
+    return [track for track in anim.nla_tracks if is_layer_track(track)] if anim is not None else []
+
+
 def is_chain_track(track: bpy.types.NlaTrack) -> bool:
-    """True for the CS2 Rigs tracks this add-on owns, and only those."""
-    return track.name == TRACK_NAME or track.name.startswith(TRACK_NAME + " ")
+    """True for the base CS2 Rigs chain tracks (excluding upper/lower layer tracks)."""
+    return (track.name == TRACK_NAME or track.name.startswith(TRACK_NAME + " ")) and not is_layer_track(track)
 
 
 def chain_tracks(obj: bpy.types.Object) -> list[bpy.types.NlaTrack]:
-    anim = obj.animation_data
+    anim = obj.animation_data if obj is not None else None
     return [track for track in anim.nla_tracks if is_chain_track(track)] if anim is not None else []
 
 
 def _new_track(obj: bpy.types.Object) -> bpy.types.NlaTrack:
-    """A fresh track on top of the stack: CS2 Rigs, CS2 Rigs 2, CS2 Rigs 3..."""
+    """A fresh base track below any layer tracks: CS2 Rigs, CS2 Rigs 2, CS2 Rigs 3..."""
+    anim = obj.animation_data or obj.animation_data_create()
+    used = {track.name for track in anim.nla_tracks}
+    existing_chain = chain_tracks(obj)
+    has_layer = bool(layer_tracks(obj))
+    number = 1
+    while True:
+        name = TRACK_NAME if number == 1 else f"{TRACK_NAME} {number}"
+        if name not in used:
+            if has_layer and existing_chain:
+                track = anim.nla_tracks.new(prev=existing_chain[-1])
+            else:
+                track = anim.nla_tracks.new()
+            track.name = name
+            return track
+        number += 1
+
+
+def _new_layer_track(obj: bpy.types.Object, mask: str) -> bpy.types.NlaTrack:
+    """A fresh bone-masked layer track on top of the stack, above all base chain tracks."""
     anim = obj.animation_data or obj.animation_data_create()
     used = {track.name for track in anim.nla_tracks}
     number = 1
     while True:
-        name = TRACK_NAME if number == 1 else f"{TRACK_NAME} {number}"
+        name = nla_core.layer_track_name(mask, number)
         if name not in used:
             track = anim.nla_tracks.new()
             track.name = name
@@ -234,24 +268,31 @@ def append_clip(
 
 
 def clear(armature: bpy.types.Object, scene: bpy.types.Scene | None = None) -> int:
-    """Remove the CS2 Rigs tracks and put the chain's first clip back as a normal single action.
+    """Remove all CS2 Rigs chain and layer tracks and restore the chain's first clip as a single action.
 
     Returns how many tracks were removed. Other NLA tracks (the base clips the
     glTF importer leaves behind) are left alone.
     """
-    removed = 0
+    removed = clear_layers(armature)
     first_action = None
     first_slot = None
     strips = chain_strips(armature)
     if strips:
         first_action, first_slot = strips[0].action, strips[0].action_slot
+    discarded: set[bpy.types.Action] = set()
     for track in chain_tracks(armature):
+        for strip in track.strips:
+            if strip.action is not None:
+                discarded.add(strip.action)
         armature.animation_data.nla_tracks.remove(track)
         removed += 1
 
     weapon = held_weapon_root(armature)
     if weapon is not None and weapon.type == "ARMATURE":
         for track in chain_tracks(weapon):
+            for strip in track.strips:
+                if strip.action is not None:
+                    discarded.add(strip.action)
             weapon.animation_data.nla_tracks.remove(track)
             removed += 1
 
@@ -291,7 +332,497 @@ def clear(armature: bpy.types.Object, scene: bpy.types.Scene | None = None) -> i
             else bool(weapon.animation_data and weapon.animation_data.action is not None)
         )
         weapon_rig.set_clip_mode(weapon, has_weapon_clip)
+    _cleanup_unused_actions(discarded)
     return removed
+
+
+# --- Bone-masked NLA layering ------------------------------------------------
+
+
+def _action_fcurve_collections(action: bpy.types.Action) -> list:
+    """Return every F-curve collection on a Blender 5.3 layered Action (with legacy fallback)."""
+    collections: list = []
+    layers = getattr(action, "layers", None)
+    if layers:
+        for layer in layers:
+            for strip in getattr(layer, "strips", ()):
+                for bag in getattr(strip, "channelbags", ()):
+                    fcurves = getattr(bag, "fcurves", None)
+                    if fcurves is not None:
+                        collections.append(fcurves)
+    if not collections:
+        legacy = getattr(action, "fcurves", None)
+        if legacy is not None:
+            collections.append(legacy)
+    return collections
+
+
+def _mask_action(source: bpy.types.Action, mask: str, clip: str) -> bpy.types.Action:
+    """Clone `source` and keep only F-curves targeting bones in `mask`."""
+    masked = source.copy()
+    short = _strip_name(source)
+    masked.name = f"{short} [{mask}]"
+    masked[LAYER_MASK_PROP] = mask
+    masked[LAYER_SOURCE_PROP] = clip
+    masked[importer.CLIP_KEY_PROP] = clip
+    masked.use_fake_user = False
+
+    f_start, f_end = source.frame_range
+    masked.use_frame_range = True
+    masked.frame_start = float(f_start)
+    masked.frame_end = float(f_end)
+
+    for fcurves in _action_fcurve_collections(masked):
+        doomed = [
+            fc
+            for fc in list(fcurves)
+            if not nla_core.bone_in_mask(nla_core.fcurve_bone_name(fc.data_path), mask)
+        ]
+        for fc in doomed:
+            fcurves.remove(fc)
+    return masked
+
+
+def _rewrite_bone_curves(
+    action: bpy.types.Action,
+    bone_name: str,
+    frames: list[int],
+    *,
+    rotations: list | None = None,
+    locations: list | None = None,
+) -> None:
+    """Replace rotation_quaternion and/or location F-curves for `bone_name` on `action`."""
+    collections = _action_fcurve_collections(action)
+    if not collections:
+        return
+    fcurves = collections[0]
+    rot_path = f'pose.bones["{bone_name}"].rotation_quaternion'
+    loc_path = f'pose.bones["{bone_name}"].location'
+
+    def _write_channel(data_path: str, count: int, values_per_frame) -> None:
+        for coll in collections:
+            for fc in [c for c in list(coll) if c.data_path == data_path]:
+                coll.remove(fc)
+        for axis in range(count):
+            fc = fcurves.new(data_path, index=axis)
+            fc.keyframe_points.add(len(frames))
+            for idx, (frame, vec) in enumerate(zip(frames, values_per_frame)):
+                kp = fc.keyframe_points[idx]
+                kp.co = (float(frame), float(vec[axis]))
+                kp.interpolation = "LINEAR"
+            fc.update()
+
+    if rotations is not None:
+        _write_channel(rot_path, 4, rotations)
+    if locations is not None:
+        _write_channel(loc_path, 3, locations)
+
+
+def _compensate_upper_pelvis_alignment(
+    context: bpy.types.Context,
+    armature: bpy.types.Object,
+    source_action: bpy.types.Action,
+    source_slot,
+    masked_action: bpy.types.Action,
+    start: int,
+    length: int,
+) -> None:
+    """Counter-rotate `spine_0` and track `wpnPivot` against the base pelvis so hands stay locked on the weapon.
+
+    In CS2's third-person skeleton, `spine_0` is parented to `pelvis` (lower body)
+    while `wpnPivot` -> `wpn` is parented to `root_motion`. Locomotion clips twist
+    `pelvis` by 30-45 degrees while counter-rotating `spine_0` to keep the torso
+    facing downrange. Re-expressing `spine_0`'s rotation and `wpnPivot`'s offset
+    relative to the base stack's `pelvis` keeps lower-body legs 100% untouched while
+    keeping the upper body aimed forward and the hands locked onto the weapon grip.
+    """
+    bones = armature.data.bones
+    pose_bones = armature.pose.bones
+    if "pelvis" not in bones or "spine_0" not in bones:
+        return
+    if bones["spine_0"].parent is None or bones["spine_0"].parent.name != "pelvis":
+        return
+
+    anim = armature.animation_data
+    if anim is None or not chain_tracks(armature):
+        return
+
+    has_wpn_pivot = "wpnPivot" in bones and "wpnPivot" in pose_bones
+    scene = context.scene
+    saved_frame = scene.frame_current
+    saved_subframe = scene.frame_subframe
+    saved_action = anim.action
+    saved_slot = anim.action_slot
+    saved_nla_states = [(track, track.mute) for track in anim.nla_tracks]
+
+    rest_pelvis = bones["pelvis"].matrix_local
+    rest_spine0 = bones["spine_0"].matrix_local
+    pelvis_to_spine0 = rest_pelvis.inverted() @ rest_spine0
+    pelvis_to_spine0_3x3_inv = pelvis_to_spine0.to_3x3().inverted()
+
+    if has_wpn_pivot:
+        wpn_parent_bone = bones["wpnPivot"].parent
+        rest_wpn_parent = wpn_parent_bone.matrix_local if wpn_parent_bone is not None else Matrix.Identity(4)
+        wpn_parent_to_pivot_inv = (rest_wpn_parent.inverted() @ bones["wpnPivot"].matrix_local).inverted()
+        wpn_parent_name = wpn_parent_bone.name if wpn_parent_bone is not None else ""
+    else:
+        wpn_parent_to_pivot_inv = None
+        wpn_parent_name = ""
+
+    frames = list(range(0, max(1, int(length)) + 1))
+
+    try:
+        # 1. Sample the base NLA chain (no active action, layer tracks muted).
+        anim.action = None
+        for track, _was_muted in saved_nla_states:
+            track.mute = is_layer_track(track)
+        base_pelvis_mats: list[Matrix] = []
+        base_wpn_parent_mats: list[Matrix] = []
+        for frame in frames:
+            scene.frame_set(start + frame)
+            context.view_layer.update()
+            base_pelvis_mats.append(pose_bones["pelvis"].matrix.copy())
+            if has_wpn_pivot:
+                base_wpn_parent_mats.append(
+                    pose_bones[wpn_parent_name].matrix.copy() if wpn_parent_name else Matrix.Identity(4)
+                )
+
+        # 2. Sample the source upper-body clip alone to read its authored world-space torso & weapon poses.
+        for track, _was_muted in saved_nla_states:
+            track.mute = True
+        anim.action = source_action
+        chosen = _slot_for(source_action, source_slot)
+        if chosen is not None:
+            anim.action_slot = chosen
+
+        new_spine0_rots = []
+        new_wpn_locs = []
+        new_wpn_rots = []
+        prev_s0_q = None
+        prev_wpn_q = None
+
+        for idx, frame in enumerate(frames):
+            scene.frame_set(frame)
+            context.view_layer.update()
+            src_spine0_mat = pose_bones["spine_0"].matrix.copy()
+            src_spine0_loc_basis = pose_bones["spine_0"].location.copy()
+            base_pelvis_mat = base_pelvis_mats[idx]
+
+            # Counter-rotate spine_0 so its armature-space orientation matches the source clip.
+            rot_basis_3x3 = pelvis_to_spine0_3x3_inv @ base_pelvis_mat.to_3x3().inverted() @ src_spine0_mat.to_3x3()
+            s0_q = rot_basis_3x3.to_quaternion().normalized()
+            if prev_s0_q is not None and s0_q.dot(prev_s0_q) < 0.0:
+                s0_q = -s0_q
+            prev_s0_q = s0_q
+            new_spine0_rots.append((s0_q.w, s0_q.x, s0_q.y, s0_q.z))
+
+            if has_wpn_pivot:
+                # Compute where spine_0's head lands on top of the base pelvis, and translate wpnPivot by the exact delta.
+                comp_spine0_head = (base_pelvis_mat @ pelvis_to_spine0 @ Matrix.Translation(src_spine0_loc_basis)).translation
+                delta_pos = comp_spine0_head - src_spine0_mat.translation
+                src_wpn_mat = pose_bones["wpnPivot"].matrix.copy()
+                target_wpn_mat = Matrix.Translation(delta_pos) @ src_wpn_mat
+                basis_wpn = wpn_parent_to_pivot_inv @ base_wpn_parent_mats[idx].inverted() @ target_wpn_mat
+                w_loc = basis_wpn.to_translation()
+                w_q = basis_wpn.to_quaternion().normalized()
+                if prev_wpn_q is not None and w_q.dot(prev_wpn_q) < 0.0:
+                    w_q = -w_q
+                prev_wpn_q = w_q
+                new_wpn_locs.append((w_loc.x, w_loc.y, w_loc.z))
+                new_wpn_rots.append((w_q.w, w_q.x, w_q.y, w_q.z))
+    finally:
+        for track, was_muted in saved_nla_states:
+            track.mute = was_muted
+        anim.action = saved_action
+        if saved_action is not None and saved_slot is not None:
+            anim.action_slot = saved_slot
+        scene.frame_set(saved_frame, subframe=saved_subframe)
+        context.view_layer.update()
+
+    _rewrite_bone_curves(masked_action, "spine_0", frames, rotations=new_spine0_rots)
+    if has_wpn_pivot and new_wpn_locs:
+        _rewrite_bone_curves(masked_action, "wpnPivot", frames, locations=new_wpn_locs, rotations=new_wpn_rots)
+
+
+def _apply_strip_influence(strip: bpy.types.NlaStrip, influence: float) -> None:
+    """Apply a live layer influence (0..1) compatible with Blender 5.3 NLA evaluation."""
+    val = max(0.0, min(1.0, float(influence)))
+    if val >= 0.9999:
+        strip.use_animated_influence = False
+        strip.influence = 1.0
+        return
+    strip.use_animated_influence = True
+    fcurve = strip.fcurves.find("influence")
+    if fcurve is not None:
+        fcurve.keyframe_points.clear()
+    strip.influence = val
+
+
+def _read_strip_influence(strip: bpy.types.NlaStrip) -> float:
+    if not strip.use_animated_influence:
+        return 1.0
+    return max(0.0, min(1.0, float(strip.influence)))
+
+
+def _place_layer_strip(
+    track: bpy.types.NlaTrack,
+    action: bpy.types.Action,
+    start: int,
+    length: int,
+    *,
+    repeat: float = 1.0,
+    blend: int = 0,
+    influence: float = 1.0,
+    slot=None,
+) -> bpy.types.NlaStrip:
+    """Place a bone-masked layer strip with REPLACE + NOTHING extrapolation and symmetric blends."""
+    strip = track.strips.new(_strip_name(action), int(start), action)
+    chosen = _slot_for(action, slot)
+    if chosen is not None:
+        strip.action_slot = chosen
+    strip.blend_type = "REPLACE"
+    strip.extrapolation = "NOTHING"
+    strip.use_auto_blend = False
+    strip.scale = 1.0
+    strip.repeat = max(1.0, float(repeat))
+    strip.frame_start = float(start)
+    strip.frame_end = float(start) + float(max(1, int(length))) * strip.repeat
+    strip.blend_in = float(max(0, int(blend)))
+    strip.blend_out = float(max(0, int(blend)))
+    _apply_strip_influence(strip, influence)
+    return strip
+
+
+def _layer_strips(obj: bpy.types.Object | None) -> list[bpy.types.NlaStrip]:
+    if obj is None:
+        return []
+    return [strip for track in layer_tracks(obj) for strip in track.strips]
+
+
+def _track_mask_key(track: bpy.types.NlaTrack, strip: bpy.types.NlaStrip) -> str:
+    action = strip.action
+    if action is not None:
+        prop = str(action.get(LAYER_MASK_PROP, "") or "").strip().lower()
+        if prop:
+            return prop
+    suffix = track.name.removeprefix(LAYER_TRACK_PREFIX).strip()
+    token = suffix.split()[0].lower() if suffix else ""
+    return token or nla_core.MASK_UPPER
+
+
+def has_layers(armature: bpy.types.Object) -> bool:
+    """True when the armature has at least one bone-masked CS2 Rigs layer strip."""
+    return bool(_layer_strips(armature))
+
+
+def layer_summary(armature: bpy.types.Object) -> str:
+    """Human-readable summary of active NLA layers on `armature`, or '' when there are none."""
+    entries: list[tuple[str, str, float]] = []
+    for track in layer_tracks(armature):
+        for strip in track.strips:
+            mask = _track_mask_key(track, strip)
+            source = ""
+            if strip.action is not None:
+                source = str(strip.action.get(LAYER_SOURCE_PROP, "") or "")
+            clip_name = source or strip.name
+            entries.append((mask, clip_name, _read_strip_influence(strip)))
+    return nla_core.layer_summary_text(entries)
+
+
+def layer_influence(armature: bpy.types.Object) -> float:
+    """Current influence (0..1) of the top layer strip on `armature`, default 1.0."""
+    strips = _layer_strips(armature)
+    if not strips:
+        return 1.0
+    return _read_strip_influence(strips[-1])
+
+
+def set_layer_influence(armature: bpy.types.Object, influence: float) -> int:
+    """Update influence (0..1) on all layer strips for `armature` (and its held weapon) live."""
+    val = max(0.0, min(1.0, float(influence)))
+    updated = 0
+    for strip in _layer_strips(armature):
+        _apply_strip_influence(strip, val)
+        updated += 1
+    weapon = held_weapon_root(armature)
+    if weapon is not None and weapon.type == "ARMATURE":
+        for strip in _layer_strips(weapon):
+            _apply_strip_influence(strip, val)
+            updated += 1
+        if updated:
+            weapon.update_tag()
+    if updated:
+        armature.update_tag()
+        scene = getattr(bpy.context, "scene", None)
+        if scene is not None:
+            scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
+        view_layer = getattr(bpy.context, "view_layer", None)
+        if view_layer is not None:
+            view_layer.update()
+    return updated
+
+
+def _cleanup_unused_actions(candidates: set[bpy.types.Action]) -> int:
+    """Remove 0-user actions from `candidates` plus any 0-user masked layer clones."""
+    removed = 0
+    to_check = set(candidates)
+    for action in list(bpy.data.actions):
+        if action.get(LAYER_MASK_PROP):
+            to_check.add(action)
+    for action in list(to_check):
+        try:
+            if action.users == 0 and not action.use_fake_user:
+                bpy.data.actions.remove(action)
+                removed += 1
+        except ReferenceError:
+            continue
+    return removed
+
+
+def clear_layers(armature: bpy.types.Object) -> int:
+    """Remove only bone-masked layer tracks and free 0-user masked actions, keeping the base chain intact."""
+    removed = 0
+    discarded: set[bpy.types.Action] = set()
+    for track in layer_tracks(armature):
+        for strip in track.strips:
+            if strip.action is not None:
+                discarded.add(strip.action)
+        armature.animation_data.nla_tracks.remove(track)
+        removed += 1
+
+    weapon = held_weapon_root(armature)
+    if weapon is not None and weapon.type == "ARMATURE":
+        for track in layer_tracks(weapon):
+            for strip in track.strips:
+                if strip.action is not None:
+                    discarded.add(strip.action)
+            weapon.animation_data.nla_tracks.remove(track)
+            removed += 1
+        wanim = weapon.animation_data
+        has_weapon_clip = bool(
+            wanim is not None
+            and (wanim.action is not None or any(t.strips for t in wanim.nla_tracks))
+        )
+        if not has_weapon_clip:
+            _rest_pose(weapon)
+        if weapon_rig.has_rig(weapon):
+            weapon_rig.set_clip_mode(weapon, has_weapon_clip)
+        if removed:
+            weapon.update_tag()
+
+    _cleanup_unused_actions(discarded)
+    if removed:
+        armature.update_tag()
+        scene = getattr(bpy.context, "scene", None)
+        if scene is not None:
+            scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
+        view_layer = getattr(bpy.context, "view_layer", None)
+        if view_layer is not None:
+            view_layer.update()
+    return removed
+
+
+def layer_clip(
+    context: bpy.types.Context,
+    session: Session,
+    armature: bpy.types.Object,
+    clip: str,
+    *,
+    mask: str = nla_core.MASK_UPPER,
+    start_frame: int | None = None,
+    blend_frames: int = DEFAULT_BLEND_FRAMES,
+    influence: float = 1.0,
+    match_base_length: bool = True,
+) -> bpy.types.Action:
+    """Layer a bone-masked clip on a dedicated NLA track above the base locomotion chain."""
+    if mask not in nla_core.VALID_LAYER_MASKS:
+        raise ValueError(f"Unknown NLA layer mask {mask!r}; expected one of {sorted(nla_core.VALID_LAYER_MASKS)}.")
+    if armature is None or armature.type != "ARMATURE":
+        raise RuntimeError("Select an imported third-person agent armature before layering clips.")
+    if is_viewmodel_arms(armature):
+        raise RuntimeError("Upper/Lower NLA layering is for third-person agent rigs, not first-person arms.")
+
+    anim = armature.animation_data or armature.animation_data_create()
+    weapon = held_weapon_root(armature)
+    if weapon is not None and weapon.type != "ARMATURE":
+        weapon = None
+
+    # Push any single active base clip onto the base CS2 Rigs track first so locomotion keeps playing underneath.
+    if not chain_tracks(armature) and anim.action is not None:
+        base_start_push = max(0, math.floor(anim.action.frame_range[0]))
+        _push_active(armature, base_start_push)
+        if weapon is not None:
+            _push_active(weapon, base_start_push)
+
+    summary = chain_summary(armature)
+    if summary is not None:
+        _count, base_start, base_end = summary
+        base_span = max(1, base_end - base_start)
+    else:
+        base_start, base_span = 0, 0
+
+    action = importer.load_clip(context, session, armature, clip, fit_range=False)
+    source_slot = anim.action_slot
+    layer_length = _clip_length(action)
+
+    weapon_action = (
+        weapon.animation_data.action
+        if weapon is not None and weapon.animation_data is not None
+        else None
+    )
+    weapon_slot = (
+        weapon.animation_data.action_slot
+        if weapon_action is not None and weapon is not None and weapon.animation_data is not None
+        else None
+    )
+
+    masked = _mask_action(action, mask, clip)
+    _clear_active(armature)
+    _clear_active(weapon)
+
+    start = int(base_start) if start_frame is None else max(0, int(start_frame))
+    if mask == nla_core.MASK_UPPER and chain_tracks(armature):
+        _compensate_upper_pelvis_alignment(context, armature, action, source_slot, masked, start, layer_length)
+    should_repeat = bool(match_base_length) and base_span > 0 and nla_core.is_looping_clip(clip)
+    repeat = nla_core.compute_layer_repeat(base_span, layer_length, match_base=should_repeat)
+    total_length = max(1, int(round(layer_length * repeat)))
+    blend = nla_core.clamp_layer_blend(blend_frames, total_length)
+
+    track = _new_layer_track(armature, mask)
+    strip = _place_layer_strip(
+        track,
+        masked,
+        start,
+        layer_length,
+        repeat=repeat,
+        blend=blend,
+        influence=influence,
+        slot=source_slot,
+    )
+
+    # Sync secondary weapon-part tracks (e.g. AK magazine & bolt) onto a matching weapon layer track.
+    if mask in (nla_core.MASK_UPPER, nla_core.MASK_ARMS) and weapon is not None and weapon_action is not None:
+        weapon_track = _new_layer_track(weapon, mask)
+        _place_layer_strip(
+            weapon_track,
+            weapon_action,
+            start,
+            layer_length,
+            repeat=repeat,
+            blend=blend,
+            influence=influence,
+            slot=weapon_slot,
+        )
+        if weapon_rig.has_rig(weapon):
+            weapon_rig.set_clip_mode(weapon, True)
+        weapon.update_tag()
+
+    context.scene.frame_start = min(context.scene.frame_start, math.floor(strip.frame_start))
+    context.scene.frame_end = max(context.scene.frame_end, math.ceil(strip.frame_end))
+    armature.update_tag()
+    context.scene.frame_set(context.scene.frame_current, subframe=context.scene.frame_subframe)
+    context.view_layer.update()
+    return masked
 
 
 # --- In-Place ----------------------------------------------------------------

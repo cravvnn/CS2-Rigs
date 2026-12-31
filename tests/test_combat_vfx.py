@@ -525,3 +525,166 @@ def test_detect_fire_frames_and_pick_exported_texture(tmp_path):
     assert vfx.pick_exported_texture(seq2_dir, v_path, frame=1).name == "vistasmokev1_emods_seq0_2.png"
     assert vfx.pick_exported_texture(seq2_dir, v_path, frame=2).name == "vistasmokev1_emods_seq0_10.png"
     assert vfx.pick_exported_texture(tmp_path / "missing", vfx.TEX_MUZZLE_STAR) is None
+
+
+def test_core_combat_vfx_has_no_blender_imports():
+    import ast
+
+    src = Path(vfx.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    forbidden = {"bpy", "bmesh", "mathutils", "gpu", "blf"}
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert imported.isdisjoint(forbidden), f"Forbidden imports in core/combat_vfx.py: {imported & forbidden}"
+
+
+def test_vfx_state_backwards_compat_and_rpm_fields():
+    assert vfx.MAX_RPM_BURST_SHOTS == 30
+    assert [m[0] for m in vfx.FIRE_MODES] == [
+        vfx.FIRE_MODE_SINGLE,
+        vfx.FIRE_MODE_BURST3,
+        vfx.FIRE_MODE_SPRAY,
+        vfx.FIRE_MODE_FULL_AUTO,
+    ]
+    for item in vfx.FIRE_MODES:
+        assert len(item) == 3 and all(isinstance(s, str) and s for s in item)
+
+    # Legacy v0.11 JSON payload without fire_mode / recoil_kick / tracer_every.
+    legacy_json = json.dumps(
+        {
+            "weapon_key": "ak47",
+            "preset": "burst",
+            "mode": "burst",
+            "fire_frame": 12,
+            "burst_count": 5,
+            "shot_phase": 0.18,
+            "intensity": 1.1,
+            "scale": 1.0,
+            "floor_z": 0.0,
+            "seed": 3,
+            "suppressed": False,
+            "muzzle_on": True,
+            "light_on": True,
+            "shells_on": True,
+            "tracer_on": True,
+            "smoke_on": True,
+        }
+    )
+    restored = vfx.VfxState.from_json(legacy_json)
+    assert restored.weapon_key == "ak47"
+    assert restored.fire_frame == 12
+    assert restored.burst_count == 5
+    assert restored.fire_mode == vfx.FIRE_MODE_BURST3
+    assert restored.recoil_kick is True
+    assert restored.tracer_every == 0
+
+    # Roundtrip with explicit Wave C fields.
+    full = vfx.VfxState(
+        weapon_key="mp9",
+        mode=vfx.MODE_BURST,
+        fire_frame=20,
+        burst_count=15,
+        fire_mode=vfx.FIRE_MODE_FULL_AUTO,
+        recoil_kick=False,
+        tracer_every=1,
+    )
+    assert vfx.VfxState.from_json(full.to_json()) == full
+    bad_mode = vfx.VfxState.from_json({"weapon_key": "ak47", "fire_mode": "invalid"})
+    assert bad_mode.fire_mode == vfx.FIRE_MODE_BURST3
+
+
+def test_build_rpm_burst_plan_ak47_mp9_awp():
+    ak = vfx.fallback_profile("ak47")
+    mp9 = vfx.fallback_profile("mp9")
+    awp = vfx.fallback_profile("awp")
+    elite = vfx.fallback_profile("elite")
+
+    # AK-47: 600 RPM (0.100s -> 3.0 frames/shot at 30 fps), full_auto default = 15 rounds.
+    ak_plan = vfx.build_rpm_burst_plan(ak, start_frame=10.0, fps=30.0, fire_mode=vfx.FIRE_MODE_FULL_AUTO, seed=7)
+    assert len(ak_plan) == 15
+    assert ak_plan == vfx.build_rpm_burst_plan(
+        ak, start_frame=10.0, fps=30.0, fire_mode=vfx.FIRE_MODE_FULL_AUTO, seed=7
+    )
+    assert [e.frame for e in ak_plan] == pytest.approx([10.0 + i * 3.0 for i in range(15)])
+    assert [e.time_sec for e in ak_plan] == pytest.approx([i * 0.1 for i in range(15)])
+    # Real CS2 rifle tracer cadence: every 3rd round (indices 0, 3, 6, 9, 12).
+    assert [e.index for e in ak_plan if e.has_tracer] == [0, 3, 6, 9, 12]
+    # Vertical climb rises over sustained fire and yaw alternates left/right.
+    assert ak_plan[0].recoil_pitch_deg > 0.0
+    assert ak_plan[-1].recoil_pitch_deg > ak_plan[0].recoil_pitch_deg
+    assert all(e.recoil_kick_m > 0.0 for e in ak_plan)
+    yaws = [e.recoil_yaw_deg for e in ak_plan]
+    assert min(yaws) < 0.0 and max(yaws) > 0.0
+
+    # tracer_every=1 forces tracers on every shot.
+    ak_all_tracers = vfx.build_rpm_burst_plan(ak, start_frame=1.0, fps=30.0, shots=6, tracer_every=1)
+    assert all(e.has_tracer for e in ak_all_tracers)
+
+    # MP9: 857 RPM (0.070s -> 2.1 frames/shot at 30 fps).
+    mp9_plan = vfx.build_rpm_burst_plan(mp9, start_frame=1.0, fps=30.0, fire_mode=vfx.FIRE_MODE_SPRAY, shots=10)
+    assert len(mp9_plan) == 10
+    assert mp9.rpm == 857
+    assert mp9_plan[1].frame - mp9_plan[0].frame == pytest.approx(2.1)
+    assert mp9_plan[-1].frame == pytest.approx(1.0 + 9 * 2.1)
+    assert [e.index for e in mp9_plan if e.has_tracer] == [0, 3, 6, 9]
+
+    # AWP: 41 RPM (1.455s -> 43.65 frames/shot at 30 fps), tracer on every shot.
+    awp_plan = vfx.build_rpm_burst_plan(awp, start_frame=5.0, fps=30.0, fire_mode=vfx.FIRE_MODE_BURST3)
+    assert len(awp_plan) == 3
+    assert awp.rpm == 41
+    assert awp_plan[1].frame - awp_plan[0].frame == pytest.approx(43.65)
+    assert all(e.has_tracer for e in awp_plan)
+
+    # Default shots per mode & 30-round cap.
+    assert len(vfx.build_rpm_burst_plan(ak, fire_mode=vfx.FIRE_MODE_SINGLE)) == 1
+    assert len(vfx.build_rpm_burst_plan(ak, fire_mode=vfx.FIRE_MODE_BURST3)) == 3
+    assert len(vfx.build_rpm_burst_plan(ak, fire_mode=vfx.FIRE_MODE_SPRAY)) == 8
+    assert len(vfx.build_rpm_burst_plan(ak, fire_mode=vfx.FIRE_MODE_FULL_AUTO)) == 15
+    assert len(vfx.build_rpm_burst_plan(ak, shots=99)) == vfx.MAX_RPM_BURST_SHOTS
+
+    # Dual Berettas alternate barrels.
+    elite_plan = vfx.build_rpm_burst_plan(elite, shots=4)
+    assert [e.barrel for e in elite_plan] == [0, 1, 0, 1]
+
+
+def test_recoil_curve_samples_and_rpm_summary():
+    assert vfx.recoil_curve_samples([], cycle_time=0.1, fps=30.0) == []
+
+    ak = vfx.fallback_profile("ak47")
+    ak_plan = vfx.build_rpm_burst_plan(ak, start_frame=10.0, fps=30.0, fire_mode=vfx.FIRE_MODE_FULL_AUTO, seed=2)
+    samples = vfx.recoil_curve_samples(ak_plan, cycle_time=ak.cycle_time, fps=30.0)
+    assert len(samples) > len(ak_plan) + 2
+    # Frames strictly increasing.
+    frames = [s[0] for s in samples]
+    assert frames == sorted(frames) and len(set(frames)) == len(frames)
+    # Starts and ends cleanly at zero recoil.
+    assert samples[0][1:] == (0.0, 0.0, 0.0)
+    assert samples[-1][1:] == (0.0, 0.0, 0.0)
+    assert samples[-1][0] > ak_plan[-1].frame
+    # Every shot frame has a non-zero kick sample matching the event's pitch & kick.
+    by_frame = {round(s[0], 4): s for s in samples}
+    for ev in ak_plan:
+        s = by_frame[round(ev.frame, 4)]
+        assert s[1] == pytest.approx(math.radians(ev.recoil_pitch_deg))
+        assert s[2] == pytest.approx(math.radians(ev.recoil_yaw_deg))
+        assert s[3] == pytest.approx(ev.recoil_kick_m)
+
+    # Slow-cycling AWP recovers cleanly to zero between shots as well.
+    awp = vfx.fallback_profile("awp")
+    awp_plan = vfx.build_rpm_burst_plan(awp, start_frame=1.0, fps=30.0, shots=2)
+    awp_samples = vfx.recoil_curve_samples(awp_plan, cycle_time=awp.cycle_time, fps=30.0)
+    between = [s for s in awp_samples if awp_plan[0].frame < s[0] < awp_plan[1].frame]
+    assert any(s[1:] == (0.0, 0.0, 0.0) for s in between)
+    assert awp_samples[-1][1:] == (0.0, 0.0, 0.0)
+
+    # rpm_summary formatting.
+    assert vfx.rpm_summary(ak, 15, fps=30.0) == "AK-47 · 600 RPM (3.0 fr/shot · 15 shots = 1.5s)"
+    mp9 = vfx.fallback_profile("mp9")
+    assert vfx.rpm_summary(mp9, 10, fps=30.0) == "MP9 · 857 RPM (2.1 fr/shot · 10 shots = 0.7s)"
+    awp_str = vfx.rpm_summary(awp, 1, fps=30.0)
+    assert awp_str.startswith("AWP · 41 RPM (") and "1 shot = 1.5s)" in awp_str
