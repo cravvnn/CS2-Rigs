@@ -2379,3 +2379,144 @@ def cuff_profile_fit(
         max_scale=float(cap),
         center=(round(u0, 6), round(v0, 6)),
     )
+
+
+# --------------------------------------------------------------------------- #
+# forearm & upper-arm skinning repair (Valve authoring bug detection + LBS twist split)
+# --------------------------------------------------------------------------- #
+FOREARM_TWIST_RAMP_START_T = 0.22
+FOREARM_TWIST_RAMP_END_T = 0.96
+FOREARM_TWIST_RAMP_MAX = 0.85
+
+
+@dataclass(frozen=True)
+class ForearmRepairPlan:
+    """Data-driven skinning repair flags for one arm side of a third-person agent."""
+
+    swap_lower: bool = False
+    swap_upper: bool = False
+    missing_wrist_twist1: bool = False
+    zero_twist0: bool = False
+    stiff_forearm: bool = False
+
+    @property
+    def needs_repair(self) -> bool:
+        return (
+            self.swap_lower
+            or self.swap_upper
+            or self.missing_wrist_twist1
+            or self.zero_twist0
+        )
+
+
+def detect_forearm_anomalies(
+    *,
+    prox_n: int,
+    prox_lower: float,
+    prox_twist1: float,
+    mid_n: int,
+    mid_lower: float,
+    mid_twist0: float,
+    wrist_n: int,
+    wrist_twist0: float,
+    wrist_twist1: float,
+    wrist_hand: float,
+    dist_upper_n: int = 0,
+    dist_upper: float = 1.0,
+    dist_upper_twist1: float = 0.0,
+    has_twists: bool = True,
+) -> ForearmRepairPlan:
+    """Detect Valve arm-skinning defects strictly from per-side bone-weight averages.
+
+    Catches three verified CS2 third-person body authoring bugs without hardcoding
+    agent names:
+    - `swap_lower`: `arm_lower_*_TWIST1` painted onto the proximal forearm/elbow
+      where `arm_lower_*` belongs (`prox_twist1 > 0.60`, `prox_lower < 0.10`), e.g.
+      Crasswater & Arno right arm.
+    - `swap_upper`: `arm_upper_*_TWIST1` dominating the distal bicep/elbow
+      (`dist_upper_twist1 > 0.42` and `> dist_upper`), e.g. Crasswater & Arno R,
+      Jungle Raider `varianta` L.
+    - `missing_wrist_twist1`: 3-DOF `hand_*` painted onto the bare wrist with
+      virtually no `arm_lower_*_TWIST1` (`wrist_hand > 0.35`, `wrist_twist1 < 0.05`).
+    - `zero_twist0` / `stiff_forearm`: intermediate 50% `arm_lower_*_TWIST` left
+      unweighted (`mid_twist0 < 0.02`, `wrist_twist0 < 0.05`), causing severe LBS
+      candy-wrapper collapse on wrist twists (e.g. `tm_professional`, `tm_phoenix`,
+      `tm_balkan`, `tm_jungle_raider_variantd..f`).
+    """
+    swap_lower = prox_n >= 10 and prox_twist1 > 0.60 and prox_lower < 0.10
+    swap_upper = (
+        dist_upper_n >= 10
+        and dist_upper_twist1 > 0.42
+        and dist_upper_twist1 > dist_upper
+    )
+    # After a lower-arm swap moves TWIST1 -> arm_lower, the wrist has ~0 TWIST1 left.
+    eff_wrist_twist1 = 0.0 if swap_lower else wrist_twist1
+    missing_wrist_twist1 = (
+        has_twists
+        and wrist_n >= 10
+        and wrist_hand > 0.35
+        and eff_wrist_twist1 < 0.05
+    )
+    zero_twist0 = (
+        has_twists
+        and mid_n >= 10
+        and mid_twist0 < 0.02
+        and (wrist_n == 0 or wrist_twist0 < 0.05)
+    )
+    eff_mid_lower = (1.0 - mid_twist0) if swap_lower else mid_lower
+    stiff_forearm = zero_twist0 and eff_mid_lower > 0.60
+    return ForearmRepairPlan(
+        swap_lower=swap_lower,
+        swap_upper=swap_upper,
+        missing_wrist_twist1=missing_wrist_twist1,
+        zero_twist0=zero_twist0,
+        stiff_forearm=stiff_forearm,
+    )
+
+
+def target_forearm_twist_frac(
+    t: float,
+    native_frac: float,
+    *,
+    stiff: bool,
+    ramp_start: float = FOREARM_TWIST_RAMP_START_T,
+    ramp_end: float = FOREARM_TWIST_RAMP_END_T,
+    ramp_max: float = FOREARM_TWIST_RAMP_MAX,
+) -> float:
+    """Target forearm twist share in `[0, 1]` at axial position `t`.
+
+    - When `stiff=False` (smooth Valve forearm that merely skipped the 50% `TWIST`
+      bone, such as `tm_balkan`), preserves `native_frac` verbatim so routing
+      through `split_forearm_twist_weights` eliminates LBS collapse without changing
+      the twist curve.
+    - When `stiff=True` (Valve left 75%+ of the forearm rigid on `arm_lower`,
+      forcing all twist into the last few centimetres of the cuff/wrist), applies
+      a smooth monotonic ramp from `ramp_start` to `ramp_end` taking `max` with
+      `native_frac`.
+    """
+    clamped = min(1.0, max(0.0, float(native_frac)))
+    if not stiff:
+        return clamped
+    span = max(1e-6, float(ramp_end) - float(ramp_start))
+    u = min(1.0, max(0.0, (float(t) - float(ramp_start)) / span))
+    ramp = u * float(ramp_max)
+    return min(1.0, max(clamped, ramp))
+
+
+def split_forearm_twist_weights(pool: float, twist_frac: float) -> tuple[float, float, float]:
+    """Split forearm weight `pool` across adjacent `(arm_lower, TWIST, TWIST1)` bones only.
+
+    Keeping every vertex blended exclusively between adjacent twist bones halves
+    the maximum inter-bone rotation gap (`theta / 2` instead of `theta`), reducing
+    LBS candy-wrapper radius collapse at 110 deg from ~43% down to ~11% while
+    conserving `w_lower + w_twist0 + w_twist1 == pool` exactly.
+    """
+    p = max(0.0, float(pool))
+    if p <= 0.0:
+        return (0.0, 0.0, 0.0)
+    s = min(1.0, max(0.0, float(twist_frac)))
+    if s <= 0.5:
+        w_t0 = p * (s * 2.0)
+        return (p - w_t0, w_t0, 0.0)
+    w_t1 = p * ((s - 0.5) * 2.0)
+    return (0.0, p - w_t1, w_t1)

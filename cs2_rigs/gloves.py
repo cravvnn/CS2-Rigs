@@ -376,64 +376,120 @@ def _vertex_bare_arm_mask(obj: bpy.types.Object) -> np.ndarray:
 
 
 def clean_stray_forearm_weights(armature: bpy.types.Object) -> int:
-    """Strip stray torso/opposite-side skinning weights from arm-dominant forearm/wrist verts.
+    """Repair known Valve arm-skinning defects on third-person agent bodies (idempotent).
 
-    A few Valve agent models (e.g. Trapper Aggressor, Dragomir, Maximus, Blackwolf,
-    Crasswater The Forgotten) carry small stray `spine_0`/`pelvis` weights on right
-    wrist/forearm vertices that pull the wrist centimetres out of the glove in posed
-    rifle clips. This sanitizes only arm-dominant vertices strictly along the mid-to-
-    distal forearm (`t in [0.45, 1.05]`, `r <= 0.09 m`) and renormalizes the remaining
-    same-side arm/hand weights to 1.0.
+    Fixes four verified authoring bugs strictly from per-side geometry/weights:
+    1. Stray torso/opposite-side weights (`spine_0`/`pelvis`) on forearm/wrist verts
+       that pull bare wrists out of gloves in posed rifle clips.
+    2. Mirrored bone-swap defects (`arm_lower_*_TWIST1` painted where `arm_lower_*`
+       belongs, and `arm_upper_*_TWIST1` painted onto the distal bicep/elbow, e.g.
+       Crasswater & Arno right arm).
+    3. Bare forearms painted to 3-DOF `hand_*` with zero `arm_lower_*_TWIST1`
+       (causing wrists to swing out of gloves on wrist bends).
+    4. Zero-`TWIST` forearms where Valve skipped the 50% intermediate `arm_lower_*_TWIST`
+       bone (causing severe LBS candy-wrapper collapse and dress-shirt cuff pinching
+       under high wrist twist on `tm_professional`, `tm_phoenix`, `tm_balkan`, etc.),
+       while keeping disconnected watches, bracelets, and cuff buttons rigid at their
+       centroid `t`.
     """
     if armature is None or armature.type != "ARMATURE" or importer.is_viewmodel_arms(armature):
         return 0
     arm_inv = armature.matrix_world.inverted()
     cleaned = 0
-    for obj in armature.children_recursive:
-        if obj.type != "MESH" or obj.data is None:
+
+    body_objs = [
+        obj
+        for obj in armature.children_recursive
+        if obj.type == "MESH"
+        and obj.data is not None
+        and "thirdperson_body" in obj.name.lower()
+        and not _belongs_to_weapon(obj, armature)
+        and obj.vertex_groups
+    ]
+    if not body_objs:
+        return 0
+
+    pts_by_obj = {obj: _mesh_coords_in_space(obj.data, arm_inv @ obj.matrix_world) for obj in body_objs}
+    touched_objs: set[bpy.types.Object] = set()
+
+    for side in ("L", "R"):
+        frame = _arm_frame(armature, side)
+        if frame is None:
             continue
-        if "thirdperson_body" not in obj.name.lower() or _belongs_to_weapon(obj, armature):
-            continue
-        if not obj.vertex_groups:
-            continue
-        pts = _mesh_coords_in_space(obj.data, arm_inv @ obj.matrix_world)
-        if len(pts) == 0:
-            continue
-        verts = obj.data.vertices
-        for side in ("L", "R"):
-            frame = _arm_frame(armature, side)
-            if frame is None:
+        elbow, axis, length, _u, _v = frame
+        e_np = np.asarray(elbow, dtype=np.float64)
+        ax_np = np.asarray(axis, dtype=np.float64)
+        sign = 1.0 if side == "L" else -1.0
+
+        upper_bone = armature.data.bones.get(f"arm_upper_{side}")
+        if upper_bone is not None:
+            sh = upper_bone.head_local
+            up_vec = elbow - sh
+            up_len = up_vec.length
+            up_ax_np = np.asarray(up_vec.normalized(), dtype=np.float64) if up_len > 1e-5 else None
+            sh_np = np.asarray(sh, dtype=np.float64)
+        else:
+            up_len = 0.0
+            up_ax_np = None
+            sh_np = None
+
+        lo_name = f"arm_lower_{side}"
+        t0_name = f"arm_lower_{side}_TWIST"
+        t1_name = f"arm_lower_{side}_TWIST1"
+        h_name = f"hand_{side}"
+        up_name = f"arm_upper_{side}"
+        ut0_name = f"arm_upper_{side}_TWIST"
+        ut1_name = f"arm_upper_{side}_TWIST1"
+        has_t1 = t1_name in armature.data.bones
+        has_twists = t0_name in armature.data.bones and has_t1
+
+        # Stage 1: Strip stray torso/opposite-side weights from arm-dominant forearm verts
+        # AND collect per-side weight averages for Stage 2/3 defect detection.
+        prox_lo: list[float] = []
+        prox_t1: list[float] = []
+        mid_lo: list[float] = []
+        mid_t0: list[float] = []
+        wr_t0: list[float] = []
+        wr_t1: list[float] = []
+        wr_h: list[float] = []
+        dist_up: list[float] = []
+        dist_ut1: list[float] = []
+        side_geom: list[tuple[bpy.types.Object, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]] = []
+
+        for obj in body_objs:
+            pts = pts_by_obj[obj]
+            if len(pts) == 0:
                 continue
-            elbow, axis, length, _u, _v = frame
-            e_np = np.asarray(elbow, dtype=np.float64)
-            ax_np = np.asarray(axis, dtype=np.float64)
-            sign = 1.0 if side == "L" else -1.0
             rel = pts - e_np
             proj = rel @ ax_np
             t = proj / length
             r = np.linalg.norm(rel - proj[:, None] * ax_np[None, :], axis=1)
-            cand = np.flatnonzero((pts[:, 0] * sign >= 0.05) & (t >= 0.45) & (t <= 1.05) & (r <= 0.09))
-            if len(cand) == 0:
-                continue
+            if up_ax_np is not None and sh_np is not None:
+                rel_up = pts - sh_np
+                proj_up = rel_up @ up_ax_np
+                t_up = proj_up / up_len
+                r_up = np.linalg.norm(rel_up - proj_up[:, None] * up_ax_np[None, :], axis=1)
+            else:
+                t_up = None
+                r_up = None
+            side_geom.append((obj, pts, t, r, t_up, r_up))
+
+            verts = obj.data.vertices
+            vgs = obj.vertex_groups
             allowed = {
                 vg.index
-                for vg in obj.vertex_groups
+                for vg in vgs
                 if gloves_mod.is_arm_hand_bone(vg.name, side) or f"arm_upper_{side}" in vg.name
             }
             if not allowed:
                 continue
-            hand_vg = obj.vertex_groups.get(f"hand_{side}")
-            twist1_name = f"arm_lower_{side}_TWIST1"
-            twist1_vg = obj.vertex_groups.get(twist1_name)
-            has_twist1_bone = twist1_name in armature.data.bones
-            for raw_idx in cand:
+            side_mask = pts[:, 0] * sign >= 0.04
+            stray_cand = np.flatnonzero((pts[:, 0] * sign >= 0.05) & (t >= 0.45) & (t <= 1.05) & (r <= 0.09))
+            for raw_idx in stray_cand:
                 vi = int(raw_idx)
-                ti = float(t[vi])
                 arm_weights: list[tuple[int, float]] = []
                 stray_groups: list[int] = []
                 arm_w = 0.0
-                hand_w = 0.0
-                twist1_w = 0.0
                 for g in verts[vi].groups:
                     w = float(g.weight)
                     if w <= 1e-6:
@@ -441,43 +497,243 @@ def clean_stray_forearm_weights(armature: bpy.types.Object) -> int:
                     if g.group in allowed:
                         arm_weights.append((g.group, w))
                         arm_w += w
-                        if hand_vg is not None and g.group == hand_vg.index:
-                            hand_w = w
-                        elif twist1_vg is not None and g.group == twist1_vg.index:
-                            twist1_w = w
                     else:
                         stray_groups.append(g.group)
-                # Fix Valve models (e.g. Crasswater tm_jungle_raider_variantb/b2/c) where forearm
-                # skin proximal to the wrist (t <= 0.97) was painted 0.5+ to 3-DOF hand_* with 0.0
-                # on 1-DOF arm_lower_*_TWIST1, causing the forearm to swing out of gloves on wrist bends.
-                fix_proximal_hand = (
-                    has_twist1_bone
-                    and hand_vg is not None
-                    and 0.70 <= ti <= 0.97
-                    and hand_w > 0.35
-                    and twist1_w < 0.05
-                    and arm_w >= gloves_mod.ARM_WEIGHT_MIN
-                )
-                if not stray_groups and not fix_proximal_hand:
-                    continue
-                if arm_w < gloves_mod.ARM_WEIGHT_MIN:
+                if not stray_groups or arm_w < gloves_mod.ARM_WEIGHT_MIN:
                     continue
                 for gi in stray_groups:
-                    obj.vertex_groups[gi].remove([vi])
-                if fix_proximal_hand:
-                    if twist1_vg is None:
-                        twist1_vg = obj.vertex_groups.new(name=twist1_name)
-                    obj.vertex_groups[hand_vg.index].remove([vi])
-                    remapped: list[tuple[int, float]] = []
-                    for gi, w in arm_weights:
-                        if gi == hand_vg.index:
-                            remapped.append((twist1_vg.index, w))
-                        else:
-                            remapped.append((gi, w))
-                    arm_weights = remapped
+                    vgs[gi].remove([vi])
                 for gi, w in arm_weights:
-                    obj.vertex_groups[gi].add([vi], w / arm_w, "REPLACE")
+                    vgs[gi].add([vi], w / arm_w, "REPLACE")
+                touched_objs.add(obj)
                 cleaned += 1
+
+            # Sample clean forearm stats after stray stripping.
+            arm_bones_set = {lo_name, t0_name, t1_name, h_name, up_name, ut1_name}
+            for raw_idx in np.flatnonzero(side_mask & (t >= 0.10) & (t <= 0.98) & (r <= 0.095)):
+                vi = int(raw_idx)
+                wmap = {vgs[g.group].name: float(g.weight) for g in verts[vi].groups if g.weight > 1e-4}
+                if sum(wmap.get(bn, 0.0) for bn in arm_bones_set) < gloves_mod.ARM_WEIGHT_MIN:
+                    continue
+                ti = float(t[vi])
+                if ti < 0.55:
+                    prox_lo.append(wmap.get(lo_name, 0.0))
+                    prox_t1.append(wmap.get(t1_name, 0.0))
+                elif ti < 0.80:
+                    mid_lo.append(wmap.get(lo_name, 0.0))
+                    mid_t0.append(wmap.get(t0_name, 0.0))
+                else:
+                    wr_t0.append(wmap.get(t0_name, 0.0))
+                    wr_t1.append(wmap.get(t1_name, 0.0))
+                    wr_h.append(wmap.get(h_name, 0.0))
+
+            if t_up is not None and r_up is not None:
+                up_set = {up_name, ut0_name, ut1_name, lo_name, t1_name}
+                for raw_idx in np.flatnonzero(side_mask & (t_up >= 0.65) & (t_up <= 1.00) & (r_up <= 0.11)):
+                    vi = int(raw_idx)
+                    wmap = {vgs[g.group].name: float(g.weight) for g in verts[vi].groups if g.weight > 1e-4}
+                    if sum(wmap.get(bn, 0.0) for bn in up_set) < gloves_mod.ARM_WEIGHT_MIN:
+                        continue
+                    dist_up.append(wmap.get(up_name, 0.0))
+                    dist_ut1.append(wmap.get(ut1_name, 0.0))
+
+        plan = gloves_mod.detect_forearm_anomalies(
+            prox_n=len(prox_lo),
+            prox_lower=float(np.mean(prox_lo)) if prox_lo else 1.0,
+            prox_twist1=float(np.mean(prox_t1)) if prox_t1 else 0.0,
+            mid_n=len(mid_lo),
+            mid_lower=float(np.mean(mid_lo)) if mid_lo else 0.0,
+            mid_twist0=float(np.mean(mid_t0)) if mid_t0 else 0.5,
+            wrist_n=len(wr_h),
+            wrist_twist0=float(np.mean(wr_t0)) if wr_t0 else 0.5,
+            wrist_twist1=float(np.mean(wr_t1)) if wr_t1 else 0.5,
+            wrist_hand=float(np.mean(wr_h)) if wr_h else 0.0,
+            dist_upper_n=len(dist_up),
+            dist_upper=float(np.mean(dist_up)) if dist_up else 1.0,
+            dist_upper_twist1=float(np.mean(dist_ut1)) if dist_ut1 else 0.0,
+            has_twists=has_twists,
+        )
+
+        # Stage 2 & 3: Apply detected bone-swap, missing-wrist-TWIST1, and zero-TWIST repairs.
+        for obj, pts, t, r, t_up, r_up in side_geom:
+            verts = obj.data.vertices
+            vgs = obj.vertex_groups
+            side_mask = pts[:, 0] * sign >= 0.04
+
+            # 2A. Repair mirrored Valve bone swaps (arm_lower_TWIST1 -> arm_lower, arm_upper_TWIST1 -> arm_upper).
+            if plan.swap_lower or plan.swap_upper:
+                vg_lo = vgs.get(lo_name) or vgs.new(name=lo_name)
+                vg_t1 = vgs.get(t1_name)
+                vg_up = vgs.get(up_name) or vgs.new(name=up_name)
+                vg_ut1 = vgs.get(ut1_name)
+                for raw_idx in np.flatnonzero(side_mask):
+                    vi = int(raw_idx)
+                    ti = float(t[vi])
+                    ri = float(r[vi])
+                    v = verts[vi]
+                    wmap = {vgs[g.group].name: float(g.weight) for g in v.groups if g.weight > 1e-4}
+                    changed = False
+                    if plan.swap_lower and -0.15 <= ti <= 1.15 and ri <= 0.12:
+                        w_t1 = wmap.get(t1_name, 0.0)
+                        if w_t1 > 1e-4 and vg_t1 is not None:
+                            wmap[lo_name] = wmap.get(lo_name, 0.0) + w_t1
+                            wmap.pop(t1_name, None)
+                            changed = True
+                    if plan.swap_upper and vg_ut1 is not None:
+                        in_elbow = -0.05 <= ti <= 0.25 and ri <= 0.11
+                        in_bicep = (
+                            t_up is not None
+                            and r_up is not None
+                            and 0.50 <= float(t_up[vi]) <= 1.05
+                            and float(r_up[vi]) <= 0.12
+                        )
+                        if in_elbow or in_bicep:
+                            w_ut1 = wmap.get(ut1_name, 0.0)
+                            if w_ut1 > 1e-4:
+                                if in_elbow:
+                                    alpha = 1.0
+                                else:
+                                    alpha = min(1.0, max(0.0, (float(t_up[vi]) - 0.50) / 0.25))
+                                if alpha > 1e-4:
+                                    move = w_ut1 * alpha
+                                    rem = w_ut1 - move
+                                    wmap[up_name] = wmap.get(up_name, 0.0) + move
+                                    if rem < 1e-4:
+                                        wmap.pop(ut1_name, None)
+                                    else:
+                                        wmap[ut1_name] = rem
+                                    changed = True
+                    if changed:
+                        for bn in (lo_name, t1_name, up_name, ut1_name):
+                            vg = vgs.get(bn)
+                            if vg is not None:
+                                vg.remove([vi])
+                        for bn in (lo_name, t1_name, up_name, ut1_name):
+                            wv = wmap.get(bn, 0.0)
+                            if wv > 1e-4:
+                                (vgs.get(bn) or vgs.new(name=bn)).add([vi], wv, "REPLACE")
+                        touched_objs.add(obj)
+                        cleaned += 1
+
+            # 2B. Remap 3-DOF hand_* weights painted proximally onto bare forearms (e.g. Crasswater L & R)
+            # into the 1-DOF forearm twist chain (arm_lower, TWIST, TWIST1).
+            if plan.missing_wrist_twist1 and has_twists:
+                vg_lo = vgs.get(lo_name) or vgs.new(name=lo_name)
+                vg_t0 = vgs.get(t0_name) or vgs.new(name=t0_name)
+                vg_t1 = vgs.get(t1_name) or vgs.new(name=t1_name)
+                vg_h = vgs.get(h_name)
+                for raw_idx in np.flatnonzero(side_mask & (t >= 0.22) & (t <= 0.97) & (r <= 0.11)):
+                    vi = int(raw_idx)
+                    v = verts[vi]
+                    wmap = {vgs[g.group].name: float(g.weight) for g in v.groups if g.weight > 1e-4}
+                    w_h = wmap.get(h_name, 0.0)
+                    w_lo = wmap.get(lo_name, 0.0)
+                    w_t0 = wmap.get(t0_name, 0.0)
+                    w_t1 = wmap.get(t1_name, 0.0)
+                    pool = w_lo + w_t0 + w_t1 + w_h
+                    if pool < gloves_mod.ARM_WEIGHT_MIN:
+                        continue
+                    native_s = (0.5 * w_t0 + w_t1 + w_h) / pool
+                    s = gloves_mod.target_forearm_twist_frac(float(t[vi]), native_s, stiff=True)
+                    new_lo, new_t0, new_t1 = gloves_mod.split_forearm_twist_weights(pool, s)
+                    if (
+                        w_h <= 1e-4
+                        and abs(new_lo - w_lo) < 1e-3
+                        and abs(new_t0 - w_t0) < 1e-3
+                        and abs(new_t1 - w_t1) < 1e-3
+                    ):
+                        continue
+                    for vg in (vg_lo, vg_t0, vg_t1):
+                        vg.remove([vi])
+                    if vg_h is not None and w_h > 1e-4:
+                        vg_h.remove([vi])
+                    if new_lo > 1e-4:
+                        vg_lo.add([vi], new_lo, "REPLACE")
+                    if new_t0 > 1e-4:
+                        vg_t0.add([vi], new_t0, "REPLACE")
+                    if new_t1 > 1e-4:
+                        vg_t1.add([vi], new_t1, "REPLACE")
+                    touched_objs.add(obj)
+                    cleaned += 1
+            elif has_t1:
+                # Single-vertex fallback for any isolated proximal wrist vertex with heavy hand_* and 0 TWIST1.
+                vg_h = vgs.get(h_name)
+                if vg_h is not None:
+                    vg_t1 = vgs.get(t1_name)
+                    for raw_idx in np.flatnonzero(side_mask & (t >= 0.70) & (t <= 0.97) & (r <= 0.09)):
+                        vi = int(raw_idx)
+                        v = verts[vi]
+                        wmap = {vgs[g.group].name: float(g.weight) for g in v.groups if g.weight > 1e-4}
+                        w_h = wmap.get(h_name, 0.0)
+                        w_t1 = wmap.get(t1_name, 0.0)
+                        if w_h <= 0.35 or w_t1 >= 0.05:
+                            continue
+                        arm_w = sum(w for bn, w in wmap.items() if gloves_mod.is_arm_hand_bone(bn, side) or f"arm_upper_{side}" in bn)
+                        if arm_w < gloves_mod.ARM_WEIGHT_MIN:
+                            continue
+                        if vg_t1 is None:
+                            vg_t1 = vgs.new(name=t1_name)
+                        vg_h.remove([vi])
+                        vg_t1.add([vi], w_h, "REPLACE")
+                        touched_objs.add(obj)
+                        cleaned += 1
+
+            # 3. Repair zero-TWIST forearms by routing forearm pool through the 50% intermediate TWIST bone
+            # (and smoothing stiff wrists while keeping disconnected watches/bracelets/buttons rigid).
+            if plan.zero_twist0 and not plan.missing_wrist_twist1 and has_twists:
+                vg_lo = vgs.get(lo_name) or vgs.new(name=lo_name)
+                vg_t0 = vgs.get(t0_name) or vgs.new(name=t0_name)
+                vg_t1 = vgs.get(t1_name) or vgs.new(name=t1_name)
+                islands = _mesh_islands(obj.data)
+                island_rigid_t: dict[int, float] = {}
+                for isl in islands:
+                    if len(isl) == 0:
+                        continue
+                    sm = (pts[isl, 0] * sign >= 0.04) & (t[isl] >= 0.15) & (t[isl] <= 1.08) & (r[isl] <= 0.11)
+                    if not sm.any():
+                        continue
+                    sidx = isl[sm]
+                    t_min_isl = float(np.min(t[sidx]))
+                    t_max_isl = float(np.max(t[sidx]))
+                    # Disconnected wrist/forearm accessory (watch, bracelet, cuff button):
+                    # keep uniform twist at median t so rigid props never shear or flatten.
+                    if t_min_isl >= gloves_mod.BARE_ARM_ISLAND_T_MIN or (len(isl) <= 150 and (t_max_isl - t_min_isl) <= 0.35):
+                        t_med = float(np.median(t[sidx]))
+                        for raw_vi in sidx:
+                            island_rigid_t[int(raw_vi)] = t_med
+
+                for raw_idx in np.flatnonzero(side_mask & (t >= 0.15) & (t <= 1.08) & (r <= 0.11)):
+                    vi = int(raw_idx)
+                    v = verts[vi]
+                    wmap = {vgs[g.group].name: float(g.weight) for g in v.groups if g.weight > 1e-4}
+                    w_lo = wmap.get(lo_name, 0.0)
+                    w_t0 = wmap.get(t0_name, 0.0)
+                    w_t1 = wmap.get(t1_name, 0.0)
+                    pool = w_lo + w_t0 + w_t1
+                    if pool < 0.15:
+                        continue
+                    ti_eff = island_rigid_t.get(vi, float(t[vi]))
+                    native_s = (0.5 * w_t0 + w_t1) / pool
+                    s = gloves_mod.target_forearm_twist_frac(ti_eff, native_s, stiff=plan.stiff_forearm)
+                    new_lo, new_t0, new_t1 = gloves_mod.split_forearm_twist_weights(pool, s)
+                    if (
+                        abs(new_lo - w_lo) < 1e-3
+                        and abs(new_t0 - w_t0) < 1e-3
+                        and abs(new_t1 - w_t1) < 1e-3
+                    ):
+                        continue
+                    for vg in (vg_lo, vg_t0, vg_t1):
+                        vg.remove([vi])
+                    if new_lo > 1e-4:
+                        vg_lo.add([vi], new_lo, "REPLACE")
+                    if new_t0 > 1e-4:
+                        vg_t0.add([vi], new_t0, "REPLACE")
+                    if new_t1 > 1e-4:
+                        vg_t1.add([vi], new_t1, "REPLACE")
+                    touched_objs.add(obj)
+                    cleaned += 1
+
+    for obj in touched_objs:
         obj.data.update()
     return cleaned
 
@@ -888,10 +1144,10 @@ def _fit_sleeved_cuff(
         else:
             t_local_end = t_global_end
 
-        t_geom_full = min(t_local_end - 0.005, t_cap)
-        t_geom_fade = min(t_local_end + 0.020, t_cap + 0.020)
-        t_w_full = min(t_local_end - 0.015, t_cap - 0.015)
-        t_w_fade = min(t_local_end + 0.010, t_cap + 0.010)
+        t_geom_full = min(t_local_end, t_cap)
+        t_geom_fade = min(t_local_end + 0.022, t_cap + 0.022)
+        t_w_full = min(t_local_end - 0.005, t_cap - 0.005)
+        t_w_fade = min(t_local_end + 0.015, t_cap + 0.015)
 
         anchor = hidden_island_weight_anchor.get(index)
         t_w = anchor[0] if anchor is not None else t

@@ -60,6 +60,48 @@ def verify_cuff_invariants(armature, glove_obj, agent_key: str) -> None:
                 or bn in NATIVE_HAND_ATTACH_BONES
             )
             assert ok, f"{agent_key}: non-arm bone {bn!r} (w={g.weight:.3f}) written onto glove vertex {v.index}"
+    # Forearm repair must be 100% idempotent after import + apply_gloves.
+    assert gloves.clean_stray_forearm_weights(armature) == 0, (
+        f"{agent_key}: clean_stray_forearm_weights() was not idempotent on second call"
+    )
+    body = next((o for o in armature.children_recursive if o.type == "MESH" and "thirdperson_body" in o.name), None)
+    if body is not None:
+        arm_inv = armature.matrix_world.inverted()
+        pts = gloves._mesh_coords_in_space(body.data, arm_inv @ body.matrix_world)
+        for side in ("L", "R"):
+            frame = gloves._arm_frame(armature, side)
+            if frame is None:
+                continue
+            elbow, axis, length, _u, _v = frame
+            e_np = np.asarray(elbow, dtype=np.float64)
+            ax_np = np.asarray(axis, dtype=np.float64)
+            sign = 1.0 if side == "L" else -1.0
+            rel = pts - e_np
+            proj = rel @ ax_np
+            t_arr = proj / length
+            r_arr = np.linalg.norm(rel - proj[:, None] * ax_np[None, :], axis=1)
+            prox_idx = np.flatnonzero((pts[:, 0] * sign >= 0.04) & (t_arr >= 0.15) & (t_arr <= 0.50) & (r_arr <= 0.095))
+            if len(prox_idx) >= 10:
+                t1_vals = []
+                for vi in prox_idx:
+                    wmap = {body.vertex_groups[g.group].name: g.weight for g in body.data.vertices[int(vi)].groups if g.weight > 1e-4}
+                    if wmap.get(f"arm_lower_{side}", 0.0) + wmap.get(f"arm_lower_{side}_TWIST", 0.0) + wmap.get(f"arm_lower_{side}_TWIST1", 0.0) >= 0.5:
+                        t1_vals.append(wmap.get(f"arm_lower_{side}_TWIST1", 0.0))
+                if len(t1_vals) >= 10:
+                    assert float(np.mean(t1_vals)) < 0.35, (
+                        f"{agent_key} [{side}]: proximal elbow still over-weighted to arm_lower_{side}_TWIST1 ({np.mean(t1_vals):.2f})"
+                    )
+            mid_idx = np.flatnonzero((pts[:, 0] * sign >= 0.04) & (t_arr >= 0.55) & (t_arr <= 0.80) & (r_arr <= 0.095))
+            if len(mid_idx) >= 10:
+                t0_vals = []
+                for vi in mid_idx:
+                    wmap = {body.vertex_groups[g.group].name: g.weight for g in body.data.vertices[int(vi)].groups if g.weight > 1e-4}
+                    if wmap.get(f"arm_lower_{side}", 0.0) + wmap.get(f"arm_lower_{side}_TWIST", 0.0) + wmap.get(f"arm_lower_{side}_TWIST1", 0.0) >= 0.5:
+                        t0_vals.append(wmap.get(f"arm_lower_{side}_TWIST", 0.0))
+                if len(t0_vals) >= 10:
+                    assert float(np.mean(t0_vals)) >= 0.05, (
+                        f"{agent_key} [{side}]: mid-forearm has zero arm_lower_{side}_TWIST ({np.mean(t0_vals):.3f})"
+                    )
     faction = agent_key.split("/")[0]
     if faction in SLEEVED_FACTIONS or agent_key in SLEEVED_EXTRA:
         for obj in armature.children_recursive:

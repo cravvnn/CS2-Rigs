@@ -285,6 +285,9 @@ def test_hit_test_tabs_loadout_board_grid_and_inspector():
     assert ab.hit_test(lay, card0.x + 10, card0.y + 10, tab=ab.TAB_WEAPONS, item_count=10) == ("card", 0)
     assert ab.hit_test(lay, lay.wear_slider.x + 10, lay.wear_slider.y + 4, tab=ab.TAB_WEAPONS, show_sliders=True) == ("wear_slider", -1)
     assert ab.hit_test(lay, lay.seed_slider.x + 10, lay.seed_slider.y + 4, tab=ab.TAB_WEAPONS, show_sliders=True) == ("seed_slider", -1)
+    assert ab.hit_test(lay, lay.wear_value_box.x + 6, lay.wear_value_box.y + 4, tab=ab.TAB_WEAPONS, show_sliders=True) == ("wear_input", -1)
+    assert ab.hit_test(lay, lay.seed_value_box.x + 6, lay.seed_value_box.y + 4, tab=ab.TAB_WEAPONS, show_sliders=True) == ("seed_input", -1)
+    assert ab.hit_test(lay, lay.wear_value_box.x + 6, lay.wear_value_box.y + 4, tab=ab.TAB_AGENTS, show_sliders=False) != ("wear_input", -1)
     assert ab.hit_test(lay, lay.header_copy_btn.x + 6, lay.header_copy_btn.y + 4, tab=ab.TAB_WEAPONS) == ("header_copy", -1)
     assert ab.hit_test(lay, lay.header_paste_btn.x + 6, lay.header_paste_btn.y + 4, tab=ab.TAB_WEAPONS) == ("header_paste", -1)
     assert ab.hit_test(lay, lay.preview_3d_btn.x + 4, lay.preview_3d_btn.y + 4, tab=ab.TAB_WEAPONS) == ("preview_3d", -1)
@@ -363,3 +366,43 @@ def test_item_badges_equipped_matching_and_dock_labels():
     assert ab.dock_slot_short_title(slots[0]) == "D Squadron Officer"
     assert ab.dock_slot_short_title(slots[2]) == "Bloodsport"
     assert ab.dock_slot_short_title(ab.default_loadout_slots()[-1]) == "Gear"
+
+
+def test_clickable_slider_numeric_editing_and_parsing():
+    # Layout keeps both clickable numeric value boxes cleanly inside the inspector with zero edge clip.
+    for w, h, sc in ((1920, 1080, 1.0), (1280, 720, 1.0), (1600, 900, 1.5), (900, 600, 1.0)):
+        lay = ab.compute_layout(w, h, sc)
+        assert lay.wear_value_box.w > 0 and lay.wear_value_box.h > 0
+        assert lay.seed_value_box.w > 0 and lay.seed_value_box.h > 0
+        assert lay.wear_value_box.right <= lay.inspector.right - lay.pad + 0.5
+        assert lay.seed_value_box.right <= lay.inspector.right - lay.pad + 0.5
+        assert lay.wear_value_box.y > lay.wear_slider.y
+        assert lay.seed_value_box.y > lay.seed_slider.y
+
+    # Wear formatting preserves 3 decimals normally and 4th decimal when typed (e.g. low-float 0.0015).
+    assert ab.format_wear_value(0.08) == "0.080"
+    assert ab.format_wear_value(0.0) == "0.000"
+    assert ab.format_wear_value(0.0015) == "0.0015"
+    assert ab.format_wear_value(1.5) == "1.000"
+
+    # Keystroke filtering rejects letters and duplicate decimal points, converts comma -> dot.
+    buf = ""
+    for ch in ("a", ".", "0", "0", "1", ".", "5", "x"):
+        buf = ab.sanitize_numeric_edit(buf, ch, allow_decimal=True)
+    assert buf == "0.0015"
+    assert ab.sanitize_numeric_edit("0", ",", allow_decimal=True) == "0."
+    assert ab.sanitize_numeric_edit("66", ".", allow_decimal=False) == "66"
+    assert ab.sanitize_numeric_edit("66", "1", allow_decimal=False) == "661"
+
+    # Wear & Seed parsers clamp cleanly and fall back on empty/invalid text.
+    assert ab.parse_wear_input("0.0015", fallback=0.08) == pytest.approx(0.0015)
+    assert ab.parse_wear_input(".07", fallback=0.08) == pytest.approx(0.07)
+    assert ab.parse_wear_input("0,15", fallback=0.08) == pytest.approx(0.15)
+    assert ab.parse_wear_input("2.5", fallback=0.08) == pytest.approx(1.0)
+    assert ab.parse_wear_input("", fallback=0.08) == pytest.approx(0.08)
+    assert ab.parse_wear_input(".", fallback=0.08) == pytest.approx(0.08)
+
+    assert ab.parse_seed_input("661", fallback=0, max_seed=1000) == 661
+    assert ab.parse_seed_input("9999", fallback=0, max_seed=1000) == 1000
+    assert ab.parse_seed_input("54321", fallback=0, max_seed=100000) == 54321
+    assert ab.parse_seed_input("", fallback=42, max_seed=1000) == 42

@@ -667,6 +667,9 @@ class AssetBrowser:
     query: str = ""
     wear: float = 0.08
     seed: int = 0
+    editing_field: str = ""  # "" | "wear" | "seed"
+    edit_buffer: str = ""
+    edit_replace: bool = False
     rail_scroll: float = 0.0
     grid_scroll: float = 0.0
     hover: tuple[str, int] = ("outside", -1)
@@ -778,6 +781,7 @@ class AssetBrowser:
         if tab not in ab.TABS:
             return
         self.tab = tab
+        self.cancel_number_edit()
         if reset_query:
             self.query = ""
         self.rail_scroll = 0.0
@@ -831,6 +835,37 @@ class AssetBrowser:
 
     def seed_max(self) -> int:
         return attachments_core.CHARM_PATTERN_MAX if self.tab == ab.TAB_CHARMS else loadouts_core.SEED_MAX
+
+    def begin_number_edit(self, field: str) -> None:
+        """Start inline keyboard editing of `'wear'` or `'seed'`."""
+        if field not in ("wear", "seed"):
+            return
+        if self.editing_field and self.editing_field != field:
+            self.commit_number_edit()
+        self.editing_field = field
+        self.edit_buffer = ab.format_wear_value(self.wear) if field == "wear" else str(max(0, min(int(self.seed), self.seed_max())))
+        self.edit_replace = True
+
+    def commit_number_edit(self) -> bool:
+        """Parse and apply the active inline numeric edit buffer, then exit edit mode."""
+        field = self.editing_field
+        if not field:
+            return False
+        buf = self.edit_buffer
+        self.editing_field = ""
+        self.edit_buffer = ""
+        self.edit_replace = False
+        if field == "wear":
+            self.wear = ab.parse_wear_input(buf, fallback=self.wear, min_wear=0.0, max_wear=1.0)
+        elif field == "seed":
+            self.seed = ab.parse_seed_input(buf, fallback=self.seed, max_seed=self.seed_max())
+        return True
+
+    def cancel_number_edit(self) -> None:
+        """Discard any in-progress inline numeric edit."""
+        self.editing_field = ""
+        self.edit_buffer = ""
+        self.edit_replace = False
 
     def pending_holster_slot(self) -> str:
         """Return 'primary', 'pistol', or 'knife' when picking weapons for a Loadout holster slot."""
@@ -1591,23 +1626,60 @@ def _draw_icon_grid(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
 def _draw_slider(
     p: clip_browser.Painter,
     r: ab.Rect,
+    value_box: ab.Rect,
     label: str,
     value_text: str,
     fraction: float,
     lay: ab.AssetLayout,
     *,
     hot: bool = False,
+    value_hot: bool = False,
+    editing: bool = False,
+    edit_replace: bool = False,
 ) -> None:
-    """Editorial Noir slider: label + monospace readout above a slim white circular-thumb track."""
+    """Editorial Noir slider: label + clickable inline numeric pill above a slim circular-thumb track."""
     s = lay.scale
     frac = min(1.0, max(0.0, float(fraction)))
-    # Top label & right-aligned monospace value.
-    lbl_y = r.top - lay.small - 1 * s
-    p.text(r.x, lbl_y, label, lay.small, COLORS["dim"])
-    vw = p.width(value_text, lay.small, mono=True)
-    p.text(r.right - vw, lbl_y, value_text, lay.small, COLORS["text"], mono=True)
+    # Top label vertically aligned with the clickable right-aligned numeric pill.
+    lbl_y = _baseline(value_box, lay.small)
+    p.text(r.x, lbl_y, label, lay.small, COLORS["text"] if editing else COLORS["dim"])
+
+    # Clickable numeric value pill (click to type exact Wear / Seed).
+    if editing:
+        bg = COLORS["card-sel"]
+        bd = COLORS["card-sel-border"]
+        bw = max(1.2, round(1.2 * s))
+    elif value_hot:
+        bg = COLORS["btn-sec-hot"]
+        bd = COLORS["card-hover-border"]
+        bw = max(1.0, round(s))
+    else:
+        bg = COLORS["field"]
+        bd = COLORS["field-border"]
+        bw = max(1.0, round(s))
+    ui_kit.draw_bordered_rect(p, value_box, bg, bd, 5.0 * s, bw)
+
+    pad_x = 5.0 * s
+    disp = value_text
+    inner_w = max(8.0, value_box.w - 2.0 * pad_x)
+    vw = p.width(disp, lay.small, mono=True)
+    if vw > inner_w:
+        disp = p.fit(disp, lay.small, inner_w, mono=True)
+        vw = p.width(disp, lay.small, mono=True)
+    tx = value_box.right - pad_x - vw
+    if editing and edit_replace and disp:
+        # Subtle selection highlight showing next typed digit replaces the whole number.
+        sel_r = ab.Rect(max(value_box.x + 2 * s, tx - 2 * s), value_box.y + 2 * s, min(value_box.w - 4 * s, vw + 4 * s), max(2.0, value_box.h - 4 * s))
+        p.rect(sel_r, (1.0, 1.0, 1.0, 0.16), 3.0 * s)
+    p.text(tx, lbl_y, disp, lay.small, COLORS["text"], mono=True)
+    if editing and not edit_replace:
+        cx = min(value_box.right - 3 * s, tx + vw + 1.5 * s)
+        caret_h = max(8.0 * s, value_box.h - 6.0 * s)
+        p.rect(ab.Rect(cx, value_box.y + (value_box.h - caret_h) * 0.5, max(1.0, round(1.2 * s)), caret_h), COLORS["text"])
+
     # Bottom slim circular-thumb track.
-    track_r = ab.Rect(r.x, r.y, r.w, max(12.0 * s, r.h - lay.small - 3 * s))
+    track_h = max(11.0 * s, value_box.y - r.y)
+    track_r = ab.Rect(r.x, r.y, r.w, track_h)
     ui_kit.draw_slider(p, track_r, frac, s, hot=hot, dragging=hot)
 
 
@@ -1855,29 +1927,41 @@ def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
         if parts and y >= meta.y:
             p.text(meta.x, y, p.fit(" · ".join(parts), lay.small, meta.w), lay.small, COLORS["dim"])
 
-    # Slim circular-thumb pure-white Wear / Seed sliders.
+    # Slim circular-thumb pure-white Wear / Seed sliders with clickable inline numeric inputs.
     if b.show_sliders():
         wear_label = "Scrape" if b.tab == ab.TAB_STICKERS else "Wear"
+        wear_editing = b.editing_field == "wear"
+        wear_text = b.edit_buffer if wear_editing else ab.format_wear_value(b.wear)
         _draw_slider(
             p,
             lay.wear_slider,
+            lay.wear_value_box,
             wear_label,
-            f"{b.wear:.3f}",
+            wear_text,
             b.wear,
             lay,
             hot=b.hover[0] == "wear_slider" or (b.dragging is not None and b.dragging[0] == "wear"),
+            value_hot=b.hover[0] == "wear_input",
+            editing=wear_editing,
+            edit_replace=b.edit_replace,
         )
         seed_label = "Pattern" if b.tab == ab.TAB_CHARMS else "Seed"
         smax = max(1, b.seed_max())
         seed_val = max(0, min(int(b.seed), smax))
+        seed_editing = b.editing_field == "seed"
+        seed_text = b.edit_buffer if seed_editing else str(seed_val)
         _draw_slider(
             p,
             lay.seed_slider,
+            lay.seed_value_box,
             seed_label,
-            str(seed_val),
+            seed_text,
             seed_val / float(smax),
             lay,
             hot=b.hover[0] == "seed_slider" or (b.dragging is not None and b.dragging[0] == "seed"),
+            value_hot=b.hover[0] == "seed_input",
+            editing=seed_editing,
+            edit_replace=b.edit_replace,
         )
 
     # Bottom action buttons: matte dark Secondary + crisp pure-white Primary CTA.
@@ -1894,8 +1978,29 @@ def _draw_inspector(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayou
 
 def _draw_footer(p: clip_browser.Painter, b: AssetBrowser, lay: ab.AssetLayout) -> None:
     s, f = lay.scale, lay.footer
-    if b.message:
+    if b.editing_field:
+        fname = (
+            ("Scrape" if b.tab == ab.TAB_STICKERS else "Wear")
+            if b.editing_field == "wear"
+            else ("Pattern" if b.tab == ab.TAB_CHARMS else "Seed")
+        )
+        other = (
+            ("Pattern" if b.tab == ab.TAB_CHARMS else "Seed")
+            if b.editing_field == "wear"
+            else ("Scrape" if b.tab == ab.TAB_STICKERS else "Wear")
+        )
+        tip = f"Typing {fname} · Enter to confirm · Tab for {other} · Esc to cancel"
+        p.text(f.x + 6 * s, _baseline(f, lay.small), p.fit(tip, lay.small, f.w * 0.64), lay.small, COLORS["text"])
+    elif b.message:
         p.text(f.x + 6 * s, _baseline(f, lay.small), p.fit(b.message, lay.small, f.w * 0.64), lay.small, COLORS["warn"])
+    elif b.hover[0] == "wear_input":
+        lbl = "Scrape" if b.tab == ab.TAB_STICKERS else "Wear"
+        tip = f"Click to type exact {lbl} value (0.000–1.000)"
+        p.text(f.x + 6 * s, _baseline(f, lay.small), p.fit(tip, lay.small, f.w * 0.64), lay.small, COLORS["text"])
+    elif b.hover[0] == "seed_input":
+        lbl = "Pattern" if b.tab == ab.TAB_CHARMS else "Seed"
+        tip = f"Click to type exact {lbl} value (0–{b.seed_max()})"
+        p.text(f.x + 6 * s, _baseline(f, lay.small), p.fit(tip, lay.small, f.w * 0.64), lay.small, COLORS["text"])
     elif b.hover[0] == "dock_slot" and 0 <= b.hover[1] < len(b.loadout_slots):
         sl = b.loadout_slots[b.hover[1]]
         if sl.can_hold and sl.holster_slot and sl.occupied:
@@ -2557,10 +2662,25 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
         if event.value != "PRESS":
             return {"RUNNING_MODAL"}
         if event.type in {"ESC", "RIGHTMOUSE"}:
+            if browser.editing_field:
+                browser.cancel_number_edit()
+                return {"RUNNING_MODAL"}
             close_browser()
             return {"CANCELLED"}
 
         if event.type == "LEFTMOUSE":
+            if kind == "wear_input":
+                browser.begin_number_edit("wear")
+                return {"RUNNING_MODAL"}
+            if kind == "seed_input":
+                browser.begin_number_edit("seed")
+                return {"RUNNING_MODAL"}
+            if browser.editing_field:
+                # Commit any typed Wear / Seed value before handling the click (so typing + clicking Apply works in 1 click).
+                if (kind == "wear_slider" and browser.editing_field == "wear") or (kind == "seed_slider" and browser.editing_field == "seed"):
+                    browser.cancel_number_edit()
+                else:
+                    browser.commit_number_edit()
             if kind in {"close", "outside"}:
                 close_browser()
                 return {"CANCELLED"}
@@ -2779,6 +2899,49 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
                 return {"RUNNING_MODAL"}
             return {"RUNNING_MODAL"}
 
+        # Inline numeric keyboard input when Wear / Seed readout box is focused.
+        if browser.editing_field:
+            if not browser.show_sliders():
+                browser.cancel_number_edit()
+            else:
+                if event.type in {"RET", "NUMPAD_ENTER"}:
+                    browser.commit_number_edit()
+                    return {"RUNNING_MODAL"}
+                if event.type == "TAB":
+                    nxt = "seed" if browser.editing_field == "wear" else "wear"
+                    browser.commit_number_edit()
+                    browser.begin_number_edit(nxt)
+                    return {"RUNNING_MODAL"}
+                if event.type in {"BACK_SPACE", "DEL"}:
+                    if browser.edit_replace or event.ctrl or event.type == "DEL":
+                        browser.edit_buffer = ""
+                        browser.edit_replace = False
+                    else:
+                        browser.edit_buffer = browser.edit_buffer[:-1]
+                    return {"RUNNING_MODAL"}
+                if event.ctrl and event.type == "V":
+                    wm = getattr(context, "window_manager", None)
+                    clip = str(getattr(wm, "clipboard", "") or "").strip()
+                    if clip:
+                        allow_dec = browser.editing_field == "wear"
+                        cleaned = ""
+                        for ch in clip:
+                            cleaned = ab.sanitize_numeric_edit(cleaned, ch, allow_decimal=allow_dec)
+                        if cleaned:
+                            browser.edit_buffer = cleaned
+                            browser.edit_replace = False
+                            browser.commit_number_edit()
+                    return {"RUNNING_MODAL"}
+                ch = _numeric_char_from_event(event)
+                if ch:
+                    allow_dec = browser.editing_field == "wear"
+                    base = "" if browser.edit_replace else browser.edit_buffer
+                    nxt = ab.sanitize_numeric_edit(base, ch, allow_decimal=allow_dec)
+                    if nxt != base or browser.edit_replace:
+                        browser.edit_buffer = nxt
+                        browser.edit_replace = False
+                return {"RUNNING_MODAL"}
+
         # Keyboard navigation & search.
         if event.type in {"LEFT_ARROW", "RIGHT_ARROW", "UP_ARROW", "DOWN_ARROW"} and browser.visible:
             cols = max(1, lay.grid_cols)
@@ -2835,6 +2998,33 @@ class CS2RIG_OT_browse_assets(bpy.types.Operator):
                 browser.shown = browser.visible[0]
             return {"RUNNING_MODAL"}
         return {"RUNNING_MODAL"}
+
+
+_NUMPAD_CHAR: dict[str, str] = {
+    "NUMPAD_0": "0",
+    "NUMPAD_1": "1",
+    "NUMPAD_2": "2",
+    "NUMPAD_3": "3",
+    "NUMPAD_4": "4",
+    "NUMPAD_5": "5",
+    "NUMPAD_6": "6",
+    "NUMPAD_7": "7",
+    "NUMPAD_8": "8",
+    "NUMPAD_9": "9",
+    "NUMPAD_PERIOD": ".",
+    "PERIOD": ".",
+    "COMMA": ",",
+}
+
+
+def _numeric_char_from_event(event) -> str:
+    """Extract a typed digit or decimal separator from top-row or numpad Blender key events."""
+    if event.ctrl or event.alt or event.oskey:
+        return ""
+    uni = getattr(event, "unicode", "") or ""
+    if uni and (uni.isdigit() or uni in {".", ","}):
+        return uni
+    return _NUMPAD_CHAR.get(getattr(event, "type", ""), "")
 
 
 _atexit_registered = False

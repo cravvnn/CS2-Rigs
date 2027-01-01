@@ -1195,7 +1195,9 @@ class AssetLayout:
     preview_icon_btn: Rect
     meta: Rect
     wear_slider: Rect
+    wear_value_box: Rect
     seed_slider: Rect
+    seed_value_box: Rect
     gen_btn: Rect
     secondary_btn: Rect
     primary_btn: Rect
@@ -1345,7 +1347,9 @@ def compute_layout(
     iw = max(0.0, inspector.w - 2 * pad)
     btn_h = round(32 * s)
     btn_gap = round(8 * s)
-    slider_h = round(30 * s)
+    slider_h = round(34 * s)
+    val_w = min(round(64 * s), max(round(48 * s), iw * 0.28))
+    val_h = round(18 * s)
 
     primary_y = inspector.y + pad
     sec_w = max(0.0, (iw - btn_gap) * 0.43)
@@ -1357,9 +1361,11 @@ def compute_layout(
 
     seed_y = primary_btn.top + round(10 * s)
     seed_slider = Rect(ix, seed_y, iw, slider_h)
+    seed_value_box = Rect(seed_slider.right - val_w, seed_slider.top - val_h, val_w, val_h)
 
     wear_y = seed_slider.top + round(6 * s)
     wear_slider = Rect(ix, wear_y, iw, slider_h)
+    wear_value_box = Rect(wear_slider.right - val_w, wear_slider.top - val_h, val_w, val_h)
 
     top_space_y = wear_slider.top + round(10 * s)
     avail_top = max(0.0, inspector.top - pad - top_space_y)
@@ -1408,7 +1414,9 @@ def compute_layout(
         preview_icon_btn=preview_icon_btn,
         meta=meta,
         wear_slider=wear_slider,
+        wear_value_box=wear_value_box,
         seed_slider=seed_slider,
+        seed_value_box=seed_value_box,
         gen_btn=gen_btn,
         secondary_btn=secondary_btn,
         primary_btn=primary_btn,
@@ -1562,6 +1570,60 @@ def slider_fraction(r: Rect, px: float) -> float:
     return min(1.0, max(0.0, (px - r.x) / r.w))
 
 
+def format_wear_value(wear: float) -> str:
+    """Format wear float for display (`0.080` normally, preserving 4th decimal like `0.0015`)."""
+    val = min(1.0, max(0.0, float(wear)))
+    r4 = round(val, 4)
+    r3 = round(val, 3)
+    if abs(r4 - r3) >= 5e-5:
+        return f"{r4:.4f}"
+    return f"{r3:.3f}"
+
+
+def sanitize_numeric_edit(current: str, char: str, *, allow_decimal: bool, max_len: int = 7) -> str:
+    """Append one typed character into a numeric slider input buffer, filtering invalid chars."""
+    if not char:
+        return current
+    ch = "." if (allow_decimal and char == ",") else char
+    if ch == ".":
+        if not allow_decimal or "." in current:
+            return current
+        prefix = "0" if not current else current
+        return (prefix + ".")[:max_len]
+    if ch.isdigit():
+        if len(current) >= max_len:
+            return current
+        return current + ch
+    return current
+
+
+def parse_wear_input(text: str, *, fallback: float, min_wear: float = 0.0, max_wear: float = 1.0) -> float:
+    """Parse user-typed wear/scrape text into a clamped float (up to 4 decimals)."""
+    raw = (text or "").strip().replace(",", ".")
+    if not raw or raw == ".":
+        return float(fallback)
+    try:
+        val = float(raw)
+    except ValueError:
+        return float(fallback)
+    if not math.isfinite(val):
+        return float(fallback)
+    clamped = min(float(max_wear), max(float(min_wear), val))
+    return round(clamped, 4)
+
+
+def parse_seed_input(text: str, *, fallback: int, max_seed: int = 1000) -> int:
+    """Parse user-typed seed/pattern text into a clamped integer in `[0, max_seed]`."""
+    raw = (text or "").strip().replace(",", ".")
+    if not raw or raw == ".":
+        return int(fallback)
+    try:
+        val = int(round(float(raw)))
+    except ValueError:
+        return int(fallback)
+    return min(max(0, int(max_seed)), max(0, val))
+
+
 def hit_test(
     lay: AssetLayout,
     x: float,
@@ -1662,6 +1724,10 @@ def hit_test(
     if lay.stage.contains(x, y):
         return ("stage", -1)
     if show_sliders:
+        if lay.wear_value_box.contains(x, y):
+            return ("wear_input", -1)
+        if lay.seed_value_box.contains(x, y):
+            return ("seed_input", -1)
         if lay.wear_slider.contains(x, y):
             return ("wear_slider", -1)
         if lay.seed_slider.contains(x, y):

@@ -868,3 +868,112 @@ def test_barycentric_triangle_weight_transfer_and_bvh_tuck_math():
     assert tbl is not None
     assert float(np.interp(0.0, tbl[0], tbl[1])) == pytest.approx(0.86, abs=0.005)
     assert float(np.interp(math.pi, tbl[0], tbl[1])) == pytest.approx(0.92, abs=0.005)
+
+
+def test_detect_forearm_anomalies_catches_valve_bugs_and_is_idempotent():
+    # Healthy CS2 agent (e.g. SAS / Diver / Gendarmerie): zero repair needed.
+    healthy = gloves.detect_forearm_anomalies(
+        prox_n=40,
+        prox_lower=0.55,
+        prox_twist1=0.14,
+        mid_n=40,
+        mid_lower=0.22,
+        mid_twist0=0.22,
+        wrist_n=30,
+        wrist_twist0=0.05,
+        wrist_twist1=0.67,
+        wrist_hand=0.24,
+        dist_upper_n=40,
+        dist_upper=0.78,
+        dist_upper_twist1=0.12,
+    )
+    assert not healthy.needs_repair
+
+    # Crasswater / Arno R arm: arm_lower_R_TWIST1 painted at elbow, arm_upper_R_TWIST1 at bicep, hand_R at wrist.
+    crass_r = gloves.detect_forearm_anomalies(
+        prox_n=50,
+        prox_lower=0.00,
+        prox_twist1=0.95,
+        mid_n=25,
+        mid_lower=0.00,
+        mid_twist0=0.04,
+        wrist_n=25,
+        wrist_twist0=0.22,
+        wrist_twist1=0.19,
+        wrist_hand=0.59,
+        dist_upper_n=45,
+        dist_upper=0.15,
+        dist_upper_twist1=0.68,
+    )
+    assert crass_r.swap_lower and crass_r.swap_upper and crass_r.missing_wrist_twist1
+    assert not crass_r.zero_twist0
+
+    # Post-repair Crasswater R arm: completely clean and idempotent.
+    crass_r_fixed = gloves.detect_forearm_anomalies(
+        prox_n=50,
+        prox_lower=0.92,
+        prox_twist1=0.00,
+        mid_n=25,
+        mid_lower=0.15,
+        mid_twist0=0.55,
+        wrist_n=25,
+        wrist_twist0=0.30,
+        wrist_twist1=0.70,
+        wrist_hand=0.00,
+        dist_upper_n=45,
+        dist_upper=0.80,
+        dist_upper_twist1=0.05,
+    )
+    assert not crass_r_fixed.needs_repair
+
+    # Number K / Darryl / Sally / Phoenix: zero arm_lower_TWIST + stiff 91% arm_lower mid-forearm.
+    nk = gloves.detect_forearm_anomalies(
+        prox_n=50,
+        prox_lower=0.96,
+        prox_twist1=0.01,
+        mid_n=60,
+        mid_lower=0.92,
+        mid_twist0=0.00,
+        wrist_n=50,
+        wrist_twist0=0.00,
+        wrist_twist1=0.25,
+        wrist_hand=0.17,
+        dist_upper_n=50,
+        dist_upper=0.65,
+        dist_upper_twist1=0.18,
+    )
+    assert nk.zero_twist0 and nk.stiff_forearm and not nk.swap_lower and not nk.swap_upper
+
+    # Balkan: smooth forearm skipping 50% TWIST bone -> zero_twist0=True, stiff_forearm=False.
+    balkan = gloves.detect_forearm_anomalies(
+        prox_n=50,
+        prox_lower=0.68,
+        prox_twist1=0.25,
+        mid_n=50,
+        mid_lower=0.25,
+        mid_twist0=0.00,
+        wrist_n=40,
+        wrist_twist0=0.00,
+        wrist_twist1=0.55,
+        wrist_hand=0.36,
+    )
+    assert balkan.zero_twist0 and not balkan.stiff_forearm
+
+
+def test_forearm_twist_split_conserves_pool_and_avoids_non_adjacent_blends():
+    for pool in (0.0, 0.45, 1.0):
+        for s in (0.0, 0.15, 0.5, 0.72, 1.0):
+            w_lo, w_t0, w_t1 = gloves.split_forearm_twist_weights(pool, s)
+            assert w_lo + w_t0 + w_t1 == pytest.approx(pool, abs=1e-12)
+            # Never simultaneously blend non-adjacent arm_lower (0%) and arm_lower_TWIST1 (100%)!
+            assert not (w_lo > 1e-9 and w_t1 > 1e-9)
+            if pool > 0:
+                eff_s = (0.5 * w_t0 + 1.0 * w_t1) / pool
+                assert eff_s == pytest.approx(s, abs=1e-12)
+
+    # Stiff ramp stays monotonic from 0 at elbow to 0.85 near wrist, while non-stiff preserves native.
+    assert gloves.target_forearm_twist_frac(0.20, 0.0, stiff=True) == pytest.approx(0.0)
+    assert gloves.target_forearm_twist_frac(0.59, 0.0, stiff=True) == pytest.approx(0.425, abs=1e-3)
+    assert gloves.target_forearm_twist_frac(0.96, 0.10, stiff=True) == pytest.approx(0.85, abs=1e-3)
+    assert gloves.target_forearm_twist_frac(0.96, 0.92, stiff=True) == pytest.approx(0.92, abs=1e-3)
+    assert gloves.target_forearm_twist_frac(0.59, 0.37, stiff=False) == pytest.approx(0.37, abs=1e-6)
